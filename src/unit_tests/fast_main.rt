@@ -1,0 +1,73 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! The drawing of rule D2 (docs/DESIGN.md) on its own, for row 2 of `check_fast.sh`.
+//!
+//! `draw_test list|stream SEED FIRST_BATCH BATCHES RATES_FILE`. The file holds a line `rate count` for each run of
+//! `count` places of one rate. `list` draws them as an error model's errors are drawn, `stream` as a circuit's
+//! instructions are, one line an instruction. Written to standard output: for each batch, for each place in the file's
+//! order, its 1,024 shots as 16 little-endian 64-bit words.
+
+use std::io::Write;
+
+use stim::simulators::pooled::{Cursor, Groups, PlaceList, BATCH_SHOTS};
+
+const WORDS: usize = BATCH_SHOTS / 64;
+
+fn set(table: &mut [u64], place: usize, shot: usize) {
+    table[place * WORDS + shot / 64] |= 1u64 << (shot % 64);
+}
+
+fn number(text: &str) -> u64 {
+    text.parse().expect("not a number")
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    assert!(args.len() == 5, "usage: draw_test list|stream SEED FIRST_BATCH BATCHES RATES_FILE");
+    let seed = number(&args[1]);
+    let first = number(&args[2]);
+    let batches = number(&args[3]);
+    let text = std::fs::read_to_string(args[4].as_str()).expect("can't read the rates");
+    let mut runs: Vec<(f64, usize)> = Vec::new();
+    for line in text.lines() {
+        let (p, n) = line.split_once(' ').expect("a line is `rate count`");
+        runs.push((p.parse().expect("not a rate"), number(n) as usize));
+    }
+    let mut rates = Vec::new();
+    for &(p, n) in runs.iter() {
+        for _k in 0..n {
+            rates.push(p);
+        }
+    }
+    let places = rates.len();
+
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+    let mut table = vec![0u64; places * WORDS];
+    let mut bytes: Vec<u8> = Vec::with_capacity(places * WORDS * 8);
+    let list_mode = args[0] == "list";
+    let (list, mut list_cursor) = PlaceList::new(rates.clone());
+    let mut stream_cursor = Cursor::new(Groups::new(rates.iter().copied()));
+    for batch in first..first + batches {
+        table.fill(0);
+        if list_mode {
+            list_cursor.start_batch(seed, batch);
+            list.draw_all(&mut list_cursor, |i, shot, _| set(&mut table, i, shot));
+        } else {
+            stream_cursor.start_batch(seed, batch);
+            let mut base = 0;
+            for &(p, n) in runs.iter() {
+                stream_cursor.draw(p, n, |i, shot, _| set(&mut table, base + i, shot));
+                base += n;
+            }
+        }
+        bytes.clear();
+        for w in table.iter() {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        stdout.write_all(&bytes).expect("can't write");
+    }
+    stdout.flush().expect("can't write");
+}

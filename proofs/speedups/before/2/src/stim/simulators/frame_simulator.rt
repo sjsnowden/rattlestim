@@ -1,0 +1,773 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/frame_simulator.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use std::simd::{LaneCount, SupportedLaneCount};
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::{CircuitInstruction, CircuitStats};
+use crate::circuit::gate_decomposition::*;
+use crate::circuit::gate_target::*;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::io::measure_record_batch::{biased_randomize_words, MeasureRecordBatch};
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::mem::simd_word::SimdWord;
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::probability_util::RareErrorIterator;
+
+pub struct FrameSimulator<'g, const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub gate_data: &'g GateDataMap,
+    pub num_qubits: usize,
+    pub num_observables: usize,
+    pub batch_size: usize,
+    pub x_table: SimdBitTable<L>,
+    pub z_table: SimdBitTable<L>,
+    pub m_record: MeasureRecordBatch<L>,
+    pub det_record: MeasureRecordBatch<L>,
+    pub obs_record: SimdBitTable<L>,
+    pub rng_buffer: SimdBits<L>,
+    pub last_correlated_error_occurred: SimdBits<L>,
+    pub sweep_table: SimdBitTable<L>,
+    pub rng: Mt19937_64,
+}
+
+#[inline]
+fn flip_bit<const L: usize>(table: &mut SimdBitTable<L>, major: usize, minor: usize, value: bool)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    bits::flip(table.row_mut(major), minor, value);
+}
+
+fn xor_rows<const L: usize>(dst: &mut [SimdWord<L>], src: &[SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    bits::xor_assign(dst, src);
+}
+
+impl<'g, const L: usize> FrameSimulator<'g, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(gate_data: &'g GateDataMap, stats: CircuitStats, batch_size: usize, rng: Mt19937_64) -> FrameSimulator<'g, L> {
+        let num_qubits = stats.num_qubits as usize;
+        let num_observables = stats.num_observables as usize;
+        let mut m_record = MeasureRecordBatch::new(batch_size, stats.max_lookback as usize);
+        m_record.storage.destructive_resize(stats.max_lookback as usize, batch_size);
+        let mut det_record = MeasureRecordBatch::new(batch_size, stats.num_detectors as usize);
+        det_record.storage.destructive_resize(stats.num_detectors as usize, batch_size);
+        FrameSimulator {
+            gate_data,
+            num_qubits,
+            num_observables,
+            batch_size,
+            x_table: SimdBitTable::new(num_qubits, batch_size),
+            z_table: SimdBitTable::new(num_qubits, batch_size),
+            m_record,
+            det_record,
+            obs_record: SimdBitTable::new(num_observables, batch_size),
+            rng_buffer: SimdBits::new(batch_size),
+            last_correlated_error_occurred: SimdBits::new(batch_size),
+            sweep_table: SimdBitTable::new(0, batch_size),
+            rng,
+        }
+    }
+
+    fn randomize_x(&mut self, q: usize) {
+        bits::randomize(self.x_table.row_mut(q), self.batch_size, &mut self.rng);
+    }
+
+    fn randomize_z(&mut self, q: usize) {
+        bits::randomize(self.z_table.row_mut(q), self.batch_size, &mut self.rng);
+    }
+
+    pub fn ensure_safe_to_do_circuit_with_stats(&mut self, stats: &CircuitStats) {
+        let needed = stats.num_qubits as usize;
+        if self.x_table.num_major_bits_padded() < needed {
+            self.x_table.resize(needed * 2, self.batch_size);
+            self.z_table.resize(needed * 2, self.batch_size);
+        }
+        while self.num_qubits < needed {
+            let q = self.num_qubits;
+            self.randomize_z(q);
+            self.num_qubits += 1;
+        }
+
+        let measurements = self.m_record.stored + stats.num_measurements as usize;
+        if self.m_record.storage.num_major_bits_padded() < measurements {
+            self.m_record.storage.resize(measurements * 2, self.batch_size);
+        }
+
+        let detectors = self.det_record.stored + stats.num_detectors as usize;
+        if self.det_record.storage.num_major_bits_padded() < detectors {
+            self.det_record.storage.resize(detectors * 2, self.batch_size);
+        }
+        let observables = stats.num_observables as usize;
+        if self.obs_record.num_major_bits_padded() < observables {
+            self.obs_record.resize(observables * 2, self.batch_size);
+        }
+        self.num_observables = self.num_observables.max(observables);
+    }
+
+    pub fn safe_do_instruction(&mut self, instruction: CircuitInstruction<'_>) {
+        let stats = instruction.compute_stats(self.gate_data);
+        self.ensure_safe_to_do_circuit_with_stats(&stats);
+        self.do_gate(instruction);
+    }
+
+    fn xor_control_bit_into_x(&mut self, control: u32, q: usize) {
+        let raw = (control & !(TARGET_RECORD_BIT | TARGET_SWEEP_BIT)) as usize;
+        if control & TARGET_RECORD_BIT != 0 {
+            xor_rows(self.x_table.row_mut(q), self.m_record.lookback(raw));
+        } else if raw < self.sweep_table.num_major_bits_padded() {
+            xor_rows(self.x_table.row_mut(q), self.sweep_table.row(raw));
+        }
+    }
+
+    fn xor_control_bit_into_z(&mut self, control: u32, q: usize) {
+        let raw = (control & !(TARGET_RECORD_BIT | TARGET_SWEEP_BIT)) as usize;
+        if control & TARGET_RECORD_BIT != 0 {
+            xor_rows(self.z_table.row_mut(q), self.m_record.lookback(raw));
+        } else if raw < self.sweep_table.num_major_bits_padded() {
+            xor_rows(self.z_table.row_mut(q), self.sweep_table.row(raw));
+        }
+    }
+
+    pub fn reset_all(&mut self) {
+        self.last_correlated_error_occurred.clear();
+        self.x_table.clear();
+        for q in 0..self.num_qubits {
+            self.randomize_z(q);
+        }
+        self.m_record.clear();
+        self.m_record.written = 0;
+        self.det_record.clear();
+        self.obs_record.clear();
+    }
+
+    pub fn do_circuit(&mut self, circuit: &Circuit) {
+        circuit.for_each_operation(&mut |op| self.do_gate(op));
+    }
+
+    fn do_mx(&mut self, inst: CircuitInstruction<'_>) {
+        self.m_record.reserve_noisy_space_for_results(&inst, &mut self.rng);
+        for t in inst.targets.iter() {
+            let q = t.qubit_value() as usize;
+            self.m_record.xor_record_reserved_result(self.z_table.row(q));
+            self.randomize_x(q);
+        }
+    }
+
+    fn do_my(&mut self, inst: CircuitInstruction<'_>) {
+        self.m_record.reserve_noisy_space_for_results(&inst, &mut self.rng);
+        for t in inst.targets.iter() {
+            let q = t.qubit_value() as usize;
+            xor_rows(self.x_table.row_mut(q), self.z_table.row(q));
+            self.m_record.xor_record_reserved_result(self.x_table.row(q));
+            self.randomize_z(q);
+            xor_rows(self.x_table.row_mut(q), self.z_table.row(q));
+        }
+    }
+
+    fn do_mz(&mut self, inst: CircuitInstruction<'_>) {
+        self.m_record.reserve_noisy_space_for_results(&inst, &mut self.rng);
+        for t in inst.targets.iter() {
+            let q = t.qubit_value() as usize;
+            self.m_record.xor_record_reserved_result(self.x_table.row(q));
+            self.randomize_z(q);
+        }
+    }
+
+    fn do_rx(&mut self, inst: CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            self.randomize_x(q);
+            bits::clear(self.z_table.row_mut(q));
+        }
+    }
+
+    fn do_ry(&mut self, inst: CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            self.randomize_z(q);
+            bits::assign(self.x_table.row_mut(q), self.z_table.row(q));
+        }
+    }
+
+    fn do_rz(&mut self, inst: CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            bits::clear(self.x_table.row_mut(q));
+            self.randomize_z(q);
+        }
+    }
+
+    fn do_mrx(&mut self, inst: CircuitInstruction<'_>) {
+        self.m_record.reserve_noisy_space_for_results(&inst, &mut self.rng);
+        for t in inst.targets.iter() {
+            let q = t.qubit_value() as usize;
+            self.m_record.xor_record_reserved_result(self.z_table.row(q));
+            bits::clear(self.z_table.row_mut(q));
+            self.randomize_x(q);
+        }
+    }
+
+    fn do_mry(&mut self, inst: CircuitInstruction<'_>) {
+        self.m_record.reserve_noisy_space_for_results(&inst, &mut self.rng);
+        for t in inst.targets.iter() {
+            let q = t.qubit_value() as usize;
+            xor_rows(self.x_table.row_mut(q), self.z_table.row(q));
+            self.m_record.xor_record_reserved_result(self.x_table.row(q));
+            self.randomize_z(q);
+            bits::assign(self.x_table.row_mut(q), self.z_table.row(q));
+        }
+    }
+
+    fn do_mrz(&mut self, inst: CircuitInstruction<'_>) {
+        self.m_record.reserve_noisy_space_for_results(&inst, &mut self.rng);
+        for t in inst.targets.iter() {
+            let q = t.qubit_value() as usize;
+            self.m_record.xor_record_reserved_result(self.x_table.row(q));
+            bits::clear(self.x_table.row_mut(q));
+            self.randomize_z(q);
+        }
+    }
+
+    fn do_detector(&mut self, inst: CircuitInstruction<'_>) {
+        let r = self.det_record.record_zero_result_to_edit();
+        for t in inst.targets.iter() {
+            let lookback = (t.data & TARGET_VALUE_MASK) as usize;
+            xor_rows(r, self.m_record.lookback(lookback));
+        }
+    }
+
+    fn do_observable_include(&mut self, inst: CircuitInstruction<'_>) {
+        let r = self.obs_record.row_mut(inst.args[0] as usize);
+        for t in inst.targets.iter() {
+            if t.is_measurement_record_target() {
+                let lookback = (t.data & TARGET_VALUE_MASK) as usize;
+                xor_rows(r, self.m_record.lookback(lookback));
+            } else if t.is_pauli_target() {
+                if t.data & TARGET_PAULI_X_BIT != 0 {
+                    xor_rows(r, self.z_table.row(t.qubit_value() as usize));
+                }
+                if t.data & TARGET_PAULI_Z_BIT != 0 {
+                    xor_rows(r, self.x_table.row(t.qubit_value() as usize));
+                }
+            } else {
+                panic!("Unexpected target for OBSERVABLE_INCLUDE: {}", t.target_str());
+            }
+        }
+    }
+
+    fn do_h_xz(&mut self, inst: CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            bits::swap_with(self.x_table.row_mut(q), self.z_table.row_mut(q));
+        }
+    }
+
+    fn do_h_xy(&mut self, inst: CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            xor_rows(self.z_table.row_mut(q), self.x_table.row(q));
+        }
+    }
+
+    fn do_h_yz(&mut self, inst: CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            xor_rows(self.x_table.row_mut(q), self.z_table.row(q));
+        }
+    }
+
+    fn do_c_xyz(&mut self, inst: CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            xor_rows(self.x_table.row_mut(q), self.z_table.row(q));
+            xor_rows(self.z_table.row_mut(q), self.x_table.row(q));
+        }
+    }
+
+    fn do_c_zyx(&mut self, inst: CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            xor_rows(self.z_table.row_mut(q), self.x_table.row(q));
+            xor_rows(self.x_table.row_mut(q), self.z_table.row(q));
+        }
+    }
+
+    #[inline]
+    fn for_each_word_of_pair<F: Fn(&mut SimdWord<L>, &mut SimdWord<L>, &mut SimdWord<L>, &mut SimdWord<L>)>(
+        &mut self,
+        q1: usize,
+        q2: usize,
+        kernel: F,
+    ) {
+        let n = self.x_table.num_simd_words_minor;
+        let a = q1 * n;
+        let b = q2 * n;
+        for k in 0..n {
+            let mut x1 = self.x_table.data.words[a + k];
+            let mut z1 = self.z_table.data.words[a + k];
+            let mut x2 = self.x_table.data.words[b + k];
+            let mut z2 = self.z_table.data.words[b + k];
+            kernel(&mut x1, &mut z1, &mut x2, &mut z2);
+            self.x_table.data.words[a + k] = x1;
+            self.z_table.data.words[a + k] = z1;
+            self.x_table.data.words[b + k] = x2;
+            self.z_table.data.words[b + k] = z2;
+        }
+    }
+
+    fn for_each_target_pair<F: Fn(&mut SimdWord<L>, &mut SimdWord<L>, &mut SimdWord<L>, &mut SimdWord<L>) + Copy>(
+        &mut self,
+        inst: CircuitInstruction<'_>,
+        kernel: F,
+    ) {
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.for_each_word_of_pair(inst.targets[k].data as usize, inst.targets[k + 1].data as usize, kernel);
+            k += 2;
+        }
+    }
+
+    fn single_cx(&mut self, c: u32, t: u32) {
+        let c = c & !TARGET_INVERTED_BIT;
+        let t = t & !TARGET_INVERTED_BIT;
+        if (c | t) & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 {
+            self.for_each_word_of_pair(c as usize, t as usize, |x1, z1, x2, z2| {
+                *z1 ^= *z2;
+                *x2 ^= *x1;
+            });
+        } else if t & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) != 0 {
+            panic!("Controlled X had a bit as its target, instead of its control.");
+        } else {
+            self.xor_control_bit_into_x(c, t as usize);
+        }
+    }
+
+    fn single_cy(&mut self, c: u32, t: u32) {
+        let c = c & !TARGET_INVERTED_BIT;
+        let t = t & !TARGET_INVERTED_BIT;
+        if (c | t) & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 {
+            self.for_each_word_of_pair(c as usize, t as usize, |x1, z1, x2, z2| {
+                *z1 ^= *x2 ^ *z2;
+                *z2 ^= *x1;
+                *x2 ^= *x1;
+            });
+        } else if t & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) != 0 {
+            panic!("Controlled Y had a bit as its target, instead of its control.");
+        } else {
+            self.xor_control_bit_into_x(c, t as usize);
+            self.xor_control_bit_into_z(c, t as usize);
+        }
+    }
+
+    fn do_zcx(&mut self, inst: CircuitInstruction<'_>) {
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.single_cx(inst.targets[k].data, inst.targets[k + 1].data);
+            k += 2;
+        }
+    }
+
+    fn do_zcy(&mut self, inst: CircuitInstruction<'_>) {
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.single_cy(inst.targets[k].data, inst.targets[k + 1].data);
+            k += 2;
+        }
+    }
+
+    fn do_xcz(&mut self, inst: CircuitInstruction<'_>) {
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.single_cx(inst.targets[k + 1].data, inst.targets[k].data);
+            k += 2;
+        }
+    }
+
+    fn do_ycz(&mut self, inst: CircuitInstruction<'_>) {
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.single_cy(inst.targets[k + 1].data, inst.targets[k].data);
+            k += 2;
+        }
+    }
+
+    fn do_zcz(&mut self, inst: CircuitInstruction<'_>) {
+        let mut k = 0;
+        while k < inst.targets.len() {
+            let c = inst.targets[k].data & !TARGET_INVERTED_BIT;
+            let t = inst.targets[k + 1].data & !TARGET_INVERTED_BIT;
+            let classical = TARGET_RECORD_BIT | TARGET_SWEEP_BIT;
+            if (c | t) & classical == 0 {
+                self.for_each_word_of_pair(c as usize, t as usize, |x1, z1, x2, z2| {
+                    *z1 ^= *x2;
+                    *z2 ^= *x1;
+                });
+            } else if t & classical == 0 {
+                self.xor_control_bit_into_z(c, t as usize);
+            } else if c & classical == 0 {
+                self.xor_control_bit_into_z(t, c as usize);
+            }
+            k += 2;
+        }
+    }
+
+    fn do_depolarize1(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        let batch = self.batch_size;
+        let x_table = &mut self.x_table;
+        let z_table = &mut self.z_table;
+        RareErrorIterator::for_samples(inst.args[0], targets.len() * batch, &mut self.rng, |s, rng| {
+            let p = 1 + (rng.next_u64() % 3);
+            let k = s / batch;
+            let shot = s - k * batch;
+            let q = targets[k].data as usize;
+            flip_bit(x_table, q, shot, p & 1 != 0);
+            flip_bit(z_table, q, shot, p & 2 != 0);
+        });
+    }
+
+    fn do_depolarize2(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        let batch = self.batch_size;
+        let n = (targets.len() * batch) >> 1;
+        let x_table = &mut self.x_table;
+        let z_table = &mut self.z_table;
+        RareErrorIterator::for_samples(inst.args[0], n, &mut self.rng, |s, rng| {
+            let p = 1 + (rng.next_u64() % 15);
+            let pair = s / batch;
+            let k = pair << 1;
+            let shot = s - pair * batch;
+            let t1 = targets[k].data as usize;
+            let t2 = targets[k + 1].data as usize;
+            flip_bit(x_table, t1, shot, p & 1 != 0);
+            flip_bit(z_table, t1, shot, p & 2 != 0);
+            flip_bit(x_table, t2, shot, p & 4 != 0);
+            flip_bit(z_table, t2, shot, p & 8 != 0);
+        });
+    }
+
+    fn do_pauli_error(&mut self, inst: CircuitInstruction<'_>, flip_x: bool, flip_z: bool) {
+        let targets = inst.targets;
+        let batch = self.batch_size;
+        let x_table = &mut self.x_table;
+        let z_table = &mut self.z_table;
+        RareErrorIterator::for_samples(inst.args[0], targets.len() * batch, &mut self.rng, |s, _| {
+            let k = s / batch;
+            let shot = s - k * batch;
+            let q = targets[k].data as usize;
+            if flip_x {
+                flip_bit(x_table, q, shot, true);
+            }
+            if flip_z {
+                flip_bit(z_table, q, shot, true);
+            }
+        });
+    }
+
+    fn do_mpp(&mut self, inst: CircuitInstruction<'_>) {
+        let n = self.num_qubits;
+        decompose_mpp_operation(&inst, n, &mut |i| self.safe_do_instruction(i)).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    fn do_spp(&mut self, inst: CircuitInstruction<'_>) {
+        let n = self.num_qubits;
+        decompose_spp_or_spp_dag_operation(&inst, n, false, &mut |i| self.safe_do_instruction(i))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    fn do_pauli_channel(&mut self, inst: CircuitInstruction<'_>, q: usize) {
+        let saved = self.last_correlated_error_occurred.clone();
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.last_correlated_error_occurred.clear();
+            let mut used_probability = 0.0;
+            for pauli in 1..(1usize << (2 * q)) {
+                let p = inst.args[pauli - 1];
+                if p == 0.0 {
+                    continue;
+                }
+                let remaining = 1.0 - used_probability;
+                let conditional = if remaining <= 0.0 {
+                    0.0
+                } else if remaining <= p {
+                    1.0
+                } else {
+                    p / remaining
+                };
+                used_probability += p;
+
+                let mut targets = Vec::new();
+                for j in 0..q {
+                    let mut t = inst.targets[k + j];
+                    let z = (pauli >> (2 * (q - j - 1))) & 2 != 0;
+                    let y = (pauli >> (2 * (q - j - 1))) & 1 != 0;
+                    if z ^ y {
+                        t.data |= TARGET_PAULI_X_BIT;
+                    }
+                    if z {
+                        t.data |= TARGET_PAULI_Z_BIT;
+                    }
+                    targets.push(t);
+                }
+                let args = [conditional];
+                self.do_else_correlated_error(CircuitInstruction::new(GateType::E, &args, &targets, ""));
+            }
+            k += q;
+        }
+        self.last_correlated_error_occurred = saved;
+    }
+
+    fn do_else_correlated_error(&mut self, inst: CircuitInstruction<'_>) {
+        biased_randomize_words(inst.args[0] as f32, &mut self.rng_buffer.words, 1, self.batch_size, &mut self.rng);
+        for k in 0..self.rng_buffer.words.len() {
+            let prev = self.last_correlated_error_occurred.words[k];
+            let buf = self.rng_buffer.words[k] & !prev;
+            self.rng_buffer.words[k] = buf;
+            self.last_correlated_error_occurred.words[k] = prev | buf;
+        }
+        for t in inst.targets.iter() {
+            let q = t.qubit_value() as usize;
+            if t.data & TARGET_PAULI_X_BIT != 0 {
+                xor_rows(self.x_table.row_mut(q), &self.rng_buffer.words);
+            }
+            if t.data & TARGET_PAULI_Z_BIT != 0 {
+                xor_rows(self.z_table.row_mut(q), &self.rng_buffer.words);
+            }
+        }
+    }
+
+    fn reserve_heralds(&mut self, count: usize) {
+        self.m_record.reserve_space_for_results(count);
+        for k in 0..count {
+            let row = self.m_record.stored + k;
+            bits::clear(self.m_record.storage.row_mut(row));
+        }
+    }
+
+    fn do_heralded_pauli_channel_1(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        let batch = self.batch_size;
+        self.reserve_heralds(targets.len());
+        let hi = inst.args[0];
+        let hx = inst.args[1];
+        let hy = inst.args[2];
+        let hz = inst.args[3];
+        let t = hi + hx + hy + hz;
+        let stored = self.m_record.stored;
+        let x_table = &mut self.x_table;
+        let z_table = &mut self.z_table;
+        let records = &mut self.m_record.storage;
+        RareErrorIterator::for_samples(t, targets.len() * batch, &mut self.rng, |s, rng| {
+            let shot = s % batch;
+            let target = s / batch;
+            let q = targets[target].qubit_value() as usize;
+            records.set(stored + target, shot, true);
+            let p = (rng.next_u64() >> 11) as f64 / 9007199254740992.0 * t;
+            if p < hx {
+                flip_bit(x_table, q, shot, true);
+            } else if p < hx + hz {
+                flip_bit(z_table, q, shot, true);
+            } else if p < hx + hz + hy {
+                flip_bit(x_table, q, shot, true);
+                flip_bit(z_table, q, shot, true);
+            }
+        });
+        self.m_record.stored += targets.len();
+        self.m_record.unwritten += targets.len();
+    }
+
+    fn do_heralded_erase(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        let batch = self.batch_size;
+        self.reserve_heralds(targets.len());
+        let stored = self.m_record.stored;
+        let x_table = &mut self.x_table;
+        let z_table = &mut self.z_table;
+        let records = &mut self.m_record.storage;
+        let mut rng_buf = 0u64;
+        let mut buf_size = 0u32;
+        RareErrorIterator::for_samples(inst.args[0], targets.len() * batch, &mut self.rng, |s, rng| {
+            let shot = s % batch;
+            let target = s / batch;
+            let q = targets[target].qubit_value() as usize;
+            if buf_size == 0 {
+                rng_buf = rng.next_u64();
+                buf_size = 64;
+            }
+            flip_bit(x_table, q, shot, rng_buf & 1 != 0);
+            flip_bit(z_table, q, shot, rng_buf & 2 != 0);
+            records.set(stored + target, shot, true);
+            rng_buf >>= 2;
+            buf_size -= 2;
+        });
+        self.m_record.stored += targets.len();
+        self.m_record.unwritten += targets.len();
+    }
+
+    fn do_pair_measurement(&mut self, inst: CircuitInstruction<'_>) {
+        let n = self.num_qubits;
+        decompose_pair_instruction_into_disjoint_segments(&inst, n, &mut |segment| {
+            self.pair_transform(segment);
+            let mut k = 0;
+            while k < segment.targets.len() {
+                let single = CircuitInstruction::new(segment.gate_type, segment.args, &segment.targets[k..k + 1], "");
+                match segment.gate_type {
+                    GateType::MXX => self.do_mx(single),
+                    GateType::MYY => self.do_my(single),
+                    _ => self.do_mz(single),
+                }
+                k += 2;
+            }
+            self.pair_transform(segment);
+        });
+    }
+
+    fn pair_transform(&mut self, segment: CircuitInstruction<'_>) {
+        match segment.gate_type {
+            GateType::MXX => self.do_zcx(segment),
+            GateType::MYY => self.do_zcy(segment),
+            _ => self.do_xcz(segment),
+        }
+    }
+
+    fn do_mpad(&mut self, inst: CircuitInstruction<'_>) {
+        self.m_record.reserve_noisy_space_for_results(&inst, &mut self.rng);
+        let empty = SimdBits::new(self.batch_size);
+        for _k in 0..inst.targets.len() {
+            self.m_record.xor_record_reserved_result(&empty.words);
+        }
+    }
+
+    pub fn do_gate(&mut self, inst: CircuitInstruction<'_>) {
+        match inst.gate_type {
+            GateType::DETECTOR => self.do_detector(inst),
+            GateType::OBSERVABLE_INCLUDE => self.do_observable_include(inst),
+            GateType::MX => self.do_mx(inst),
+            GateType::MY => self.do_my(inst),
+            GateType::M => self.do_mz(inst),
+            GateType::MRX => self.do_mrx(inst),
+            GateType::MRY => self.do_mry(inst),
+            GateType::MR => self.do_mrz(inst),
+            GateType::RX => self.do_rx(inst),
+            GateType::RY => self.do_ry(inst),
+            GateType::R => self.do_rz(inst),
+            GateType::MPP => self.do_mpp(inst),
+            GateType::SPP | GateType::SPP_DAG => self.do_spp(inst),
+            GateType::MPAD => self.do_mpad(inst),
+            GateType::MXX | GateType::MYY | GateType::MZZ => self.do_pair_measurement(inst),
+            GateType::XCX => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                *x1 ^= *z2;
+                *x2 ^= *z1;
+            }),
+            GateType::XCY => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                *x1 ^= *x2 ^ *z2;
+                *x2 ^= *z1;
+                *z2 ^= *z1;
+            }),
+            GateType::XCZ => self.do_xcz(inst),
+            GateType::YCX => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                *x2 ^= *x1 ^ *z1;
+                *x1 ^= *z2;
+                *z1 ^= *z2;
+            }),
+            GateType::YCY => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                let y1 = *x1 ^ *z1;
+                let y2 = *x2 ^ *z2;
+                *x1 ^= y2;
+                *z1 ^= y2;
+                *x2 ^= y1;
+                *z2 ^= y1;
+            }),
+            GateType::YCZ => self.do_ycz(inst),
+            GateType::CX => self.do_zcx(inst),
+            GateType::CY => self.do_zcy(inst),
+            GateType::CZ => self.do_zcz(inst),
+            GateType::DEPOLARIZE1 => self.do_depolarize1(inst),
+            GateType::DEPOLARIZE2 => self.do_depolarize2(inst),
+            GateType::X_ERROR => self.do_pauli_error(inst, true, false),
+            GateType::Y_ERROR => self.do_pauli_error(inst, true, true),
+            GateType::Z_ERROR => self.do_pauli_error(inst, false, true),
+            GateType::PAULI_CHANNEL_1 => self.do_pauli_channel(inst, 1),
+            GateType::PAULI_CHANNEL_2 => self.do_pauli_channel(inst, 2),
+            GateType::E => {
+                self.last_correlated_error_occurred.clear();
+                self.do_else_correlated_error(inst);
+            }
+            GateType::ELSE_CORRELATED_ERROR => self.do_else_correlated_error(inst),
+            GateType::C_XYZ | GateType::C_NXYZ | GateType::C_XNYZ | GateType::C_XYNZ => self.do_c_xyz(inst),
+            GateType::C_ZYX | GateType::C_NZYX | GateType::C_ZNYX | GateType::C_ZYNX => self.do_c_zyx(inst),
+            GateType::SWAP => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                core::mem::swap(z1, z2);
+                core::mem::swap(x1, x2);
+            }),
+            GateType::CXSWAP => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                *z2 ^= *z1;
+                *z1 ^= *z2;
+                *x1 ^= *x2;
+                *x2 ^= *x1;
+            }),
+            GateType::CZSWAP => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                core::mem::swap(z1, z2);
+                core::mem::swap(x1, x2);
+                *z1 ^= *x2;
+                *z2 ^= *x1;
+            }),
+            GateType::SWAPCX => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                *z1 ^= *z2;
+                *z2 ^= *z1;
+                *x2 ^= *x1;
+                *x1 ^= *x2;
+            }),
+            GateType::HERALDED_ERASE => self.do_heralded_erase(inst),
+            GateType::HERALDED_PAULI_CHANNEL_1 => self.do_heralded_pauli_channel_1(inst),
+            GateType::SQRT_XX | GateType::SQRT_XX_DAG => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                let dz = *z1 ^ *z2;
+                *x1 ^= dz;
+                *x2 ^= dz;
+            }),
+            GateType::SQRT_YY | GateType::SQRT_YY_DAG => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                let d = *x1 ^ *z1 ^ *x2 ^ *z2;
+                *x1 ^= d;
+                *z1 ^= d;
+                *x2 ^= d;
+                *z2 ^= d;
+            }),
+            GateType::SQRT_ZZ | GateType::SQRT_ZZ_DAG => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                let dx = *x1 ^ *x2;
+                *z1 ^= dx;
+                *z2 ^= dx;
+            }),
+            GateType::ISWAP | GateType::ISWAP_DAG => self.for_each_target_pair(inst, |x1, z1, x2, z2| {
+                let dx = *x1 ^ *x2;
+                let t1 = *z1 ^ dx;
+                let t2 = *z2 ^ dx;
+                *z1 = t2;
+                *z2 = t1;
+                core::mem::swap(x1, x2);
+            }),
+            GateType::SQRT_X | GateType::SQRT_X_DAG | GateType::H_YZ | GateType::H_NYZ => self.do_h_yz(inst),
+            GateType::SQRT_Y | GateType::SQRT_Y_DAG | GateType::H | GateType::H_NXZ => self.do_h_xz(inst),
+            GateType::S | GateType::S_DAG | GateType::H_XY | GateType::H_NXY => self.do_h_xy(inst),
+            GateType::TICK
+            | GateType::QUBIT_COORDS
+            | GateType::SHIFT_COORDS
+            | GateType::X
+            | GateType::Y
+            | GateType::Z
+            | GateType::I
+            | GateType::II
+            | GateType::I_ERROR
+            | GateType::II_ERROR => {}
+            _ => panic!("Not implemented in FrameSimulator::do_gate: {}", self.gate_data.get(inst.gate_type).name),
+        }
+    }
+}

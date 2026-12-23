@@ -1,0 +1,135 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/sparse_xor_vec.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `sparse_xor_vec.h`: a set kept as a sorted vector, where adding is symmetric difference.
+
+/// Appends the symmetric difference of two sorted lists to `out`.
+pub fn xor_merge_sort<T: Copy + Ord>(sorted_in1: &[T], sorted_in2: &[T], out: &mut Vec<T>) {
+    let mut p1 = 0;
+    let mut p2 = 0;
+    while p1 < sorted_in1.len() {
+        if p2 == sorted_in2.len() || sorted_in1[p1] < sorted_in2[p2] {
+            out.push(sorted_in1[p1]);
+            p1 += 1;
+        } else if sorted_in2[p2] < sorted_in1[p1] {
+            out.push(sorted_in2[p2]);
+            p2 += 1;
+        } else {
+            // Same value in both lists. Cancels itself out.
+            p1 += 1;
+            p2 += 1;
+        }
+    }
+    while p2 < sorted_in2.len() {
+        out.push(sorted_in2[p2]);
+        p2 += 1;
+    }
+}
+
+/// Sorts the list and removes pairs of equal items.
+pub fn inplace_xor_sort<T: Copy + Ord>(items: &mut Vec<T>) {
+    items.sort();
+    let mut new_size = 0;
+    for k in 0..items.len() {
+        if new_size > 0 && items[k] == items[new_size - 1] {
+            new_size -= 1;
+        } else {
+            items[new_size] = items[k];
+            new_size += 1;
+        }
+    }
+    items.truncate(new_size);
+}
+
+pub fn is_subset_of_sorted<T: Copy + Ord>(subset: &[T], superset: &[T]) -> bool {
+    if subset.len() > superset.len() {
+        return false;
+    }
+    let mut k = 0;
+    for &e in superset.iter() {
+        if k < subset.len() && subset[k] == e {
+            k += 1;
+        }
+    }
+    k == subset.len()
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct SparseXorVec<T> {
+    pub sorted_items: Vec<T>,
+}
+
+/// Not derived: that would ask `T` for a default.
+impl<T> Default for SparseXorVec<T> {
+    fn default() -> SparseXorVec<T> {
+        SparseXorVec { sorted_items: Vec::new() }
+    }
+}
+
+impl<T: Copy + Ord> SparseXorVec<T> {
+    pub fn new() -> SparseXorVec<T> {
+        SparseXorVec { sorted_items: Vec::new() }
+    }
+
+    pub fn xor_sorted_items(&mut self, sorted: &[T]) {
+        if sorted.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.sorted_items.len() + sorted.len());
+        xor_merge_sort(&self.sorted_items, sorted, &mut out);
+        self.sorted_items = out;
+    }
+
+    pub fn xor_item(&mut self, item: T) {
+        for k in 0..self.sorted_items.len() {
+            if item <= self.sorted_items[k] {
+                if item == self.sorted_items[k] {
+                    self.sorted_items.remove(k);
+                } else {
+                    self.sorted_items.insert(k, item);
+                }
+                return;
+            }
+        }
+        self.sorted_items.push(item);
+    }
+
+    #[inline]
+    pub fn range(&self) -> &[T] {
+        &self.sorted_items
+    }
+
+    pub fn clear(&mut self) {
+        self.sorted_items.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.sorted_items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sorted_items.is_empty()
+    }
+
+    pub fn contains(&self, item: T) -> bool {
+        self.sorted_items.contains(&item)
+    }
+
+    pub fn is_superset_of(&self, subset: &[T]) -> bool {
+        is_subset_of_sorted(subset, &self.sorted_items)
+    }
+}
+
+impl<T: Ord + Copy + std::fmt::Display> SparseXorVec<T> {
+    /// As Stim prints one.
+    pub fn str(&self) -> String {
+        let items: Vec<String> = self.sorted_items.iter().map(|t| format!("{t}")).collect();
+        format!("SparseXorVec{{{}}}", items.join(", "))
+    }
+}
+
+impl<T: Ord + Copy> SparseXorVec<T> {
+    /// The items are in increasing order, each once.
+    pub fn check_invariants(&self) -> bool {
+        self.sorted_items.windows(2).all(|w| w[0] < w[1])
+    }
+}

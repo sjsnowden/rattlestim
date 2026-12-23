@@ -1,0 +1,222 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! The cases of `rattlestim circuits` about flows and exports, for `check_flows.sh`. Answers are written as Stim's
+//! Python writes them.
+
+use std::collections::BTreeSet;
+
+use stim::circuit::circuit::Circuit;
+use stim::circuit::circuit_inverse::circuit_inverse;
+use stim::dem::dem_instruction::DemTarget;
+use stim::gates::gates::GateDataMap;
+use stim::stabilizers::flow::Flow;
+use stim::simulators::tableau_simulator::TableauSimulator;
+use stim::stabilizers::pauli_string::PauliString;
+use stim::util_bot::mt19937_64::Mt19937_64;
+use stim::util_top::circuit_flow_generators::{circuit_flow_generators, solve_for_flow_measurements};
+use stim::util_top::circuit_inverse_qec::circuit_inverse_qec;
+use stim::util_top::circuit_to_dem::{circuit_to_dem, DemOptions};
+use stim::util_top::circuit_to_detecting_regions::circuit_to_detecting_regions;
+use stim::util_top::export_qasm::export_open_qasm;
+use stim::util_top::export_quirk_url::export_quirk_url;
+use stim::util_top::has_flow::{check_if_circuit_has_unsigned_stabilizer_flows, sample_if_circuit_has_stabilizer_flows};
+use stim::util_top::missing_detectors::missing_detectors;
+
+use crate::width::LANES;
+
+fn cinv(data: &GateDataMap, text: &str) -> Result<String, String> {
+    Ok(circuit_inverse(data, &Circuit::from_text(data, text)?, false)?.str(data))
+}
+
+/// The number of qubits and the outputs of the inverse tableau, after running the circuit.
+fn tsim(data: &GateDataMap, text: &str) -> Result<String, String> {
+    let circuit = Circuit::from_text(data, text)?;
+    let mut sim: TableauSimulator<{ LANES }> = TableauSimulator::new(data, Mt19937_64::new(0), 0, 0);
+    sim.safe_do_circuit(&circuit, 1)?;
+    let t = &sim.inv_state;
+    let n = t.num_qubits;
+    let mut xs: Vec<String> = Vec::new();
+    let mut zs: Vec<String> = Vec::new();
+    for k in 0..n {
+        xs.push(PauliString::from_view(t.xs.row(k)).str());
+        zs.push(PauliString::from_view(t.zs.row(k)).str());
+    }
+    Ok(format!("{} {}|{}", n, xs.join(","), zs.join(",")))
+}
+
+fn dem(data: &GateDataMap, args: &[String]) -> Result<String, String> {
+    let flags = args[0].as_bytes();
+    let mut options = DemOptions::default_options();
+    options.flatten_loops = flags.first() == Some(&b'1');
+    options.allow_gauge_detectors = flags.get(1) == Some(&b'1');
+    options.ignore_decomposition_failures = flags.get(2) == Some(&b'1');
+    options.block_decomposition_from_introducing_remnant_edges = flags.get(3) == Some(&b'1');
+    if !args[1].is_empty() {
+        options.approximate_disjoint_errors_threshold =
+            args[1].parse().map_err(|_| "not a number".to_string())?;
+    }
+    Ok(circuit_to_dem(data, &Circuit::from_text(data, &args[2])?, options)?.text())
+}
+
+/// Arguments: ignore anticommutation, the targets (`all` or a list), the ticks (the same), the circuit.
+fn regions(data: &GateDataMap, args: &[String]) -> Result<String, String> {
+    let circuit = Circuit::from_text(data, &args[3])?;
+    let stats = circuit.compute_stats(data);
+    let mut targets = BTreeSet::new();
+    let dets = |set: &mut BTreeSet<DemTarget>| {
+        for k in 0..stats.num_detectors {
+            set.insert(DemTarget::relative_detector_id(k));
+        }
+    };
+    let obs = |set: &mut BTreeSet<DemTarget>| {
+        for k in 0..stats.num_observables {
+            set.insert(DemTarget::observable_id(k));
+        }
+    };
+    if args[1] == "all" {
+        dets(&mut targets);
+        obs(&mut targets);
+    } else if !args[1].is_empty() {
+        for one in args[1].split(',') {
+            if one == "D" {
+                dets(&mut targets);
+            } else if one == "L" {
+                obs(&mut targets);
+            } else {
+                targets.insert(DemTarget::from_text(one)?);
+            }
+        }
+    }
+    let mut ticks = BTreeSet::new();
+    if args[2] == "all" {
+        for k in 0..stats.num_ticks {
+            ticks.insert(k);
+        }
+    } else if !args[2].is_empty() {
+        for one in args[2].split(',') {
+            ticks.insert(one.parse::<u64>().map_err(|_| "not a number".to_string())?);
+        }
+    }
+    let found = circuit_to_detecting_regions::<{ LANES }>(data, &circuit, &targets, &ticks, args[0] == "1")?;
+    let mut lines: Vec<String> = Vec::new();
+    for (target, by_tick) in found.iter() {
+        for (tick, pauli) in by_tick.iter() {
+            lines.push(format!("{}@{}:{}", target.text(), tick, pauli.str()));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+fn flow_list(text: &str) -> Result<Vec<Flow<{ LANES }>>, String> {
+    let mut result = Vec::new();
+    for line in text.split('\n') {
+        if !line.is_empty() {
+            result.push(Flow::from_str(line)?);
+        }
+    }
+    Ok(result)
+}
+
+/// Arguments: unsigned, the circuit, the flows one a line. One `T` or `F` a flow. The sampled test is seeded with 0.
+fn hasflows(data: &GateDataMap, args: &[String]) -> Result<String, String> {
+    let circuit = Circuit::from_text(data, &args[1])?;
+    let flows = flow_list(&args[2])?;
+    let found = if args[0] == "1" {
+        check_if_circuit_has_unsigned_stabilizer_flows(data, &circuit, &flows)?
+    } else {
+        let mut rng = Mt19937_64::new(0);
+        sample_if_circuit_has_stabilizer_flows(data, 256, &mut rng, &circuit, &flows)?
+    };
+    Ok(found.iter().map(|&b| if b { 'T' } else { 'F' }).collect())
+}
+
+fn circuit_and_flows(data: &GateDataMap, circuit: &Circuit, flows: &[Flow<{ LANES }>]) -> String {
+    let mut out = circuit.str(data);
+    out.push_str("\n#FLOWS#\n");
+    let lines: Vec<String> = flows.iter().map(|f| f.str()).collect();
+    out.push_str(&lines.join("\n"));
+    out
+}
+
+/// Arguments: whether to keep measurements, the circuit, the flows one a line.
+fn trev(data: &GateDataMap, args: &[String]) -> Result<String, String> {
+    let circuit = Circuit::from_text(data, &args[1])?;
+    let flows = flow_list(&args[2])?;
+    let (inverted, inverted_flows) = circuit_inverse_qec(data, &circuit, &flows, args[0] == "1")?;
+    Ok(circuit_and_flows(data, &inverted, &inverted_flows))
+}
+
+/// Arguments: the circuit and its flows. Reversed, and reversed again with its measurements kept.
+fn trev2(data: &GateDataMap, args: &[String]) -> Result<String, String> {
+    let circuit = Circuit::from_text(data, &args[0])?;
+    let flows = flow_list(&args[1])?;
+    let (once, once_flows) = circuit_inverse_qec(data, &circuit, &flows, false)?;
+    let (twice, twice_flows) = circuit_inverse_qec(data, &once, &once_flows, true)?;
+    Ok(circuit_and_flows(data, &twice, &twice_flows))
+}
+
+fn flowgen(data: &GateDataMap, text: &str) -> Result<String, String> {
+    let found = circuit_flow_generators::<{ LANES }>(data, &Circuit::from_text(data, text)?)?;
+    let lines: Vec<String> = found.iter().map(|f| f.str()).collect();
+    Ok(lines.join("\n"))
+}
+
+/// Arguments: the circuit, the flows one a line. The answer is written as a Python list.
+fn solve(data: &GateDataMap, args: &[String]) -> Result<String, String> {
+    let circuit = Circuit::from_text(data, &args[0])?;
+    let found = solve_for_flow_measurements(data, &circuit, &flow_list(&args[1])?)?;
+    let items: Vec<String> = found
+        .iter()
+        .map(|a| match a {
+            None => "None".to_string(),
+            Some(m) => format!("[{}]", m.iter().map(|k| k.to_string()).collect::<Vec<String>>().join(", ")),
+        })
+        .collect();
+    Ok(format!("[{}]", items.join(", ")))
+}
+
+/// Arguments: whether the input is unknown, the circuit.
+fn missing(data: &GateDataMap, args: &[String]) -> Result<String, String> {
+    let circuit = Circuit::from_text(data, &args[1])?;
+    Ok(missing_detectors(data, &circuit, args[0] == "1")?.str(data))
+}
+
+/// Arguments: the version, whether to skip detectors and observables, the circuit.
+fn qasm(data: &GateDataMap, args: &[String]) -> Result<String, String> {
+    let version: i32 = args[0].parse().map_err(|_| "not a number".to_string())?;
+    export_open_qasm(data, &Circuit::from_text(data, &args[2])?, version, args[1] == "1")
+}
+
+/// Our own generators, by our own two tests of a flow.
+fn selfflows(data: &GateDataMap, text: &str) -> Result<String, String> {
+    let circuit = Circuit::from_text(data, text)?;
+    let found = circuit_flow_generators::<{ LANES }>(data, &circuit)?;
+    let unsigned = check_if_circuit_has_unsigned_stabilizer_flows(data, &circuit, &found)?;
+    let mut rng = Mt19937_64::new(0);
+    let sampled = sample_if_circuit_has_stabilizer_flows(data, 256, &mut rng, &circuit, &found)?;
+    for k in 0..found.len() {
+        if !unsigned[k] || !sampled[k] {
+            return Ok(format!("not a flow: {}", found[k].str()));
+        }
+    }
+    Ok(format!("ok {}", found.len()))
+}
+
+/// `None` where the operation is not one of this file's.
+pub fn answer(data: &GateDataMap, op: &str, args: &[String]) -> Option<Result<String, String>> {
+    Some(match op {
+        "tsim" => tsim(data, &args[0]),
+        "flowgen" => flowgen(data, &args[0]),
+        "solve" => solve(data, args),
+        "missing" => missing(data, args),
+        "qasm" => qasm(data, args),
+        "quirk" => Circuit::from_text(data, &args[0]).and_then(|c| export_quirk_url(data, &c)),
+        "selfflows" => selfflows(data, &args[0]),
+        "cinv" => cinv(data, &args[0]),
+        "trev" => trev(data, args),
+        "trev2" => trev2(data, args),
+        "hasflows" => hasflows(data, args),
+        "dem" => dem(data, args),
+        "regions" => regions(data, args),
+        _ => return None,
+    })
+}

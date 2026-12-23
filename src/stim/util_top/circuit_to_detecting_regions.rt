@@ -1,0 +1,74 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_to_detecting_regions.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `util_top/circuit_to_detecting_regions.{h,cc}`: at each asked-for tick, the Paulis that each asked-for
+//! detector or observable is sensitive to.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::dem::dem_instruction::DemTarget;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::sparse_rev_frame_tracker::SparseUnsignedRevFrameTracker;
+use crate::stabilizers::flex_pauli_string::FlexPauliString;
+
+pub type DetectingRegions<const L: usize> = BTreeMap<DemTarget, BTreeMap<u64, FlexPauliString<L>>>;
+
+pub fn circuit_to_detecting_regions<const L: usize>(
+    data: &GateDataMap,
+    circuit: &Circuit,
+    included_targets: &BTreeSet<DemTarget>,
+    included_ticks: &BTreeSet<u64>,
+    ignore_anticommutation_errors: bool,
+) -> Result<DetectingRegions<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let stats = circuit.compute_stats(data);
+    let num_qubits = stats.num_qubits as usize;
+    let mut tick_index = stats.num_ticks;
+    let mut tracker = SparseUnsignedRevFrameTracker::new(
+        num_qubits,
+        stats.num_measurements,
+        stats.num_detectors,
+        !ignore_anticommutation_errors,
+    );
+    let mut result: DetectingRegions<L> = BTreeMap::new();
+    let mut failure: Result<(), String> = Ok(());
+    circuit.for_each_operation_reverse(&mut |inst: CircuitInstruction<'_>| {
+        if failure.is_err() {
+            return;
+        }
+        if inst.gate_type == GateType::TICK {
+            tick_index -= 1;
+            if included_ticks.contains(&tick_index) {
+                for q in 0..num_qubits {
+                    for target in tracker.xs[q].range() {
+                        if included_targets.contains(target) {
+                            let by_tick = result.entry(*target).or_default();
+                            let region =
+                                by_tick.entry(tick_index).or_insert_with(|| FlexPauliString::new(num_qubits));
+                            let old = region.value.xs.get(q);
+                            region.value.xs.set(q, !old);
+                        }
+                    }
+                    for target in tracker.zs[q].range() {
+                        if included_targets.contains(target) {
+                            let by_tick = result.entry(*target).or_default();
+                            let region =
+                                by_tick.entry(tick_index).or_insert_with(|| FlexPauliString::new(num_qubits));
+                            let old = region.value.zs.get(q);
+                            region.value.zs.set(q, !old);
+                        }
+                    }
+                }
+            }
+        }
+        failure = tracker.undo_gate(&inst);
+    });
+    failure?;
+    tracker.undo_implicit_rzs_at_start_of_circuit()?;
+    Ok(result)
+}

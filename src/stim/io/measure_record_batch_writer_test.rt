@@ -1,0 +1,32 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/measure_record_batch_writer.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `measure_record_batch_writer.test.cc`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::io::measure_record_batch_writer::MeasureRecordBatchWriter;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bits::SimdBits;
+use crate::util_bot::test_util::Runner;
+
+fn basic_usage<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut w = MeasureRecordBatchWriter::new(5, SampleFormat::Format01).unwrap();
+    let mut v = SimdBits::<L>::new(5);
+    v.set(1, true);
+    w.batch_write_bit(&v.words);
+    let mut out = Vec::new();
+    w.write_end(&mut out);
+    assert!(out == b"0\n1\n0\n0\n0\n".to_vec());
+}
+
+pub fn run(t: &mut Runner) {
+    t.start_at_width("MeasureRecordBatchWriter.basic_usage", 64);
+    basic_usage::<1>();
+    t.start_at_width("MeasureRecordBatchWriter.basic_usage", 128);
+    basic_usage::<2>();
+    t.start_at_width("MeasureRecordBatchWriter.basic_usage", 256);
+    basic_usage::<4>();
+}

@@ -1,0 +1,218 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_convert.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `command_convert.cc`: converts data between result formats.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::cmd::command_io::{read_path_or_stdin, read_text_file, Sink};
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::gates::gates::GateDataMap;
+use crate::io::measure_record_reader::{Input, MeasureRecordReader};
+use crate::io::measure_record_writer::MeasureRecordWriter;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bits::SimdBits;
+use crate::util_bot::arg_parse::{
+    check_for_unknown_arguments, find_argument, find_format_argument, find_int64_argument, find_path_argument,
+};
+
+#[derive(Default)]
+struct DataDetails {
+    num_measurements: i64,
+    num_detectors: i64,
+    num_observables: i64,
+    bits_per_shot: i64,
+    include_measurements: bool,
+    include_detectors: bool,
+    include_observables: bool,
+}
+
+fn process_num_flags(args: &[String], details: &mut DataDetails) -> Result<(), String> {
+    details.num_measurements = find_int64_argument("--num_measurements", 0, 0, i64::MAX, args)?;
+    details.num_detectors = find_int64_argument("--num_detectors", 0, 0, i64::MAX, args)?;
+    details.num_observables = find_int64_argument("--num_observables", 0, 0, i64::MAX, args)?;
+
+    details.include_measurements = details.num_measurements > 0;
+    details.include_detectors = details.num_detectors > 0;
+    details.include_observables = details.num_observables > 0;
+    Ok(())
+}
+
+fn process_dem(dem_path: Option<&str>, details: &mut DataDetails) -> Result<(), String> {
+    let path = match dem_path {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    let text = read_text_file(path)?;
+    let dem = DetectorErrorModel::from_text(&text)?;
+    details.num_detectors = dem.count_detectors() as i64;
+    details.num_observables = dem.count_observables() as i64;
+    details.include_detectors = details.num_detectors > 0;
+    details.include_observables = details.num_observables > 0;
+    Ok(())
+}
+
+fn process_circuit(
+    gate_data: &GateDataMap,
+    circuit_path: Option<&str>,
+    types: Option<&str>,
+    details: &mut DataDetails,
+) -> Result<(), String> {
+    let path = match circuit_path {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    let types = match types {
+        Some(t) => t,
+        None => return Err("--types required when passing circuit".to_string()),
+    };
+    let text = read_text_file(path)?;
+    let circuit = Circuit::from_text(gate_data, &text)?;
+    let stats = circuit.compute_stats(gate_data);
+    details.num_measurements = stats.num_measurements as i64;
+    details.num_detectors = stats.num_detectors as i64;
+    details.num_observables = stats.num_observables as i64;
+
+    for &c in types.as_bytes() {
+        let found_duplicate;
+        if c == b'M' {
+            found_duplicate = details.include_measurements;
+            details.include_measurements = true;
+        } else if c == b'D' {
+            found_duplicate = details.include_detectors;
+            details.include_detectors = true;
+        } else if c == b'L' {
+            found_duplicate = details.include_observables;
+            details.include_observables = true;
+        } else {
+            return Err("Unknown type passed to --types".to_string());
+        }
+        if found_duplicate {
+            return Err("Each type in types should only be specified once".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// More bits to a record than this are refused before anything is allocated.
+const MAX_BITS_PER_RECORD: i64 = 1 << 34;
+
+pub fn command_convert<const L: usize, F: FnMut(&[u8])>(
+    gate_data: &GateDataMap,
+    args: &[String],
+    stdin: &dyn Fn() -> Result<Vec<u8>, String>,
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_for_unknown_arguments(
+        &[
+            "--in_format",
+            "--out_format",
+            "--obs_out_format",
+            "--in",
+            "--out",
+            "--obs_out",
+            "--circuit",
+            "--dem",
+            "--types",
+            "--num_measurements",
+            "--num_detectors",
+            "--num_observables",
+            "--bits_per_shot",
+        ],
+        &[],
+        "convert",
+        args,
+    )?;
+
+    let mut details = DataDetails::default();
+
+    let in_format = find_format_argument("--in_format", None, args)?;
+    let out_format = find_format_argument("--out_format", Some(SampleFormat::Format01), args)?;
+    let obs_out_format = find_format_argument("--obs_out_format", Some(SampleFormat::Format01), args)?;
+    let in_path = find_path_argument("--in", args)?;
+    let out_path = find_path_argument("--out", args)?;
+    let obs_out_path = find_path_argument("--obs_out", args)?;
+    let mut input = Input::new(read_path_or_stdin(in_path, stdin)?);
+    let mut out = Sink::new(out_path)?;
+    let mut obs_out = Sink::new(obs_out_path)?;
+
+    // First see if everything was just given directly, then infer from a model, then from a circuit and types.
+    process_num_flags(args, &mut details)?;
+    process_dem(find_argument("--dem", args), &mut details)?;
+    process_circuit(gate_data, find_argument("--circuit", args), find_argument("--types", args), &mut details)
+        .map_err(|e| format!("\x00\x1b[31m{e}\n"))?;
+
+    // Not enough information to infer types: only arbitrary bits can be converted.
+    if !details.include_measurements && !details.include_detectors && !details.include_observables {
+        if out_format == SampleFormat::FormatDets {
+            return Err("\x00\x1b[31mNot enough information given to parse input file to write to dets. Please given a circuit with --types, a DEM file, or explicit number of each desired type\n".to_string());
+        }
+        details.bits_per_shot = find_int64_argument("--bits_per_shot", 0, 0, i64::MAX, args)?;
+        if details.bits_per_shot == 0 {
+            return Err("\x00\x1b[31mNot enough information given to parse input file.\n".to_string());
+        }
+        details.include_measurements = true;
+        details.num_measurements = details.bits_per_shot;
+    }
+
+    let num_m = if details.include_measurements { details.num_measurements } else { 0 };
+    let num_d = if details.include_detectors { details.num_detectors } else { 0 };
+    let num_l = if details.include_observables { details.num_observables } else { 0 };
+    if num_m > MAX_BITS_PER_RECORD || num_d > MAX_BITS_PER_RECORD || num_l > MAX_BITS_PER_RECORD {
+        return Err("too many bits per record".to_string());
+    }
+    let mut reader = MeasureRecordReader::make(in_format, num_m as usize, num_d as usize, num_l as usize);
+    let mut writer = MeasureRecordWriter::make(out_format)?;
+    let mut obs_writer = if obs_out_path.is_some() { Some(MeasureRecordWriter::make(obs_out_format)?) } else { None };
+
+    let mut buf: SimdBits<L> = SimdBits::new(reader.bits_per_record());
+
+    while reader.start_and_read_entire_record(&mut input, &mut buf.words)? {
+        let mut offset = 0;
+        if details.include_measurements {
+            writer.begin_result_type(b'M');
+            for i in 0..num_m as usize {
+                writer.write_bit(buf.get(i));
+            }
+        }
+        offset += reader.num_measurements;
+        if details.include_detectors {
+            writer.begin_result_type(b'D');
+            for i in 0..num_d as usize {
+                writer.write_bit(buf.get(i + offset));
+            }
+        }
+        offset += reader.num_detectors;
+        if details.include_observables {
+            match &mut obs_writer {
+                Some(w) => {
+                    w.begin_result_type(b'L');
+                    for i in 0..num_l as usize {
+                        w.write_bit(buf.get(i + offset));
+                    }
+                }
+                None => {
+                    writer.begin_result_type(b'L');
+                    for i in 0..num_l as usize {
+                        writer.write_bit(buf.get(i + offset));
+                    }
+                }
+            }
+        }
+        if let Some(w) = &mut obs_writer {
+            w.write_end();
+            obs_out.drain(&mut w.out, write);
+        }
+        writer.write_end();
+        out.drain(&mut writer.out, write);
+    }
+
+    out.done(&writer.out, write)?;
+    if let Some(w) = &mut obs_writer {
+        obs_out.done(&w.out, write)?;
+    }
+    Ok(())
+}

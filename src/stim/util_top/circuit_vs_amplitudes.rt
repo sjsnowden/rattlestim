@@ -1,0 +1,183 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_vs_amplitudes.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `circuit_vs_amplitudes.{h,cc}`: a circuit that prepares a stabilizer state given by its amplitudes, and
+//! the amplitudes of the state a circuit prepares. An amplitude is a pair of `f32`, real part first.
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::{GateType, GATE_IS_NOISY, GATE_IS_RESET, GATE_IS_UNITARY, GATE_PRODUCES_RESULTS};
+use crate::gates::gates::GateDataMap;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::simulators::vector_simulator::VectorSimulator;
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::twiddle::{floor_lg2, is_power_of_2};
+use crate::util_top::circuit_inverse_unitary::circuit_inverse_unitary;
+
+/// The first of the largest amplitudes.
+fn biggest_index(state_vector: &[(f32, f32)]) -> usize {
+    let norm = |v: (f32, f32)| v.0 * v.0 + v.1 * v.1;
+    let mut best_index = 0;
+    let mut best_size = norm(state_vector[0]);
+    for k in 1..state_vector.len() {
+        let size = norm(state_vector[k]);
+        if size > best_size {
+            best_size = size;
+            best_index = k;
+        }
+    }
+    best_index
+}
+
+fn compute_occupation(state_vector: &[(f32, f32)]) -> usize {
+    let mut c = 0;
+    for v in state_vector.iter() {
+        if v.0 != 0.0 || v.1 != 0.0 {
+            c += 1;
+        }
+    }
+    c
+}
+
+/// The vector being reduced to the zero state, and the gates applied to it so far.
+struct Reduction<'g> {
+    data: &'g GateDataMap,
+    sim: VectorSimulator,
+    recorded: Circuit,
+    num_qubits: usize,
+    little_endian: bool,
+}
+
+impl<'g> Reduction<'g> {
+    fn target(&self, q: usize) -> GateTarget {
+        let q = if self.little_endian { q } else { self.num_qubits - q - 1 };
+        GateTarget::qubit(q as u32, false)
+    }
+
+    fn apply(&mut self, gate: GateType, target: usize) -> Result<(), String> {
+        self.sim.apply_gate(self.data, gate, target);
+        let targets = [self.target(target)];
+        self.recorded.safe_append(self.data, CircuitInstruction::new(gate, &[], &targets, ""))
+    }
+
+    fn apply2(&mut self, gate: GateType, target: usize, target2: usize) -> Result<(), String> {
+        self.sim.apply_gate2(self.data, gate, target, target2);
+        let targets = [self.target(target), self.target(target2)];
+        self.recorded.safe_append(self.data, CircuitInstruction::new(gate, &[], &targets, ""))
+    }
+
+    fn smooth(&mut self) -> Result<(), String> {
+        let base = self.sim.state[0];
+        self.sim.smooth_stabilizer_state(base)
+    }
+}
+
+/// A circuit that sends `|000...0>` to the state vector. The vector need not be a unit vector.
+pub fn stabilizer_state_vector_to_circuit(
+    data: &GateDataMap,
+    state_vector: &[(f32, f32)],
+    little_endian: bool,
+) -> Result<Circuit, String> {
+    if !is_power_of_2(state_vector.len()) {
+        return Err(format!(
+            "Expected number of amplitudes to be a power of 2. The given state vector had {} amplitudes.",
+            state_vector.len()
+        ));
+    }
+
+    let num_qubits = floor_lg2(state_vector.len()) as usize;
+    let mut sim = VectorSimulator::new(num_qubits);
+    sim.state = state_vector.to_vec();
+    let mut r = Reduction { data, sim, recorded: Circuit::new(), num_qubits, little_endian };
+
+    // Move biggest amplitude to start of state vector.
+    let pivot = biggest_index(state_vector);
+    for q in 0..num_qubits {
+        if (pivot >> q) & 1 != 0 {
+            r.apply(GateType::X, q)?;
+        }
+    }
+    r.smooth()?;
+    let mut occupation = compute_occupation(&r.sim.state);
+    if !is_power_of_2(occupation) {
+        return Err("State vector isn't a stabilizer state.".to_string());
+    }
+
+    // Repeatedly cancel amplitudes
+    while occupation > 1 {
+        let mut k = 1;
+        while k < state_vector.len() {
+            if r.sim.state[k].0 != 0.0 || r.sim.state[k].1 != 0.0 {
+                break;
+            }
+            k += 1;
+        }
+        if k == state_vector.len() {
+            break;
+        }
+
+        // `k` isn't 0, so it has a lowest set bit.
+        let base_qubit = k.trailing_zeros() as usize;
+        for q in base_qubit + 1..num_qubits {
+            if (k >> q) & 1 != 0 {
+                r.apply2(GateType::CX, base_qubit, q)?;
+            }
+        }
+
+        let s = r.sim.state[1 << base_qubit];
+        if s == (-1.0, 0.0) {
+            r.apply(GateType::Z, base_qubit)?;
+        } else if s == (0.0, 1.0) {
+            r.apply(GateType::S_DAG, base_qubit)?;
+        } else if s == (0.0, -1.0) {
+            r.apply(GateType::S, base_qubit)?;
+        }
+        r.apply(GateType::H, base_qubit)?;
+
+        r.smooth()?;
+        if compute_occupation(&r.sim.state) * 2 != occupation {
+            return Err("State vector isn't a stabilizer state.".to_string());
+        }
+        occupation >>= 1;
+    }
+
+    let mut recorded = circuit_inverse_unitary(data, &r.recorded)?;
+    if recorded.count_qubits() < num_qubits {
+        let last = [GateTarget::qubit((num_qubits - 1) as u32, false)];
+        recorded.safe_append(data, CircuitInstruction::new(GateType::I, &[], &last, ""))?;
+    }
+
+    Ok(recorded)
+}
+
+/// The amplitudes of the state the circuit prepares, in Stim's global phase. The circuit is unitary gates and
+/// annotations. As Stim has it, the width is 64 bits.
+pub fn circuit_to_output_state_vector(
+    data: &GateDataMap,
+    circuit: &Circuit,
+    little_endian: bool,
+) -> Result<Vec<(f32, f32)>, String> {
+    let n = circuit.count_qubits();
+    let mut sim: TableauSimulator<1> = TableauSimulator::new(data, Mt19937_64::new(0), n, 0);
+
+    let mut result: Result<(), String> = Ok(());
+    circuit.for_each_operation(&mut |op| {
+        if result.is_err() {
+            return;
+        }
+        let flags = data.get(op.gate_type).flags;
+        if flags & GATE_IS_UNITARY != 0 {
+            result = sim.do_gate(op);
+        } else if flags & (GATE_IS_NOISY | GATE_IS_RESET | GATE_PRODUCES_RESULTS) != 0 {
+            result = Err(format!(
+                "The circuit has no well-defined tableau because it contains noisy or dissipative operations.\n\
+                 The first such operation is: {}",
+                op.str(data)
+            ));
+        }
+        // Otherwise the operation is an annotation like TICK or DETECTOR.
+    });
+    result?;
+
+    Ok(sim.to_state_vector(little_endian))
+}

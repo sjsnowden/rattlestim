@@ -1,0 +1,963 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/frame_simulator.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `frame_simulator.test.cc`, with its inputs and expected values. Where Stim writes to a temporary
+//! file the bytes are collected from the writing function; where it draws random strings ours come from our own
+//! generator, as many times.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::{CircuitInstruction, CircuitStats};
+use crate::circuit::circuit_test::generate_test_circuit_with_all_operations;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::{Gate, GateDataMap};
+use crate::io::measure_record_batch_writer::MeasureRecordBatchWriter;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref::{not_zero, popcnt};
+use crate::mem::simd_word::SimdWord;
+use crate::simulators::frame_simulator::FrameSimulator;
+use crate::simulators::frame_simulator_util::{
+    sample_batch_detection_events, sample_batch_measurements, sample_batch_measurements_writing_results_to_disk,
+};
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn circuit(data: &GateDataMap, text: &str) -> Circuit {
+    Circuit::from_text(data, text).unwrap()
+}
+
+fn bit<const L: usize>(row: &[SimdWord<L>], k: usize) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    (row[k / (64 * L)][(k / 64) % L] >> (k % 64)) & 1 != 0
+}
+
+/// Stim's `sample_batch_measurements` of a circuit's text.
+fn measure<const L: usize>(
+    data: &GateDataMap,
+    text: &str,
+    reference: &SimdBits<L>,
+    shots: usize,
+    transposed: bool,
+) -> SimdBitTable<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    sample_batch_measurements::<L>(data, &circuit(data, text), reference, shots, &mut rng, transposed).unwrap()
+}
+
+fn reference<const L: usize>(data: &GateDataMap, c: &Circuit) -> SimdBits<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    TableauSimulator::<L>::reference_sample_circuit(data, c).unwrap()
+}
+
+/// What `sample_batch_measurements_writing_results_to_disk` writes.
+fn written<const L: usize>(
+    data: &GateDataMap,
+    c: &Circuit,
+    reference_sample: &SimdBits<L>,
+    shots: u64,
+    format: SampleFormat,
+    force_streaming: bool,
+) -> Vec<u8>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut out: Vec<u8> = Vec::new();
+    sample_batch_measurements_writing_results_to_disk::<L, _>(
+        data,
+        c,
+        reference_sample,
+        shots,
+        format,
+        &mut rng,
+        force_streaming,
+        &mut |bytes: &[u8]| out.extend_from_slice(bytes),
+    )
+    .unwrap();
+    out
+}
+
+/// Row `shot` of a transposed table holds exactly the listed measurements.
+fn row_is<const L: usize>(table: &SimdBitTable<L>, shot: usize, ones: &[usize]) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let row = table.row(shot);
+    (0..row.len() * 64 * L).all(|k| bit(row, k) == ones.contains(&k))
+}
+
+fn simulator<'g, const L: usize>(data: &'g GateDataMap, c: &Circuit, batch: usize) -> FrameSimulator<'g, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    FrameSimulator::new(data, c.compute_stats(data), batch, independent_test_rng())
+}
+
+fn text_of<const L: usize>(p: &PauliString<L>, want: &str) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    p.equals(&PauliString::from_str(want).unwrap())
+}
+
+fn get_set_frame<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut stats = CircuitStats { num_qubits: 6, max_lookback: 999, ..CircuitStats::default() };
+    let mut sim: FrameSimulator<L> = FrameSimulator::new(data, stats, 4, independent_test_rng());
+    for k in 0..4 {
+        assert!(text_of(&sim.get_frame(k), "______"));
+    }
+    sim.set_frame(0, PauliString::<L>::from_str("_XYZ__").unwrap().view());
+    assert!(text_of(&sim.get_frame(0), "_XYZ__"));
+    for k in 1..4 {
+        assert!(text_of(&sim.get_frame(k), "______"));
+    }
+    sim.set_frame(3, PauliString::<L>::from_str("ZZZZZZ").unwrap().view());
+    assert!(text_of(&sim.get_frame(0), "_XYZ__"));
+    assert!(text_of(&sim.get_frame(1), "______"));
+    assert!(text_of(&sim.get_frame(2), "______"));
+    assert!(text_of(&sim.get_frame(3), "ZZZZZZ"));
+
+    stats.num_qubits = 501;
+    let mut big: FrameSimulator<L> = FrameSimulator::new(data, stats, 1001, independent_test_rng());
+    let x303 = PauliString::<L>::from_func(false, 501, |k| if k == 303 { b'X' } else { b'_' }).unwrap();
+    big.set_frame(258, x303.view());
+    assert_eq!(big.get_frame(258).view().sparse_str(), "+X303");
+    assert_eq!(big.get_frame(257).view().sparse_str(), "+I");
+}
+
+fn bulk_operation_consistent_with_tableau<const L: usize>(data: &GateDataMap, gate: &Gate) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let tableau = gate.tableau::<L>().unwrap();
+    let stats = CircuitStats { num_qubits: 500, max_lookback: 10, ..CircuitStats::default() };
+    let mut sim: FrameSimulator<L> = FrameSimulator::new(data, stats, 1000, independent_test_rng());
+    let n = tableau.num_qubits;
+    assert!(n == 1 || n == 2);
+    let qubits: [u32; 4] = [101, 403, 202, 100];
+    let targets: Vec<GateTarget> = qubits[..n].iter().map(|&q| GateTarget { data: q }).collect();
+    let mut rng = independent_test_rng();
+    let mut k = 7;
+    while k < 1000 {
+        let mut value = PauliString::<L>::random(500, &mut rng);
+        sim.set_frame(k, value.view());
+        sim.do_gate(CircuitInstruction::new(gate.id, &[], &targets, ""));
+        let at: Vec<usize> = targets.iter().map(|t| t.data as usize).collect();
+        tableau.apply_within(&mut value.ref_mut(), &at);
+        value.sign = false;
+        if !value.equals(&sim.get_frame(k)) {
+            return false;
+        }
+        k += 101;
+    }
+    true
+}
+
+fn bulk_operations_consistent_with_tableau_data<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut checked = 0;
+    for gate in data.items.iter() {
+        if gate.has_known_unitary_matrix() {
+            checked += 1;
+            assert!(bulk_operation_consistent_with_tableau::<L>(data, gate), "{}", gate.name);
+        }
+    }
+    assert!(checked > 40);
+}
+
+fn is_output_possible_promising_no_bare_resets<const L: usize>(
+    data: &GateDataMap,
+    c: &Circuit,
+    output: &[SimdWord<L>],
+) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut tableau_sim = TableauSimulator::<L>::new(data, independent_test_rng(), c.count_qubits(), 0);
+    let mut out_p = 0;
+    let mut pass = true;
+    c.for_each_operation(&mut |op| {
+        if op.gate_type == GateType::M {
+            for k in 0..op.targets.len() {
+                tableau_sim.sign_bias = if bit(output, out_p) { -1 } else { 1 };
+                tableau_sim.do_MZ(CircuitInstruction::new(GateType::M, &[], &op.targets[k..k + 1], ""));
+                if bit(output, out_p) != *tableau_sim.measurement_record.storage.last().unwrap() {
+                    pass = false;
+                }
+                out_p += 1;
+            }
+        } else {
+            tableau_sim.do_gate(op).unwrap();
+        }
+    });
+    pass
+}
+
+fn test_util_is_output_possible<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = circuit(data, "H 0\nCNOT 0 1\nX 0\nM 0\nM 1\n");
+    for (value, possible) in [(0u64, false), (1, true), (2, true), (3, false)] {
+        let mut output: SimdBits<L> = SimdBits::new(2);
+        output.words[0][0] = value;
+        assert_eq!(is_output_possible_promising_no_bare_resets::<L>(data, &c, &output.words), possible);
+    }
+}
+
+fn consistency<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let surface_code_distance_2 = "R 0\nR 1\nR 5\nR 6\ntick\ntick\nR 2\nR 3\nR 4\ntick\nH 2\nH 3\nH 4\ntick\n\
+        CZ 3 0\nCNOT 4 1\ntick\nCZ 3 1\nCNOT 4 6\ntick\nCNOT 2 0\nCZ 3 5\ntick\nCNOT 2 5\nCZ 3 6\ntick\n\
+        H 2\nH 3\nH 4\ntick\nM 2\nM 3\nM 4\ntick\nR 2\nR 3\nR 4\ntick\nH 2\nH 3\nH 4\ntick\n\
+        CZ 3 0\nCNOT 4 1\ntick\nCZ 3 1\nCNOT 4 6\ntick\nCNOT 2 0\nCZ 3 5\ntick\nCNOT 2 5\nCZ 3 6\ntick\n\
+        H 2\nH 3\nH 4\ntick\nM 2\nM 3\nM 4\ntick\ntick\nM 0\nM 1\nM 5\nM 6";
+    for program in [
+        "H 0\nCNOT 0 1\nM 0\nM 1\n",
+        "H 0\nH 1\nCNOT 0 2\nCNOT 1 3\nX 1\nM 0\nM 2\nM 3\nM 1\n",
+        "H 0\nCNOT 0 1\nX 0\nM 0\nM 1\n",
+        "H 0\nCNOT 0 1\nZ 0\nM 0\nM 1\n",
+        "H 0\nM 0\nH 0\nM 0\nR 0\nH 0\nM 0\n",
+        "H 0\nCNOT 0 1\nM 0\nR 0\nM 0\nM 1\n",
+        surface_code_distance_2,
+    ] {
+        let c = circuit(data, program);
+        let reference_sample: SimdBits<L> = reference(data, &c);
+        let samples = measure::<L>(data, program, &reference_sample, 10, true);
+        for k in 0..10 {
+            assert!(
+                is_output_possible_promising_no_bare_resets::<L>(data, &c, samples.row(k)),
+                "impossible output of {program}"
+            );
+        }
+    }
+}
+
+fn sample_batch_measurements_writing_results_to_disk_test<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let text = "X 0\nM 1\nM 0\nM 2\nM 3\n";
+    let c = circuit(data, text);
+    let reference_sample: SimdBits<L> = reference(data, &c);
+    let r = measure::<L>(data, text, &reference_sample, 10, true);
+    for k in 0..10 {
+        assert_eq!(r.row(k)[0][0], 2);
+    }
+    let out = written::<L>(data, &c, &reference_sample, 5, SampleFormat::Format01, false);
+    assert_eq!(out, "0100\n0100\n0100\n0100\n0100\n".as_bytes().to_vec());
+    let out = written::<L>(data, &c, &reference_sample, 5, SampleFormat::FormatB8, false);
+    assert_eq!(out, vec![2u8; 5]);
+    let out = written::<L>(data, &c, &reference_sample, 64, SampleFormat::FormatPtb64, false);
+    let mut want = vec![0u8; 8];
+    want.extend_from_slice(&[0xFF; 8]);
+    want.extend_from_slice(&[0; 16]);
+    assert_eq!(out, want);
+}
+
+fn big_circuit_measurements<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut c = Circuit::new();
+    let mut k = 0;
+    while k < 1250 {
+        c.safe_append_u(data, "X", &[k], &[]).unwrap();
+        k += 3;
+    }
+    for k in 0..1250 {
+        c.safe_append_u(data, "M", &[k], &[]).unwrap();
+    }
+    let reference_sample: SimdBits<L> = reference(data, &c);
+    let mut rng = independent_test_rng();
+    let r = sample_batch_measurements::<L>(data, &c, &reference_sample, 750, &mut rng, true).unwrap();
+    for i in 0..750 {
+        for k in 0..1250 {
+            assert_eq!(r.get(i, k), k % 3 == 0, "{k}");
+        }
+    }
+    let out = written::<L>(data, &c, &reference_sample, 750, SampleFormat::Format01, false);
+    assert_eq!(out.len(), 750 * 1251);
+    for line in out.chunks(1251) {
+        for k in 0..1250 {
+            assert_eq!(line[k], if k % 3 == 0 { b'1' } else { b'0' });
+        }
+        assert_eq!(line[1250], b'\n');
+    }
+    let out = written::<L>(data, &c, &reference_sample, 750, SampleFormat::FormatB8, false);
+    let shot_bytes = 1250usize.div_ceil(8);
+    assert_eq!(out.len(), 750 * shot_bytes);
+    for shot in out.chunks(shot_bytes) {
+        for k in 0..1250 {
+            assert_eq!((shot[k / 8] >> (k % 8)) & 1 != 0, k % 3 == 0);
+        }
+    }
+}
+
+fn run_length_measurement_formats<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut c = Circuit::new();
+    c.safe_append_u(data, "X", &[100, 500, 501, 551, 1200], &[]).unwrap();
+    for k in 0..1250 {
+        c.safe_append_u(data, "M", &[k], &[]).unwrap();
+    }
+    let reference_sample: SimdBits<L> = reference(data, &c);
+    let out = written::<L>(data, &c, &reference_sample, 3, SampleFormat::FormatHits, false);
+    assert_eq!(out, "100,500,501,551,1200\n".repeat(3).into_bytes());
+    let out = written::<L>(data, &c, &reference_sample, 3, SampleFormat::FormatDets, false);
+    assert_eq!(out, "shot M100 M500 M501 M551 M1200\n".repeat(3).into_bytes());
+    let out = written::<L>(data, &c, &reference_sample, 3, SampleFormat::FormatR8, false);
+    let one: [u8; 9] = [100, 255, 144, 0, 49, 255, 255, 138, 49];
+    let mut want = Vec::new();
+    for _ in 0..3 {
+        want.extend_from_slice(&one);
+    }
+    assert_eq!(out, want);
+}
+
+fn big_circuit_random_measurements<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut c = Circuit::new();
+    for k in 0..270 {
+        c.safe_append_u(data, "H_XZ", &[k], &[]).unwrap();
+    }
+    for k in 0..270 {
+        c.safe_append_u(data, "M", &[k], &[]).unwrap();
+    }
+    let reference_sample: SimdBits<L> = reference(data, &c);
+    let mut rng = independent_test_rng();
+    let r = sample_batch_measurements::<L>(data, &c, &reference_sample, 1000, &mut rng, true).unwrap();
+    for k in 0..1000 {
+        assert!(not_zero(r.row(k)), "{k}");
+    }
+}
+
+fn correlated_error<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let none: SimdBits<L> = SimdBits::new(5);
+    let three = |a: u32, b: u32, c: u32| {
+        format!(
+            "CORRELATED_ERROR({a}) X0 X1\nELSE_CORRELATED_ERROR({b}) X1 X2\nELSE_CORRELATED_ERROR({c}) X2 X3\nM 0 1 2 3\n"
+        )
+    };
+    let cases: [(u32, u32, u32, &[usize]); 6] = [
+        (0, 0, 0, &[]),
+        (1, 0, 0, &[0, 1]),
+        (0, 1, 0, &[1, 2]),
+        (0, 0, 1, &[2, 3]),
+        (1, 1, 0, &[0, 1]),
+        (1, 1, 1, &[0, 1]),
+    ];
+    for (a, b, c, ones) in cases {
+        assert!(row_is(&measure::<L>(data, &three(a, b, c), &none, 1, true), 0, ones));
+    }
+    let chain = "CORRELATED_ERROR(1) X0 X1\nELSE_CORRELATED_ERROR(1) X1 X2\nELSE_CORRELATED_ERROR(1) X2 X3\n\
+        CORRELATED_ERROR(1) X3 X4\nM 0 1 2 3 4\n";
+    assert!(row_is(&measure::<L>(data, chain, &none, 1, true), 0, &[0, 1, 3, 4]));
+
+    let n = 10000;
+    let samples = measure::<L>(
+        data,
+        "CORRELATED_ERROR(0.5) X0\nELSE_CORRELATED_ERROR(0.25) X1\nELSE_CORRELATED_ERROR(0.75) X2\nM 0 1 2\n",
+        &none,
+        n,
+        true,
+    );
+    let mut hits = [0usize; 3];
+    for k in 0..n {
+        for q in 0..3 {
+            hits[q] += samples.get(k, q) as usize;
+        }
+    }
+    let n = n as f64;
+    assert!(0.45 * n < hits[0] as f64 && (hits[0] as f64) < 0.55 * n);
+    assert!((0.125 - 0.05) * n < hits[1] as f64 && (hits[1] as f64) < (0.125 + 0.05) * n);
+    assert!((0.28125 - 0.05) * n < hits[2] as f64 && (hits[2] as f64) < (0.28125 + 0.05) * n);
+}
+
+fn quantum_cannot_control_classical<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let none: SimdBits<L> = SimdBits::new(128);
+    for gate in ["CNOT 1 rec[-1]", "CY 1 rec[-1]", "YCZ rec[-1] 1", "XCZ rec[-1] 1", "SWAP 1 rec[-1]"] {
+        // `SWAP` is refused when the circuit is read, the others when it is run.
+        let refused = match Circuit::from_text(data, &format!("M 0\n{gate}\n")) {
+            Err(_) => true,
+            Ok(c) => {
+                let mut rng = independent_test_rng();
+                sample_batch_measurements::<L>(data, &c, &none, 1, &mut rng, true).is_err()
+            }
+        };
+        assert!(refused, "{gate}");
+    }
+}
+
+/// Ours: what comes after a refused instruction must not run, as it may need a result that was never recorded.
+fn nothing_runs_after_a_refusal<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let none: SimdBits<L> = SimdBits::new(128);
+    for (first, bad) in [("", "MPP X0*Z0"), ("", "SPP X0*Z0"), ("M 0\n", "CNOT 1 rec[-1]"), ("M 0\n", "CY 1 rec[-1]"),
+        // Joined with what follows into one instruction when the circuit is read.
+        ("", "CX 1 sweep[0]"),
+        // Looking back before the first result.
+        ("", "CX rec[-1] 1"), ("", "CY rec[-1] 1"), ("M 0\n", "CZ rec[-2] 1"), ("", "DETECTOR rec[-1]"),
+        ("M 0\n", "DETECTOR rec[-1] rec[-5]"), ("M 0\n", "OBSERVABLE_INCLUDE(3) rec[-2]")] {
+        for after in ["TICK", "DETECTOR rec[-1]", "DETECTOR rec[-2]", "OBSERVABLE_INCLUDE(0) rec[-1]", "CX rec[-1] 1", "M 0", bad] {
+            let c = match Circuit::from_text(data, &format!("{first}{bad}\n{after}\n{after}\n")) {
+                Err(_) => continue,
+                Ok(c) => c,
+            };
+            let mut rng = independent_test_rng();
+            assert!(sample_batch_detection_events::<L>(data, &c, 5, &mut rng).is_err(), "{first}{bad} {after}");
+            assert!(sample_batch_measurements::<L>(data, &c, &none, 5, &mut rng, true).is_err(), "{first}{bad} {after}");
+            for streamed in [false, true] {
+                let mut wrote = false;
+                let result = sample_batch_measurements_writing_results_to_disk::<L, _>(
+                    data, &c, &none, 5, SampleFormat::Format01, &mut rng, streamed, &mut |_| wrote = true);
+                assert!(result.is_err() && !wrote, "{first}{bad} {after} streamed: {streamed}");
+            }
+        }
+    }
+}
+
+fn classical_can_control_quantum<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let none: SimdBits<L> = SimdBits::new(128);
+    for gate in ["CX rec[-1] 1", "CY rec[-1] 1", "XCZ 1 rec[-1]", "YCZ 1 rec[-1]"] {
+        let text = format!("X_ERROR(1) 0\nM !0\n{gate}\nM 1\n");
+        assert!(row_is(&measure::<L>(data, &text, &none, 1, true), 0, &[0, 1]), "{gate}");
+    }
+}
+
+fn classical_controls<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let none: SimdBits<L> = SimdBits::new(128);
+    let cases: [(&str, &[usize]); 6] = [
+        ("M 0\nCX rec[-1] 1\nM 1\n", &[]),
+        ("M !0\nCX rec[-1] 1\nM 1\n", &[]),
+        ("X_ERROR(1) 0\nM !0\nCX rec[-1] 1\nM 1\n", &[0, 1]),
+        ("X_ERROR(1) 0\nM 0\nCX rec[-1] 1\nM 1\n", &[0, 1]),
+        ("X_ERROR(1) 0\nM 0\nH 1\nCZ rec[-1] 1\nH 1\nM 1\n", &[0, 1]),
+        ("X_ERROR(1) 0\nM 0\nCY rec[-1] 1\nM 1\n", &[0, 1]),
+    ];
+    for (text, ones) in cases {
+        assert!(row_is(&measure::<L>(data, text, &none, 1, true), 0, ones), "{text}");
+    }
+    let r = measure::<L>(data, "X_ERROR(0.5) 0\nM 0\nCX rec[-1] 1\nM 1\n", &none, 1000, true);
+    let mut hits = 0;
+    for k in 0..1000 {
+        assert_eq!(r.get(k, 0), r.get(k, 1));
+        hits += r.get(k, 0) as usize;
+    }
+    assert!(400 < hits && hits < 600);
+}
+
+fn record_gets_trimmed<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = circuit(data, "M 0 1 2 3 4 5 6 7 8 9");
+    let mut sim: FrameSimulator<L> = simulator(data, &c, 768);
+    let mut writer = MeasureRecordBatchWriter::new(768, SampleFormat::FormatB8).unwrap();
+    let none: SimdBits<L> = SimdBits::new(0);
+    for _ in 0..1000 {
+        c.for_each_operation(&mut |op| sim.do_gate(op));
+        sim.m_record.intermediate_write_unwritten_results_to(&mut writer, &none.words);
+        assert!(sim.m_record.storage.num_major_bits_padded() < 2500);
+    }
+}
+
+fn stream_huge_case<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = circuit(data, "X_ERROR(1) 2\nREPEAT 100000 {\nM 0 1 2 3\n}\n");
+    let none: SimdBits<L> = SimdBits::new(0);
+    let out = written::<L>(data, &c, &none, 256, SampleFormat::FormatB8, false);
+    assert_eq!(out.len(), 256 * 100000 * 4 / 8);
+    assert!(out.iter().all(|&b| b == 0x44));
+}
+
+/// The lines of 30000 results each of the block tests, one per shot.
+fn check_blocks(result: &[u8], shots: usize) {
+    for rep in 0..shots {
+        let s = rep * 30001;
+        let mut k = 0;
+        while k < 30000 {
+            assert_eq!(result[s + k], b'1', "{}", s + k);
+            assert_eq!(result[s + k + 1], b'0', "{}", s + k + 1);
+            assert_eq!(result[s + k + 2], b'0', "{}", s + k + 2);
+            k += 3;
+        }
+        assert_eq!(result[s + 30000], b'\n');
+    }
+}
+
+/// The block and streaming tests; Stim's check the first `checked` of the 3 shots.
+fn blocks<const L: usize>(data: &GateDataMap, force_streaming: bool, checked: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = circuit(data, "REPEAT 10000 {\nX_ERROR(1) 0\nMR 0\nM 0 0\n}\n");
+    let none: SimdBits<L> = SimdBits::new(0);
+    let out = written::<L>(data, &c, &none, 3, SampleFormat::Format01, force_streaming);
+    check_blocks(&out, checked);
+}
+
+fn block_results_single_shot<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    blocks::<L>(data, false, 1);
+}
+
+fn block_results_triple_shot<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    blocks::<L>(data, false, 3);
+}
+
+fn stream_results<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    blocks::<L>(data, true, 1);
+}
+
+fn stream_results_triple_shot<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    blocks::<L>(data, true, 3);
+}
+
+fn stream_many_shots<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = circuit(data, "X_ERROR(1) 1\nM 0 1 2\n");
+    let none: SimdBits<L> = SimdBits::new(0);
+    let out = written::<L>(data, &c, &none, 2049, SampleFormat::Format01, true);
+    assert_eq!(out, "010\n".repeat(2049).into_bytes());
+}
+
+fn measure_y_without_reset_doesnt_reset<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let none: SimdBits<L> = SimdBits::new(0);
+    for (m, counts) in [("MY", [0usize, 0, 10000, 10000, 0, 0]), ("MRY", [0, 0, 10000, 0, 10000, 0])] {
+        let text = format!("RY 0\n{m} 0\n{m} 0\nZ_ERROR(1) 0\n{m} 0\n{m} 0\nZ_ERROR(1) 0\n{m} 0\n{m} 0\n");
+        let r = measure::<L>(data, &text, &none, 10000, false);
+        for k in 0..6 {
+            assert_eq!(popcnt(r.row(k)), counts[k], "{m} {k}");
+        }
+    }
+}
+
+fn resets_vs_measurements<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let check = |text: &str, results: &[u8]| {
+        let mut reference_sample: SimdBits<L> = SimdBits::new(results.len());
+        for (k, &r) in results.iter().enumerate() {
+            reference_sample.words[k / (64 * L)][(k / 64) % L] |= (r as u64) << (k % 64);
+        }
+        let t = measure::<L>(data, text, &reference_sample, 100, true);
+        (0..100).all(|shot| !not_zero(t.row(shot)))
+    };
+    let errors = "H_XZ 0 1 2\nH_YZ 3 4 5\nX_ERROR(1) 0 3 6\nY_ERROR(1) 1 4 7\nZ_ERROR(1) 2 5 8\n";
+    let nine = [0, 1, 1, 1, 0, 1, 1, 1, 0];
+    let twelve = [0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0];
+    assert!(check("RX 0\nRY 1\nRZ 2\nH_XZ 0\nH_YZ 1\nM 0 1 2\n", &[0, 0, 0]));
+    assert!(check(&format!("{errors}MX 0 1 2\nMY 3 4 5\nMZ 6 7 8\n"), &nine));
+    assert!(check(&format!("{errors}MX !0 !1 !2\nMY !3 !4 !5\nMZ !6 !7 !8\n"), &nine));
+    assert!(check(&format!("{errors}MRX 0 1 2\nMRY 3 4 5\nMRZ 6 7 8\nH_XZ 0\nH_YZ 3\nM 0 3 6\n"), &twelve));
+    assert!(check(&format!("{errors}MRX !0 !1 !2\nMRY !3 !4 !5\nMRZ !6 !7 !8\nH_XZ 0\nH_YZ 3\nM 0 3 6\n"), &twelve));
+    let pairs = "H_XZ 0\nH_YZ 1\nZ_ERROR(1) 0 1\nX_ERROR(1) 2\n";
+    let six = [1, 0, 1, 0, 1, 0];
+    assert!(check(&format!("{pairs}MRX 0 0\nMRY 1 1\nMRZ 2 2\n"), &six));
+}
+
+/// The six tests of noisy measurements: `M? (0.05)` flips the record and not the state.
+fn noisy_measurement<const L: usize>(data: &GateDataMap, reset: &str, m: &str, error: &str, after: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let none: SimdBits<L> = SimdBits::new(0);
+    let r = measure::<L>(data, &format!("{reset} 0\n{m}(0.05) 0\n{m} 0\n"), &none, 10000, false);
+    assert!(!not_zero(r.row(1)));
+    let m1 = popcnt(r.row(0));
+    assert!(m1 > 300 && m1 < 700, "{m1}");
+
+    let text = format!("{reset} 0 1\n{error}(1) 0 1\n{m}(0.05) 0 1\n{m} 0 1\n");
+    let r = measure::<L>(data, &text, &none, 5000, false);
+    let m2 = popcnt(r.row(0)) + popcnt(r.row(1));
+    assert!(m2 < 10000 - 300 && m2 > 10000 - 700, "{m2}");
+    assert_eq!(popcnt(r.row(2)), after);
+    assert_eq!(popcnt(r.row(3)), after);
+}
+
+fn noisy_measurement_x<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    noisy_measurement::<L>(data, "RX", "MX", "Z_ERROR", 5000);
+}
+
+fn noisy_measurement_y<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    noisy_measurement::<L>(data, "RY", "MY", "Z_ERROR", 5000);
+}
+
+fn noisy_measurement_z<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    noisy_measurement::<L>(data, "RZ", "MZ", "X_ERROR", 5000);
+}
+
+fn noisy_measurement_reset_x<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    noisy_measurement::<L>(data, "RX", "MRX", "Z_ERROR", 0);
+}
+
+fn noisy_measurement_reset_y<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    noisy_measurement::<L>(data, "RY", "MRY", "Z_ERROR", 0);
+}
+
+fn noisy_measurement_reset_z<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    noisy_measurement::<L>(data, "RZ", "MRZ", "X_ERROR", 0);
+}
+
+fn measure_pauli_product_4body<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let none: SimdBits<L> = SimdBits::new(0);
+    let r = measure::<L>(
+        data,
+        "X_ERROR(0.5) 0 1 2 3\nZ_ERROR(0.5) 0 1 2 3\nMPP X0*X1*X2*X3\nMX 0 1 2 3 4 5\nMPP X2*X3*X4*X5\n\
+         MPP Z0*Z1*Z4*Z5 !Y0*Y1*Y4*Y5\n",
+        &none,
+        10,
+        false,
+    );
+    for k in 0..10 {
+        let v: Vec<bool> = (0..10).map(|m| r.get(m, k)).collect();
+        let (x0123, x2345, mz0145, y0145) = (v[0], v[7], v[8], v[9]);
+        assert_eq!(x0123, v[1] ^ v[2] ^ v[3] ^ v[4]);
+        assert_eq!(x2345, v[3] ^ v[4] ^ v[5] ^ v[6]);
+        assert_eq!(y0145 ^ mz0145, x0123 ^ x2345);
+    }
+}
+
+fn non_deterministic_pauli_product_detectors<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let none: SimdBits<L> = SimdBits::new(0);
+    for m in ["MPP Z8*X9", "MPP X9", "MX 9"] {
+        let r = measure::<L>(data, &format!("{m}\nDETECTOR rec[-1]\n"), &none, 1000, false);
+        let n = popcnt(r.row(0));
+        assert!(400 < n && n < 600, "{m} {n}");
+    }
+}
+
+fn ignores_sweep_controls_when_given_no_sweep_data<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let none: SimdBits<L> = SimdBits::new(0);
+    let r = measure::<L>(data, "CNOT sweep[0] 0\nM 0\nDETECTOR rec[-1]\n", &none, 1000, false);
+    assert_eq!(popcnt(r.row(0)), 0);
+}
+
+/// Stim's `configure_for` is `new` here: a simulator made for no shots and made again for 256.
+fn reconfigure_for<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = circuit(data, "X_ERROR(1) 0\nM 0\nDETECTOR rec[-1]\n");
+    let mut sim: FrameSimulator<L> = simulator(data, &c, 0);
+    let rng = sim.rng.clone();
+    sim = FrameSimulator::new(data, c.compute_stats(data), 256, rng);
+    sim.reset_all();
+    sim.do_circuit(&c);
+    assert_eq!(popcnt(sim.det_record.storage.row(0)), 256);
+}
+
+fn mpad<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let text = "MPAD 0 1\n";
+    let reference_sample: SimdBits<L> = reference(data, &circuit(data, text));
+    let sample = measure::<L>(data, text, &reference_sample, 100, false);
+    for k in 0..100 {
+        assert!(!sample.get(0, k));
+        assert!(sample.get(1, k));
+    }
+}
+
+fn mxxyyzz_basis<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let text = "RX 0 1\nMXX 0 1\nRY 0 1\nMYY 0 1\nRZ 0 1\nMZZ 0 1\n";
+    let reference_sample: SimdBits<L> = reference(data, &circuit(data, text));
+    let sample = measure::<L>(data, text, &reference_sample, 100, false);
+    for k in 0..100 {
+        assert!(!sample.get(0, k));
+        assert!(!sample.get(1, k));
+        assert!(!sample.get(2, k));
+    }
+}
+
+fn mxxyyzz_inversion<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let text = "MXX 0 1 0 !1 !0 1 !0 !1\nMYY 0 1 0 !1 !0 1 !0 !1\nMZZ 0 1 0 !1 !0 1 !0 !1\n";
+    let reference_sample: SimdBits<L> = reference(data, &circuit(data, text));
+    let s = measure::<L>(data, text, &reference_sample, 100, false);
+    for k in 0..100 {
+        assert_eq!(s.get(1, k), !s.get(0, k));
+        assert_eq!(s.get(2, k), !s.get(0, k));
+        assert_eq!(s.get(3, k), s.get(0, k));
+        assert_eq!(s.get(5, k), !s.get(4, k));
+        assert_eq!(s.get(6, k), !s.get(4, k));
+        assert_eq!(s.get(7, k), s.get(4, k));
+        assert_eq!(s.get(8, k), true ^ s.get(0, k) ^ s.get(4, k));
+        assert_eq!(s.get(9, k), !s.get(8, k));
+        assert_eq!(s.get(10, k), !s.get(8, k));
+        assert_eq!(s.get(11, k), s.get(8, k));
+    }
+}
+
+fn runs_on_general_circuit<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = generate_test_circuit_with_all_operations(data);
+    let reference_sample: SimdBits<L> = reference(data, &c);
+    let mut rng = independent_test_rng();
+    let sample = sample_batch_measurements::<L>(data, &c, &reference_sample, 100, &mut rng, false).unwrap();
+    assert!(sample.num_simd_words_minor > 0);
+    assert!(sample.num_simd_words_major > 0);
+}
+
+/// How often each pattern of the three detectors comes up in 1024 * 256 shots, as fractions.
+fn detector_bins<const L: usize>(data: &GateDataMap, heralded: &str, q0: u32, q1: u32) -> [f64; 8]
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = circuit(
+        data,
+        &format!(
+            "MXX {q0} {q1}\nMZZ {q0} {q1}\n{heralded} {q0}\nMXX {q0} {q1}\nMZZ {q0} {q1}\n\
+             DETECTOR rec[-1] rec[-4]\nDETECTOR rec[-2] rec[-5]\nDETECTOR rec[-3]\n"
+        ),
+    );
+    let mut bins = [0usize; 8];
+    let mut sim: FrameSimulator<L> = simulator(data, &c, 1024);
+    let mut n = 0;
+    while n < 1024 * 256 {
+        sim.reset_all();
+        sim.do_circuit(&c);
+        let sample = sim.det_record.storage.transposed();
+        for k in 0..1024 {
+            bins[(sample.row(k)[0][0] & 0xFF) as usize] += 1;
+        }
+        n += 1024;
+    }
+    let mut fractions = [0.0; 8];
+    for k in 0..8 {
+        fractions[k] = bins[k] as f64 / n as f64;
+    }
+    fractions
+}
+
+/// `wanted[k]` is the expected fraction and the tolerance of pattern `k`; patterns 1, 2 and 3 never occur.
+fn check_bins(bins: [f64; 8], first: (f64, f64), rest: [(f64, f64); 4]) {
+    assert!((bins[0] - first.0).abs() <= first.1, "{}", bins[0]);
+    assert!(bins[1] == 0.0 && bins[2] == 0.0 && bins[3] == 0.0);
+    for k in 0..4 {
+        assert!((bins[4 + k] - rest[k].0).abs() <= rest[k].1, "{} {}", 4 + k, bins[4 + k]);
+    }
+}
+
+const ERASE: &str = "HERALDED_ERASE(0.1)";
+const HERALDED: &str = "HERALDED_PAULI_CHANNEL_1(0.05, 0.10, 0.15, 0.25)";
+const ERASE_BINS: [(f64, f64); 4] = [(0.025, 0.02), (0.025, 0.02), (0.025, 0.02), (0.025, 0.02)];
+const HERALDED_BINS: [(f64, f64); 4] = [(0.05, 0.04), (0.10, 0.04), (0.25, 0.04), (0.15, 0.04)];
+
+fn heralded_erase_detect_statistics<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_bins(detector_bins::<L>(data, ERASE, 0, 1), (0.9, 0.05), ERASE_BINS);
+}
+
+fn heralded_pauli_channel_1_statistics<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_bins(detector_bins::<L>(data, HERALDED, 0, 1), (0.45, 0.05), HERALDED_BINS);
+}
+
+fn heralded_erase_statistics_offset_by_2<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_bins(detector_bins::<L>(data, ERASE, 2, 3), (0.9, 0.05), ERASE_BINS);
+}
+
+fn heralded_pauli_channel_1_statistics_offset_by_2<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_bins(detector_bins::<L>(data, HERALDED, 2, 3), (0.45, 0.05), HERALDED_BINS);
+}
+
+/// The three tests of Pauli observables: the two that anticommute with the reset are random and equal, the third is 0.
+fn observable_include_paulis<const L: usize>(data: &GateDataMap, reset: &str, fixed: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = circuit(
+        data,
+        &format!("{reset} 0\nOBSERVABLE_INCLUDE(0) X0\nOBSERVABLE_INCLUDE(1) Y0\nOBSERVABLE_INCLUDE(2) Z0\n"),
+    );
+    let mut sim: FrameSimulator<L> = simulator(data, &c, 1024);
+    sim.reset_all();
+    sim.do_circuit(&c);
+    let n: Vec<usize> = (0..3).map(|k| popcnt(sim.obs_record.row(k))).collect();
+    let random: Vec<usize> = (0..3).filter(|&k| k != fixed).collect();
+    assert_eq!(n[random[0]], n[random[1]]);
+    assert!(n[random[0]] > 300 && n[random[0]] < 700);
+    assert_eq!(n[fixed], 0);
+}
+
+fn observable_include_paulis_rz<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    observable_include_paulis::<L>(data, "RZ", 2);
+}
+
+fn observable_include_paulis_ry<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    observable_include_paulis::<L>(data, "RY", 1);
+}
+
+fn observable_include_paulis_rx<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    observable_include_paulis::<L>(data, "RX", 0);
+}
+
+macro_rules! at_each_width {
+    ($t:ident, $data:ident, $name:literal, $f:ident) => {
+        $t.start_at_width($name, 64);
+        $f::<1>($data);
+        $t.start_at_width($name, 128);
+        $f::<2>($data);
+        $t.start_at_width($name, 256);
+        $f::<4>($data);
+    };
+}
+
+pub fn run(t: &mut Runner) {
+    let data = &GateDataMap::new();
+    at_each_width!(t, data, "FrameSimulator.get_set_frame", get_set_frame);
+    at_each_width!(t, data, "FrameSimulator.bulk_operations_consistent_with_tableau_data", bulk_operations_consistent_with_tableau_data);
+    at_each_width!(t, data, "FrameSimulator.test_util_is_output_possible", test_util_is_output_possible);
+    at_each_width!(t, data, "FrameSimulator.consistency", consistency);
+    at_each_width!(t, data, "FrameSimulator.sample_batch_measurements_writing_results_to_disk", sample_batch_measurements_writing_results_to_disk_test);
+    at_each_width!(t, data, "FrameSimulator.big_circuit_measurements", big_circuit_measurements);
+    at_each_width!(t, data, "FrameSimulator.run_length_measurement_formats", run_length_measurement_formats);
+    at_each_width!(t, data, "FrameSimulator.big_circuit_random_measurements", big_circuit_random_measurements);
+    at_each_width!(t, data, "FrameSimulator.correlated_error", correlated_error);
+    at_each_width!(t, data, "FrameSimulator.quantum_cannot_control_classical", quantum_cannot_control_classical);
+    at_each_width!(t, data, "ours.nothing_runs_after_a_refusal", nothing_runs_after_a_refusal);
+    at_each_width!(t, data, "FrameSimulator.classical_can_control_quantum", classical_can_control_quantum);
+    at_each_width!(t, data, "FrameSimulator.classical_controls", classical_controls);
+    at_each_width!(t, data, "FrameSimulator.record_gets_trimmed", record_gets_trimmed);
+    at_each_width!(t, data, "FrameSimulator.stream_huge_case", stream_huge_case);
+    at_each_width!(t, data, "FrameSimulator.block_results_single_shot", block_results_single_shot);
+    at_each_width!(t, data, "FrameSimulator.block_results_triple_shot", block_results_triple_shot);
+    at_each_width!(t, data, "FrameSimulator.stream_results", stream_results);
+    at_each_width!(t, data, "FrameSimulator.stream_many_shots", stream_many_shots);
+    at_each_width!(t, data, "FrameSimulator.stream_results_triple_shot", stream_results_triple_shot);
+    at_each_width!(t, data, "FrameSimulator.measure_y_without_reset_doesnt_reset", measure_y_without_reset_doesnt_reset);
+    at_each_width!(t, data, "FrameSimulator.resets_vs_measurements", resets_vs_measurements);
+    at_each_width!(t, data, "FrameSimulator.noisy_measurement_x", noisy_measurement_x);
+    at_each_width!(t, data, "FrameSimulator.noisy_measurement_y", noisy_measurement_y);
+    at_each_width!(t, data, "FrameSimulator.noisy_measurement_z", noisy_measurement_z);
+    at_each_width!(t, data, "FrameSimulator.noisy_measurement_reset_x", noisy_measurement_reset_x);
+    at_each_width!(t, data, "FrameSimulator.noisy_measurement_reset_y", noisy_measurement_reset_y);
+    at_each_width!(t, data, "FrameSimulator.noisy_measurement_reset_z", noisy_measurement_reset_z);
+    at_each_width!(t, data, "FrameSimulator.measure_pauli_product_4body", measure_pauli_product_4body);
+    at_each_width!(t, data, "FrameSimulator.non_deterministic_pauli_product_detectors", non_deterministic_pauli_product_detectors);
+    at_each_width!(t, data, "FrameSimulator.ignores_sweep_controls_when_given_no_sweep_data", ignores_sweep_controls_when_given_no_sweep_data);
+    at_each_width!(t, data, "FrameSimulator.reconfigure_for", reconfigure_for);
+    at_each_width!(t, data, "FrameSimulator.mpad", mpad);
+    at_each_width!(t, data, "FrameSimulator.mxxyyzz_basis", mxxyyzz_basis);
+    at_each_width!(t, data, "FrameSimulator.mxxyyzz_inversion", mxxyyzz_inversion);
+    at_each_width!(t, data, "FrameSimulator.runs_on_general_circuit", runs_on_general_circuit);
+    at_each_width!(t, data, "FrameSimulator.heralded_erase_detect_statistics", heralded_erase_detect_statistics);
+    at_each_width!(t, data, "FrameSimulator.heralded_pauli_channel_1_statistics", heralded_pauli_channel_1_statistics);
+    at_each_width!(t, data, "FrameSimulator.heralded_erase_statistics_offset_by_2", heralded_erase_statistics_offset_by_2);
+    at_each_width!(t, data, "FrameSimulator.heralded_pauli_channel_1_statistics_offset_by_2", heralded_pauli_channel_1_statistics_offset_by_2);
+    at_each_width!(t, data, "FrameSimulator.observable_include_paulis_rz", observable_include_paulis_rz);
+    at_each_width!(t, data, "FrameSimulator.observable_include_paulis_ry", observable_include_paulis_ry);
+    at_each_width!(t, data, "FrameSimulator.observable_include_paulis_rx", observable_include_paulis_rx);
+}

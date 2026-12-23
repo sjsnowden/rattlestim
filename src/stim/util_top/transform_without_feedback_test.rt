@@ -1,0 +1,197 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/transform_without_feedback.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `transform_without_feedback.test.cc`, and one test of ours.
+
+#![dialect(Rust)]
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::error_analyzer::{ErrorAnalyzer, ErrorAnalyzerOptions};
+use crate::util_bot::test_util::Runner;
+use crate::util_top::transform_without_feedback::circuit_with_inlined_feedback;
+
+fn parse(data: &GateDataMap, text: &str) -> Circuit {
+    Circuit::from_text(data, text).unwrap()
+}
+
+fn check(input: &str, want: &str) {
+    let data = GateDataMap::new();
+    let actual = circuit_with_inlined_feedback(&data, &parse(&data, input)).unwrap();
+    assert!(actual.equals(&parse(&data, want)));
+}
+
+fn check_same_error_model(input: &str) {
+    let data = GateDataMap::new();
+    let circuit = parse(&data, input);
+    let actual = circuit_with_inlined_feedback(&data, &circuit).unwrap();
+    let options = ErrorAnalyzerOptions {
+        fold_loops: true,
+        allow_gauge_detectors: false,
+        approximate_disjoint_errors_threshold: 0.0,
+        decompose_errors: true,
+        ignore_decomposition_failures: false,
+        block_decomposition_from_introducing_remnant_edges: true,
+    };
+    let dem1 = ErrorAnalyzer::circuit_to_detector_error_model(&data, &circuit, options).unwrap().flattened();
+    let dem2 = ErrorAnalyzer::circuit_to_detector_error_model(&data, &actual, options).unwrap().flattened();
+    assert!(dem1.approx_equals(&dem2, 1e-5));
+}
+
+const LOOP: &str = "R 0 1\n\
+    X_ERROR(0.125) 0 1\n\
+    CX 0 1\n\
+    M 1\n\
+    CX rec[-1] 1\n\
+    DETECTOR rec[-1]\n\
+    REPEAT 30 {\n\
+    X_ERROR(0.125) 0 1\n\
+    CX 0 1\n\
+    M 1\n\
+    CX rec[-1] 1\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    }\n\
+    M 0\n\
+    DETECTOR rec[-1] rec[-2]";
+
+const MPP: &str = "RX 0\n\
+    RY 1\n\
+    RZ 2\n\
+    MPP X0*Y1*Z2 Z5\n\
+    CX rec[-2] 3\n\
+    M 3\n\
+    DETECTOR rec[-1]";
+
+fn basic() {
+    check(
+        "MR 0\n\
+    H 0\n\
+    CX sweep[5] 0\n\
+    CY rec[-1] 0 rec[-1] 0 2 3 rec[-1] 0\n\
+    H 0\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    OBSERVABLE_INCLUDE(2) rec[-1]",
+        "MR 0\n\
+    H 0\n\
+    CX sweep[5] 0\n\
+    OBSERVABLE_INCLUDE(2) rec[-1]\n\
+    CY 2 3\n\
+    H 0\n\
+    M 0\n\
+    DETECTOR rec[-2] rec[-1]\n\
+    OBSERVABLE_INCLUDE(2) rec[-1]",
+    );
+}
+
+fn demolition_feedback() {
+    check(
+        "CX 0 1\n\
+    M 1\n\
+    CX rec[-1] 1\n\
+    CX 0 1\n\
+    M 1\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    OBSERVABLE_INCLUDE(0) rec[-1]",
+        "CX 0 1\n\
+    M 1\n\
+    OBSERVABLE_INCLUDE(0) rec[-1]\n\
+    CX 0 1\n\
+    M 1\n\
+    DETECTOR rec[-1]\n\
+    OBSERVABLE_INCLUDE(0) rec[-1]",
+    );
+}
+
+fn inlined_loop() {
+    check_same_error_model(LOOP);
+    check(
+        LOOP,
+        "R 0 1\n\
+    X_ERROR(0.125) 0 1\n\
+    CX 0 1\n\
+    M 1\n\
+    DETECTOR rec[-1]\n\
+    X_ERROR(0.125) 0 1\n\
+    CX 0 1\n\
+    M 1\n\
+    DETECTOR rec[-1]\n\
+    REPEAT 29 {\n\
+    X_ERROR(0.125) 0 1\n\
+    CX 0 1\n\
+    M 1\n\
+    DETECTOR rec[-3] rec[-1]\n\
+    }\n\
+    M 0\n\
+    DETECTOR rec[-3] rec[-2] rec[-1]",
+    );
+}
+
+fn mpp() {
+    check_same_error_model(MPP);
+    check(
+        MPP,
+        "RX 0\n\
+    RY 1\n\
+    R 2\n\
+    MPP X0*Y1*Z2 Z5\n\
+    M 3\n\
+    DETECTOR rec[-3] rec[-1]",
+    );
+}
+
+fn interleaved_feedback_does_not_reorder_operations() {
+    check(
+        "H 0\n\
+    CZ\n\
+    H 1",
+        "H 0 1",
+    );
+    check(
+        "M 0\n\
+    CX\n\
+    M 1",
+        "M 0 1",
+    );
+    check(
+        "M 0 1\n\
+    CX\n\
+    M 2\n\
+    CX rec[-1] 3\n\
+    M 3\n\
+    DETECTOR rec[-1]",
+        "M 0 1 2 3\n\
+    DETECTOR rec[-2] rec[-1]",
+    );
+}
+
+fn inlined_text(input: &str) -> Option<String> {
+    let data = GateDataMap::new();
+    circuit_with_inlined_feedback(&data, &parse(&data, input)).ok().map(|c| c.str(&data))
+}
+
+/// Ours: feedback with the record second, which Stim 1.16.0 refuses here, is the same feedback with it first.
+fn record_second() {
+    for (second, first) in [("XCZ 1 rec[-1]", "CX rec[-1] 1"), ("YCZ 1 rec[-1]", "CY rec[-1] 1"), ("CZ 1 rec[-1]", "CZ rec[-1] 1")] {
+        for (reset, measure) in [("R", "M"), ("RX", "MX")] {
+            let around = |gate: &str| inlined_text(&format!("{reset} 1\nM 0\n{gate}\n{measure} 1\nDETECTOR rec[-1]"));
+            let expected = around(first);
+            assert!(expected.is_some() && around(second) == expected, "{second} {measure}");
+        }
+    }
+    assert!(inlined_text("M 0\nXCZ rec[-1] 1\nM 1").is_none());
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("circuit_with_inlined_feedback.basic");
+    basic();
+    t.start("circuit_with_inlined_feedback.demolition_feedback");
+    demolition_feedback();
+    t.start("circuit_with_inlined_feedback.loop");
+    inlined_loop();
+    t.start("circuit_with_inlined_feedback.mpp");
+    mpp();
+    t.start("circuit_with_inlined_feedback.interleaved_feedback_does_not_reorder_operations");
+    interleaved_feedback_does_not_reorder_operations();
+    t.start("ours.feedback_with_the_record_second");
+    record_second();
+}

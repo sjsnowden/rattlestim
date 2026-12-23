@@ -1,0 +1,379 @@
+// Copies of code of RattleStim that was ported from Stim 1.16.0, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! What both versions share: the types, and the functions that the speedups didn't change.
+
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
+
+use crate::memory as range;
+use crate::memory as simd_word;
+
+pub type SimdWord<const L: usize> = Simd<u64, L>;
+
+pub fn min_bits_to_num_bits_padded<const L: usize>(min_bits: usize) -> usize
+    // <contract>
+    ensures reached { specs.Width L → min_bits + (64 * L - 1) < 2 ^ 64 }
+    ensures value { specs.Width L → result ≡ specs.words_for L min_bits * (64 * L) }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.Width L × min_bits + (64 * L - 1) < 2 ^ 64) }
+    // </contract>
+{
+    (min_bits + (64 * L - 1)) & !(64 * L - 1)
+}
+
+pub fn min_bits_to_num_simd_words<const L: usize>(min_bits: usize) -> usize
+    // <contract>
+    ensures reached { specs.Width L → min_bits + (64 * L - 1) < 2 ^ 64 }
+    ensures value { specs.Width L → result ≡ specs.words_for L min_bits }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.Width L × min_bits + (64 * L - 1) < 2 ^ 64) }
+    // </contract>
+{
+    min_bits_to_num_bits_padded::<L>(min_bits) / (64 * L)
+}
+
+pub fn zero<const L: usize>() -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+    // <contract>
+    ensures { result ≡ specs.replicate L 0 }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    // </contract>
+{
+    Simd::splat(0)
+}
+
+pub struct SimdBits<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub words: Vec<SimdWord<L>>,
+}
+
+impl<const L: usize> SimdBits<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(min_bits: usize) -> SimdBits<L>
+        // <contract>
+        ensures reached { specs.Width L → min_bits + (64 * L - 1) < 2 ^ 64 }
+        ensures value { specs.Width L → result.words ≡ specs.replicate (specs.words_for L min_bits) (specs.replicate L 0) }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Width L × min_bits + (64 * L - 1) < 2 ^ 64) }
+        // </contract>
+    {
+        SimdBits { words: vec![simd_word::zero(); min_bits_to_num_simd_words::<L>(min_bits)] }
+    }
+
+    pub fn num_simd_words(&self) -> usize
+        // <contract>
+        ensures { result ≡ length self.now.words }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        // </contract>
+    {
+        self.words.len()
+    }
+
+    pub fn num_bits_padded(&self) -> usize
+        // <contract>
+        ensures { result ≡ length self.now.words * (64 * L) }
+        // </contract>
+    {
+        self.words.len() * 64 * L
+    }
+
+    #[inline]
+    pub fn get(&self, k: usize) -> bool
+        // <contract>
+        ensures { specs.Width L → result ≡ specs.bit_of (specs.lane L self.now.words) k }
+        // </contract>
+    {
+        range::get(&self.words, k)
+    }
+}
+
+pub struct SimdBitTable<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_simd_words_major: usize,
+    pub num_simd_words_minor: usize,
+    pub data: SimdBits<L>,
+}
+
+impl<const L: usize> SimdBitTable<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(min_bits_major: usize, min_bits_minor: usize) -> SimdBitTable<L>
+        // <contract>
+        ensures reached {
+            specs.Width L → specs.Sized L (specs.words_for L min_bits_major) (specs.words_for L min_bits_minor)
+        }
+        ensures value {
+            specs.Width L → result ≡ specs.blank L (specs.words_for L min_bits_major) (specs.words_for L min_bits_minor)
+        }
+        total_if { ⊤ }
+        panics_only_if {
+            ¬ (specs.Width L
+                × min_bits_major + (64 * L - 1) < 2 ^ 64
+                × min_bits_minor + (64 * L - 1) < 2 ^ 64
+                × specs.Sized L (specs.words_for L min_bits_major) (specs.words_for L min_bits_minor))
+        }
+        // </contract>
+    {
+        SimdBitTable {
+            num_simd_words_major: min_bits_to_num_simd_words::<L>(min_bits_major),
+            num_simd_words_minor: min_bits_to_num_simd_words::<L>(min_bits_minor),
+            data: SimdBits::new(
+                min_bits_to_num_bits_padded::<L>(min_bits_minor) * min_bits_to_num_bits_padded::<L>(min_bits_major),
+            ),
+        }
+    }
+
+    pub fn num_major_bits_padded(&self) -> usize
+        // <contract>
+        ensures { result ≡ self.now.num_simd_words_major * (64 * L) }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Width L × self.now.num_simd_words_major * (64 * L) < 2 ^ 64) }
+        // </contract>
+    {
+        self.num_simd_words_major * 64 * L
+    }
+
+    pub fn num_minor_bits_padded(&self) -> usize
+        // <contract>
+        ensures { result ≡ self.now.num_simd_words_minor * (64 * L) }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Width L × self.now.num_simd_words_minor * (64 * L) < 2 ^ 64) }
+        // </contract>
+    {
+        self.num_simd_words_minor * 64 * L
+    }
+
+    #[inline]
+    pub fn row(&self, major_index: usize) -> &[SimdWord<L>]
+        // <contract>
+        ensures inside { specs.HasRow self.now major_index }
+        ensures row { result.now ≡ specs.row self.now major_index }
+        total_if { ⊤ }
+        panics_only_if { ¬ (major_index + 1 < 2 ^ 64 × specs.HasRow self.now major_index) }
+        // </contract>
+    {
+        let n = self.num_simd_words_minor;
+        &self.data.words[major_index * n..(major_index + 1) * n]
+    }
+
+    #[inline]
+    pub fn row_mut(&mut self, major_index: usize) -> &mut [SimdWord<L>]
+        // <contract>
+        ensures inside { specs.HasRow self.old major_index }
+        ensures row { result.old ≡ specs.row self.old major_index }
+        ensures rest { self.new ≡ specs.with_row self.old major_index result.new }
+        total_if { ⊤ }
+        panics_only_if { ¬ (major_index + 1 < 2 ^ 64 × specs.HasRow self.old major_index) }
+        // </contract>
+    {
+        let n = self.num_simd_words_minor;
+        &mut self.data.words[major_index * n..(major_index + 1) * n]
+    }
+
+    pub fn get_index_of_bitword(&self, major_index_high: usize, major_index_low: usize, minor_index_high: usize) -> usize
+        // <contract>
+        ensures { result ≡ specs.index_of_bitword L self.now major_index_high major_index_low minor_index_high }
+        total_if { ⊤ }
+        panics_only_if {
+            ¬ (specs.Width L
+                × specs.index_of_bitword L self.now major_index_high major_index_low minor_index_high < 2 ^ 64
+                × major_index_high * 64 * L + major_index_low < 2 ^ 64)
+        }
+        // </contract>
+    {
+        let major_index = major_index_high * 64 * L + major_index_low;
+        major_index * self.num_simd_words_minor + minor_index_high
+    }
+
+    pub fn transposed(&self) -> SimdBitTable<L>
+        // <contract>
+        ensures reached { specs.Width L → specs.CanTurn L self.now }
+        ensures value { specs.Width L → specs.Turns L (self.now.num_simd_words_major * L) self.now result }
+        total_if { specs.Width L }
+        panics_only_if { ¬ (specs.Width L × specs.CanTurn L self.now) }
+        // </contract>
+    {
+        let mut result = SimdBitTable::new(self.num_minor_bits_padded(), self.num_major_bits_padded());
+        self.transpose_into(&mut result);
+        result
+    }
+
+    pub fn transpose_into(&self, out: &mut SimdBitTable<L>)
+        // <contract>
+        ensures reached { specs.Width L → specs.IsWhole L self.now }
+        ensures shape {
+            specs.Width L →
+            out.new.num_simd_words_major ≡ self.now.num_simd_words_minor
+            × out.new.num_simd_words_minor ≡ self.now.num_simd_words_major
+            × length out.new.data.words ≡ length out.old.data.words
+        }
+        ensures value {
+            specs.Width L → specs.TurnedCells L (self.now.num_simd_words_major * L) self.now out.new
+        }
+        total_if {
+            specs.Width L
+            × out.old.num_simd_words_major ≡ self.now.num_simd_words_minor
+            × out.old.num_simd_words_minor ≡ self.now.num_simd_words_major
+        }
+        panics_only_if {
+            ¬ (specs.Width L
+                × specs.IsWhole L self.now
+                × specs.IsWhole L out.old
+                × out.old.num_simd_words_major ≡ self.now.num_simd_words_minor
+                × out.old.num_simd_words_minor ≡ self.now.num_simd_words_major)
+        }
+        // </contract>
+    {
+        assert!(out.num_simd_words_minor == self.num_simd_words_major);
+        assert!(out.num_simd_words_major == self.num_simd_words_minor);
+        for maj_high in 0..self.num_simd_words_major {
+            for min_high in 0..self.num_simd_words_minor {
+                for maj_low in 0..64 * L {
+                    let src = self.get_index_of_bitword(maj_high, maj_low, min_high);
+                    let dst = out.get_index_of_bitword(min_high, maj_low, maj_high);
+                    out.data.words[dst] = self.data.words[src];
+                }
+            }
+        }
+        out.new_exchange_low_indices();
+    }
+}
+
+pub fn get_u64<const L: usize>(a: &[SimdWord<L>], w: usize) -> u64
+where
+    LaneCount<L>: SupportedLaneCount,
+    // <contract>
+    ensures inside { w / L < length a.now }
+    ensures value { result ≡ specs.lane L a.now w }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.Width L × w / L < length a.now) }
+    // </contract>
+{
+    a[w / L][w % L]
+}
+
+pub fn set_u64<const L: usize>(a: &mut [SimdWord<L>], w: usize, v: u64)
+where
+    LaneCount<L>: SupportedLaneCount,
+    // <contract>
+    ensures inside { w / L < length a.old }
+    ensures value { a.new ≡ specs.set a.old (w / L) (specs.set (specs.get_or a.old (w / L) []) (w % L) v) }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.Width L × w / L < length a.old) }
+    // </contract>
+{
+    a[w / L][w % L] = v;
+}
+
+#[inline]
+pub fn get<const L: usize>(a: &[SimdWord<L>], k: usize) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+    // <contract>
+    ensures inside { specs.Width L → k / 64 / L < length a.now }
+    ensures value { specs.Width L → result ≡ specs.bit_of (specs.lane L a.now) k }
+    // </contract>
+{
+    (a[k / (64 * L)][(k / 64) % L] >> (k & 63)) & 1 != 0
+}
+
+pub fn inplace_transpose_64x64_pass(data: &mut [u64], stride: usize, mask: u64, shift: usize)
+    // <contract>
+    ensures { data.new ≡ specs.pass64 stride shift mask data.old }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.Shift shift × specs.HasBlock stride data.old) }
+    // </contract>
+{
+    for k in 0..64 {
+        if k & shift != 0 {
+            continue;
+        }
+        let x = data[stride * k];
+        let y = data[stride * (k + shift)];
+        let a = x & mask;
+        let b = x & !mask;
+        let c = y & mask;
+        let d = y & !mask;
+        data[stride * k] = a | (c << shift);
+        data[stride * (k + shift)] = (b >> shift) | d;
+    }
+}
+
+pub fn inplace_transpose_64x64(data: &mut [u64], stride: usize)
+    // <contract>
+    ensures { data.new ≡ specs.block64 stride data.old }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.HasBlock stride data.old) }
+    // </contract>
+{
+    inplace_transpose_64x64_pass(data, stride, 0x5555555555555555, 1);
+    inplace_transpose_64x64_pass(data, stride, 0x3333333333333333, 2);
+    inplace_transpose_64x64_pass(data, stride, 0x0F0F0F0F0F0F0F0F, 4);
+    inplace_transpose_64x64_pass(data, stride, 0x00FF00FF00FF00FF, 8);
+    inplace_transpose_64x64_pass(data, stride, 0x0000FFFF0000FFFF, 16);
+    inplace_transpose_64x64_pass(data, stride, 0x00000000FFFFFFFF, 32);
+}
+
+#[inline]
+pub fn flip<const L: usize>(a: &mut [SimdWord<L>], k: usize, value: bool)
+where
+    LaneCount<L>: SupportedLaneCount,
+    // <contract>
+    ensures inside { k / (64 * L) < length a.old }
+    ensures value { a.new ≡ specs.flipped L a.old (k / (64 * L)) k value }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.Width L × k / (64 * L) < length a.old) }
+    // </contract>
+{
+    a[k / (64 * L)][(k / 64) % L] ^= (value as u64) << (k & 63);
+}
+
+pub fn transpose_pass<const L: usize>(data: &mut [SimdWord<L>], start: usize, stride: usize, shift: usize, mask: u64)
+where
+    LaneCount<L>: SupportedLaneCount,
+    // <contract>
+    ensures reached {
+        (k : ℕ) → k < 64 * L → bit_and k shift ≡ 0 → start + (k + shift) * stride < length data.old
+    }
+    ensures value { data.new ≡ specs.pass L start stride shift mask data.old }
+    total_if { specs.Width L }
+    panics_only_if { ¬ (specs.Width L × specs.Shift shift × specs.HasSquare L start stride data.old) }
+    // </contract>
+{
+    let m: SimdWord<L> = Simd::splat(mask);
+    let not_m: SimdWord<L> = Simd::splat(!mask);
+    let s: SimdWord<L> = Simd::splat(shift as u64);
+    for k in 0..64 * L {
+        if k & shift == 0 {
+            let i = start + k * stride;
+            let j = start + (k + shift) * stride;
+            let x = data[i];
+            let y = data[j];
+            data[i] = (x & m) | ((y & m) << s);
+            data[j] = ((x & not_m) >> s) | (y & not_m);
+        }
+    }
+}
+
+pub fn xor_assign<const L: usize>(a: &mut [SimdWord<L>], b: &[SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+    // <contract>
+    ensures { length a.old ≤ length b.now → a.new ≡ specs.xored a.old b.now }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    // </contract>
+{
+    for (x, y) in a.iter_mut().zip(b.iter()) {
+        *x = *x ^ *y;
+    }
+}

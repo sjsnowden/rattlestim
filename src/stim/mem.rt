@@ -1,0 +1,16 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+pub mod bit_ref;
+pub mod simd_bit_table;
+pub mod simd_bit_table_test;
+pub mod simd_bits;
+pub mod simd_bits_range_ref;
+pub mod simd_bits_range_ref_test;
+pub mod simd_bits_test;
+pub mod simd_util;
+pub mod simd_util_test;
+pub mod simd_word;
+pub mod simd_word_test;
+pub mod bit_ref_test;
+pub mod sparse_xor_vec;
+pub mod sparse_xor_vec_test;
+pub mod stim_rest_test;

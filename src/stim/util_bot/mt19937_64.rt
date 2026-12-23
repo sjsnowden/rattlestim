@@ -1,0 +1,118 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! `std::mt19937_64`, which Rattle's library does not have.
+//!
+//! It follows the authors' C program `mt19937-64.c` (2004/9/29 version), rewritten in Rattle and changed. Its notice:
+//!
+//! Copyright (C) 2004, Makoto Matsumoto and Takuji Nishimura,
+//! All rights reserved.
+//!
+//! Redistribution and use in source and binary forms, with or without
+//! modification, are permitted provided that the following conditions
+//! are met:
+//!
+//! 1. Redistributions of source code must retain the above copyright
+//! notice, this list of conditions and the following disclaimer.
+//!
+//! 2. Redistributions in binary form must reproduce the above copyright
+//! notice, this list of conditions and the following disclaimer in the
+//! documentation and/or other materials provided with the distribution.
+//!
+//! 3. The names of its contributors may not be used to endorse or promote
+//! products derived from this software without specific prior written
+//! permission.
+//!
+//! THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+//! "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+//! LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+//! A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+//! CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+//! EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+//! PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+//! PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+//! LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+//! NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+//! SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
+
+const NN: usize = 312;
+const MM: usize = 156;
+
+#[derive(Clone)]
+pub struct Mt19937_64 {
+    mt: Vec<u64>,
+    mti: usize,
+}
+
+impl Mt19937_64 {
+    pub fn new(seed: u64) -> Mt19937_64 {
+        let mut mt = vec![0u64; NN];
+        mt[0] = seed;
+        for i in 1..NN {
+            mt[i] = 6364136223846793005u64
+                .wrapping_mul(mt[i - 1] ^ (mt[i - 1] >> 62))
+                .wrapping_add(i as u64);
+        }
+        Mt19937_64 { mt, mti: NN }
+    }
+
+    #[inline]
+    fn mix(high: u64, low: u64, far: u64) -> u64 {
+        let x = (high & 0xFFFF_FFFF_8000_0000) | (low & 0x7FFF_FFFF);
+        far ^ (x >> 1) ^ (0u64.wrapping_sub(x & 1) & 0xB502_6F5A_A966_19E9)
+    }
+
+    /// The same recurrence as one loop over `i` with indices mod `NN`, split so that no index
+    /// needs a remainder.
+    fn twist(&mut self) {
+        let mt: &mut [u64] = &mut self.mt;
+        assert!(mt.len() == NN);
+        for i in 0..NN - MM {
+            mt[i] = Self::mix(mt[i], mt[i + 1], mt[i + MM]);
+        }
+        for i in NN - MM..NN - 1 {
+            mt[i] = Self::mix(mt[i], mt[i + 1], mt[i + MM - NN]);
+        }
+        mt[NN - 1] = Self::mix(mt[NN - 1], mt[0], mt[MM - 1]);
+        self.mti = 0;
+    }
+
+    /// The generator's `operator()`.
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        if self.mti >= NN {
+            self.twist();
+        }
+        let mut x = self.mt[self.mti];
+        self.mti += 1;
+        x ^= (x >> 29) & 0x5555_5555_5555_5555;
+        x ^= (x << 17) & 0x71D6_7FFF_EDA6_0000;
+        x ^= (x << 37) & 0xFFF7_EEE0_0000_0000;
+        x ^= x >> 43;
+        x
+    }
+
+    /// The next `L` numbers, as one word: what `next_u64` gives `L` times.
+    // The position is checked and stored once for all of them. With `next_u64` in a loop, Rattle's machine code
+    // (3237c1496, `-O3 --unproved`) does both for every number.
+    #[inline]
+    pub fn next_word<const L: usize>(&mut self) -> Simd<u64, L>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        if self.mti + L > NN {
+            let mut lanes = [0u64; L];
+            for lane in lanes.iter_mut() {
+                *lane = self.next_u64();
+            }
+            return Simd::from_array(lanes);
+        }
+        let mut x: Simd<u64, L> = Simd::from_slice(&self.mt[self.mti..self.mti + L]);
+        self.mti += L;
+        x ^= (x >> Simd::splat(29)) & Simd::splat(0x5555_5555_5555_5555);
+        x ^= (x << Simd::splat(17)) & Simd::splat(0x71D6_7FFF_EDA6_0000);
+        x ^= (x << Simd::splat(37)) & Simd::splat(0xFFF7_EEE0_0000_0000);
+        x ^= x >> Simd::splat(43);
+        x
+    }
+}

@@ -1,0 +1,561 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_inverse_qec.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `circuit_inverse_qec.test.cc`, and ours: where the port departs from Stim.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gates::GateDataMap;
+use crate::stabilizers::flow::Flow;
+use crate::util_bot::test_util::Runner;
+use crate::util_top::circuit_inverse_qec::circuit_inverse_qec;
+
+/// The reversed circuit and flows are the expected ones. An expected circuit of `None`: the call is refused.
+fn expect<const L: usize>(
+    data: &GateDataMap,
+    circuit: &str,
+    flows: &[&str],
+    keep_measurements: bool,
+    wanted: Option<&str>,
+    wanted_flows: &[&str],
+) where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let circuit = Circuit::from_text(data, circuit).unwrap();
+    let flows: Vec<Flow<L>> = flows.iter().map(|f| Flow::from_str(f).unwrap()).collect();
+    let actual = circuit_inverse_qec::<L>(data, &circuit, &flows, keep_measurements);
+    match wanted {
+        None => assert!(actual.is_err()),
+        Some(text) => {
+            let (inverted, inverted_flows) = actual.unwrap();
+            assert!(inverted.equals(&Circuit::from_text(data, text).unwrap()));
+            assert!(inverted_flows.len() == wanted_flows.len());
+            for k in 0..wanted_flows.len() {
+                assert!(inverted_flows[k].equals(&Flow::from_str(wanted_flows[k]).unwrap()));
+            }
+        }
+    }
+}
+
+fn case_unitary<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.unitary", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        H 0
+        ISWAP 0 1 1 2 3 2
+        S 0 3 4
+    ",
+        &[],
+        false,
+        Some(r"
+        S_DAG 4 3 0
+        ISWAP_DAG 3 2 1 2 0 1
+        H 0
+    "),
+        &[],
+    );
+}
+
+fn case_r_m_det<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.r_m_det", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        R 0
+        M 0
+        DETECTOR rec[-1]
+    ",
+        &[],
+        false,
+        Some(r"
+        R 0
+        M 0
+        DETECTOR rec[-1]
+    "),
+        &[],
+    );
+}
+
+fn case_r_m_det_keep_m<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.r_m_det_keep_m", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        R 0
+        M 0
+        DETECTOR rec[-1]
+    ",
+        &[],
+        true,
+        Some(r"
+        M 0
+        M 0
+        DETECTOR rec[-2] rec[-1]
+    "),
+        &[],
+    );
+}
+
+fn case_two_to_one<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.two_to_one", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        R 0 1
+        CX 0 1
+        M 0 1
+        DETECTOR rec[-1] rec[-2]
+    ",
+        &[],
+        false,
+        Some(r"
+        R 1 0
+        CX 0 1
+        M 1 0
+        DETECTOR rec[-2]
+    "),
+        &[],
+    );
+}
+
+fn case_pass_through<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.pass_through", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        R 0
+        M 0
+        MR 0
+        DETECTOR rec[-1]
+    ",
+        &[],
+        false,
+        Some(r"
+        MR 0
+        M 0
+        M 0
+        DETECTOR rec[-1]
+    "),
+        &[],
+    );
+}
+
+fn case_anticommute<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.anticommute", 64 * L);
+    expect::<L>(
+        data,
+        r"
+            R 0
+            MX 0
+            MR 0
+            DETECTOR rec[-1]
+        ",
+        &[],
+        false,
+        None,
+        &[],
+    );
+}
+
+fn case_noisy_mr<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.noisy_mr", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        MR(0.125) 0 1 2 0 2 4
+        MRX(0.25) 0
+        MRY(0.375) 0
+    ",
+        &[],
+        false,
+        Some(r"
+        MRY 0
+        Z_ERROR(0.375) 0
+        MRX 0
+        Z_ERROR(0.25) 0
+        MR 4 2 0
+        X_ERROR(0.125) 4 2 0
+        MR 2 1 0
+        X_ERROR(0.125) 2 1 0
+    "),
+        &[],
+    );
+}
+
+fn case_noisy_m<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.noisy_m", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        M(0.125) 0 1 2 0 2 4
+        MX(0.25) 0
+        MY(0.375) 0
+    ",
+        &[],
+        false,
+        Some(r"
+        MY(0.375) 0
+        MX(0.25) 0
+        M(0.125) 4 2 0 2 1 0
+    "),
+        &[],
+    );
+}
+
+fn case_noisy_mr_det<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.noisy_mr_det", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        MR(0.125) 0
+        TICK
+        MR(0.25) 0
+        MR(0.375) 0
+        DETECTOR rec[-1]
+    ",
+        &[],
+        false,
+        Some(r"
+        MR 0
+        X_ERROR(0.375) 0
+        MR 0
+        X_ERROR(0.25) 0
+        DETECTOR rec[-1]
+        TICK
+        MR 0
+        X_ERROR(0.125) 0
+    "),
+        &[],
+    );
+}
+
+fn case_m_det<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.m_det", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        R 0 1 2
+        TICK
+        M 0 1 2
+        TICK
+        M 0 1 2
+        DETECTOR(2) rec[-1]
+        DETECTOR(1) rec[-2]
+    ",
+        &[],
+        false,
+        Some(r"
+        R 2 1
+        M 0
+        TICK
+        M 2 1 0
+        TICK
+        M 2 1 0
+        DETECTOR(2) rec[-3]
+        DETECTOR(1) rec[-2]
+    "),
+        &[],
+    );
+}
+
+fn case_mzz<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.mzz", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        MRY 0 1
+        M 0
+        TICK
+        MZZ(0.125) 0 1 2 3
+        TICK
+        M 1
+        MRY 0 1
+        DETECTOR rec[-3] rec[-5] rec[-6]
+    ",
+        &[],
+        false,
+        Some(r"
+        MRY 1 0
+        R 1
+        TICK
+        MZZ(0.125) 2 3 0 1
+        TICK
+        M 0
+        DETECTOR rec[-2] rec[-1]
+        MRY 1 0
+    "),
+        &[],
+    );
+}
+
+fn case_mpp<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.mpp", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        MPP !X0*X1 Y0*Y1 Z0*Z1
+        DETECTOR rec[-1] rec[-2] rec[-3]
+    ",
+        &[],
+        false,
+        Some(r"
+        MPP Z1*Z0 Y1*Y0 X1*!X0
+        DETECTOR rec[-3] rec[-2] rec[-1]
+    "),
+        &[],
+    );
+}
+
+fn case_flow_reverse<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.flow_reverse", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        M 0
+    ",
+        &["1 -> Z0 xor rec[-1]"],
+        false,
+        Some(r"
+        M 0
+    "),
+        &["Z0 -> rec[-1]"],
+    );
+}
+
+fn case_flow_through_mzz<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.flow_through_mzz", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        MZZ 0 1
+    ",
+        &["X0*X1 -> Y0*Y1 xor rec[-1]", "X0*X1 -> X0*X1", "Z0 -> Z1 xor rec[-1]", "Z0 -> Z0"],
+        false,
+        Some(r"
+        MZZ 0 1
+    "),
+        &["Y0*Y1 -> X0*X1 xor rec[-1]", "X0*X1 -> X0*X1", "Z1 -> Z0 xor rec[-1]", "Z0 -> Z0"],
+    );
+}
+
+fn case_flow_through_mzz_h_cx_s<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.flow_through_mzz_h_cx_s", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        MZZ 0 1
+        H 0
+        CX 0 1
+        S 1
+    ",
+        &["X0*X1 -> X0*Z1 xor rec[-1]", "X0*X1 -> Z0*Y1", "Z0 -> Z0*Z1 xor rec[-1]", "Z0 -> X0*Y1"],
+        false,
+        Some(r"
+        S_DAG 1
+        CX 0 1
+        H 0
+        MZZ 0 1
+    "),
+        &["X0*Z1 -> X0*X1 xor rec[-1]", "Z0*Y1 -> X0*X1", "Z0*Z1 -> Z0 xor rec[-1]", "X0*Y1 -> Z0"],
+    );
+}
+
+fn case_flow_flip<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.flow_flip", 64 * L);
+    expect::<L>(
+        data,
+        r"
+        MY 0
+        MRX 0
+        MR 1
+        R 0
+    ",
+        &["Y0*Z1 -> rec[-3] xor rec[-1]", "1 -> Z0*Z1", "1 -> Z1", "1 -> Z0"],
+        false,
+        Some(r"
+        M 0
+        MR 1
+        MRX 0
+        RY 0
+    "),
+        &["1 -> Y0*Z1", "Z0*Z1 -> rec[-3] xor rec[-2]", "Z1 -> rec[-2]", "Z0 -> rec[-3]"],
+    );
+}
+
+fn case_flow_past_end_of_circuit<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.flow_past_end_of_circuit", 64 * L);
+    expect::<L>(
+        data,
+        r"
+            H 0
+        ",
+        &["X300*Z0 -> X300*X0"],
+        false,
+        Some(r"
+        H 0
+    "),
+        &["X300*X0 -> X300*Z0"],
+    );
+}
+
+fn case_obs_include_pauli<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_inverse_qec.obs_include_pauli", 64 * L);
+    expect::<L>(
+        data,
+        r"
+            RX 1
+            OBSERVABLE_INCLUDE[test](1) X1
+        ",
+        &[],
+        false,
+        Some(r"
+        OBSERVABLE_INCLUDE[test](1) X1
+        MX 1
+        OBSERVABLE_INCLUDE(1) rec[-1]
+    "),
+        &[],
+    );
+}
+
+/// Ours. Each case is one that Stim 1.16.0 answers wrongly.
+fn departures(t: &mut Runner, data: &GateDataMap) {
+    // Each target of a repeated reset is one result of the new circuit. Stim writes `rec[-9]` with four.
+    t.start("circuit_inverse_qec_ours.repeated_reset");
+    expect::<4>(
+        data,
+        "R 0\nR 0 0\nM 0 0\nDETECTOR rec[-1]",
+        &[],
+        false,
+        Some("R 0\nM 0 0 0 0\nDETECTOR rec[-3]"),
+        &[],
+    );
+    // The shift after the detector is not its shift.
+    t.start("circuit_inverse_qec_ours.shift_coords");
+    expect::<4>(
+        data,
+        "R 0\nSHIFT_COORDS(2)\nM 0\nDETECTOR(1) rec[-1]\nSHIFT_COORDS(10)",
+        &[],
+        false,
+        Some("R 0\nM 0\nDETECTOR(3) rec[-1]"),
+        &[],
+    );
+    // `rec[0]` and `rec[-1]` are the same result here, so they cancel.
+    t.start("circuit_inverse_qec_ours.result_named_twice");
+    expect::<4>(data, "M 0", &["Z -> Z xor rec[0] xor rec[-1]"], false, Some("M 0"), &["Z -> Z"]);
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    case_unitary::<1>(t, &data);
+    case_unitary::<2>(t, &data);
+    case_unitary::<4>(t, &data);
+    case_r_m_det::<1>(t, &data);
+    case_r_m_det::<2>(t, &data);
+    case_r_m_det::<4>(t, &data);
+    case_r_m_det_keep_m::<1>(t, &data);
+    case_r_m_det_keep_m::<2>(t, &data);
+    case_r_m_det_keep_m::<4>(t, &data);
+    case_two_to_one::<1>(t, &data);
+    case_two_to_one::<2>(t, &data);
+    case_two_to_one::<4>(t, &data);
+    case_pass_through::<1>(t, &data);
+    case_pass_through::<2>(t, &data);
+    case_pass_through::<4>(t, &data);
+    case_anticommute::<1>(t, &data);
+    case_anticommute::<2>(t, &data);
+    case_anticommute::<4>(t, &data);
+    case_noisy_mr::<1>(t, &data);
+    case_noisy_mr::<2>(t, &data);
+    case_noisy_mr::<4>(t, &data);
+    case_noisy_m::<1>(t, &data);
+    case_noisy_m::<2>(t, &data);
+    case_noisy_m::<4>(t, &data);
+    case_noisy_mr_det::<1>(t, &data);
+    case_noisy_mr_det::<2>(t, &data);
+    case_noisy_mr_det::<4>(t, &data);
+    case_m_det::<1>(t, &data);
+    case_m_det::<2>(t, &data);
+    case_m_det::<4>(t, &data);
+    case_mzz::<1>(t, &data);
+    case_mzz::<2>(t, &data);
+    case_mzz::<4>(t, &data);
+    case_mpp::<1>(t, &data);
+    case_mpp::<2>(t, &data);
+    case_mpp::<4>(t, &data);
+    case_flow_reverse::<1>(t, &data);
+    case_flow_reverse::<2>(t, &data);
+    case_flow_reverse::<4>(t, &data);
+    case_flow_through_mzz::<1>(t, &data);
+    case_flow_through_mzz::<2>(t, &data);
+    case_flow_through_mzz::<4>(t, &data);
+    case_flow_through_mzz_h_cx_s::<1>(t, &data);
+    case_flow_through_mzz_h_cx_s::<2>(t, &data);
+    case_flow_through_mzz_h_cx_s::<4>(t, &data);
+    case_flow_flip::<1>(t, &data);
+    case_flow_flip::<2>(t, &data);
+    case_flow_flip::<4>(t, &data);
+    case_flow_past_end_of_circuit::<1>(t, &data);
+    case_flow_past_end_of_circuit::<2>(t, &data);
+    case_flow_past_end_of_circuit::<4>(t, &data);
+    case_obs_include_pauli::<1>(t, &data);
+    case_obs_include_pauli::<2>(t, &data);
+    case_obs_include_pauli::<4>(t, &data);
+    departures(t, &data);
+}

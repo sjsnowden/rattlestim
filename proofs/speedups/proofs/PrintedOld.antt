@@ -1,0 +1,156 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod PrintedOld ⦃this_target : ThisTarget⦄ where
+
+-- `write_table_data` before its speedup writes the shots.
+
+from RattleGenerated.Prelude use
+    List, [], cond, inl, inr, length, min, refl, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+from Rattle.std.contracts use string-String-read-Hidden
+use Rattle.speedups.crate.needs as needs
+from Rattle.speedups.crate.proofs.Blocks use Wide
+from Rattle.speedups.crate.proofs.Flipping use Flipping, all_shots, one_shot, row_after
+from Rattle.speedups.crate.proofs.Printing use
+    Single, all_printed, bit_inside, lanes_read, one_bit, ptb_rows_from, short_row, shots_same, single_made, single_result, whole_shot
+from Rattle.speedups.crate.proofs.Facts use one_more
+from Rattle.speedups.crate.proofs.Transposed use each_wide
+from Rattle.speedups.specs use
+    FlippedTurns, Width, Writer, first_prefix, fresh, lane, lanes_for, ptb_rows, row, shot_lane, shot_written, shots_written, split_at,
+    table_bytes, table_result
+from std.List use append-nil
+from native.Nat use mod-eq_of_lt, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub old-write_table_data-returns-then-rem-ne0 {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → needs.old-write_table_data-returns-then-rem-ne0-goal {𝓁}
+old-write_table_data-returns-then-rem-ne0 generics known width =
+  elim known.matches!match-format.branch [
+  | inl way ↦ grind only (way, known.if-rem-ne0.is, known.to_string.ensures.value, known.end-out, append-nil)
+  | inr way ↦ absurd (grind only (way, known.if-matches.is))
+  ]
+
+pub old-write_table_data-returns-then-matches {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → needs.old-write_table_data-returns-then-matches-goal {𝓁}
+old-write_table_data-returns-then-matches generics known width =
+  let count : known.loop-s.s ≡ known.args.num_shots / 2 ^ 6 =
+    omega only (known.loop-s.is-between, known.loop-s-test.is, known.f64s.is) in
+  let bytes = known.end-out ∙ known.loop-s.invariant width
+    ∙ ap (λ count. ptb_rows generics.L known.args.num_measurements known.args.reference_sample.now known.args.table.now count
+        known.args.out.old) count
+    ∙ ptb_rows_from generics.L known.args.num_measurements known.args.reference_sample.now known.args.table.now
+        (known.args.num_shots / 2 ^ 6) known.args.out.old in
+  elim known.matches!match-format.branch [
+  | inl way ↦ grind only (way, known.if-rem-ne0.is, bytes)
+  | inr way ↦ absurd (grind only (way, known.if-matches.is))
+  ]
+
+pub old-write_table_data-loop-m-2-preserved {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → needs.old-write_table_data-loop-m-2-preserved-goal {𝓁}
+old-write_table_data-loop-m-2-preserved generics known width =
+  let (from, below, so_far, _) = known.loop-m-2.invariant width in
+  ( omega only (from, known.m-2.is)
+  , omega only (known.loop-m-2-test.is, known.m-2.is)
+  , one_bit (lane generics.L known.row-row.result.now) _ known.loop-m-2.m known.m-2.result _ _ known.loop-m-2.w
+      known.borrow-write_bit.new from so_far (known.get-2.ensures.value width) known.write_bit.ensures.value known.m-2.is
+  , bit_inside generics.L known.loop-m-2.m (length known.row-row.result.now) known.m-2.result width
+      (known.get-2.ensures.inside width) known.m-2.is
+  )
+
+pub old-write_table_data-loop-m-3-preserved {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → needs.old-write_table_data-loop-m-3-preserved-goal {𝓁}
+old-write_table_data-loop-m-3-preserved generics known width within =
+  let (from, below, so_far, _) = known.loop-m-3.invariant width within in
+  ( omega only (from, known.m-2.is)
+  , omega only (known.loop-m-3-test.is, known.m-2.is)
+  , one_bit (lane generics.L known.row-row.result.now) _ known.loop-m-3.m known.m-2.result _ _ known.loop-m-3.w
+      known.borrow-write_bit-2.new from so_far (known.get-3.ensures.value width) known.write_bit-2.ensures.value known.m-2.is
+  , bit_inside generics.L known.loop-m-3.m (length known.row-row.result.now) known.m-2.result width
+      (known.get-3.ensures.inside width) known.m-2.is
+  )
+
+pub old-write_table_data-loop-shot-preserved {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → needs.old-write_table_data-loop-shot-preserved-goal {𝓁}
+old-write_table_data-loop-shot-preserved generics known width within =
+  let (from_2, below_2, so_far_2, _) = known.loop-m-2.invariant width in
+  let (from_3, below_3, so_far_3, reach) = known.loop-m-3.invariant width within in
+  let next : (known.loop-shot.shot + 1) % address_space known.target ≡ known.loop-shot.shot + 1 =
+    mod-eq_of_lt (omega only (known.loop-shot-test.is, known.ranges.num_shots)) in
+  let j_is : known.loop-j.j ≡ T / 2 ^ 3 = omega only (known.loop-j.is-between, known.loop-j-test.is, known.n8.is) in
+  let start_is : known.m.result ≡ T / 2 ^ 3 * 2 ^ 3 =
+    known.m.is
+    ∙ mod-eq_of_lt (omega only (known.n8.is, within, known.ranges.num_measurements))
+    ∙ ap (λ n. n * 2 ^ 3) known.n8.is in
+  let m2_is : known.loop-m-2.m ≡ T = omega only (below_2, known.loop-m-2-test.is) in
+  let m3_is : known.loop-m-3.m ≡ known.args.num_measurements = omega only (below_3, known.loop-m-3-test.is) in
+  let one : known.borrow-write_end.new ≡ shot_written known.args.num_measurements T known.if-transition-eq0.prefix_1
+        known.args.dets_prefix_2 (lane generics.L known.row-row.result.now) known.loop-shot.w =
+    whole_shot (lane generics.L known.row-row.result.now) known.args.num_measurements T known.if-transition-eq0.prefix_1
+      known.args.dets_prefix_2 known.loop-j.j known.m.result known.loop-m-2.m known.loop-m-3.m known.loop-shot.w
+      known.borrow-begin_result_type.new known.loop-j.w known.loop-m-2.w known.borrow-begin_result_type-2.new known.loop-m-3.w
+      known.borrow-write_end.new known.begin_result_type.ensures.value (known.loop-j.invariant width).0 j_is start_is so_far_2
+      m2_is known.begin_result_type-2.ensures.value so_far_3 m3_is known.write_end.ensures.value in
+  let f : ℕ → ℕ → ℕ = λ s. lane generics.L (row known.transposed_vs_ref-result.result s) in
+  let printed : known.borrow-write_end.new ≡ shots_written known.args.num_measurements T known.if-transition-eq0.prefix_1
+        known.args.dets_prefix_2 f (known.loop-shot.shot + 1) known.in_ok-w.field-0 =
+    one
+    ∙ (λ t. shot_written known.args.num_measurements T known.if-transition-eq0.prefix_1 known.args.dets_prefix_2
+        (lane generics.L (known.row-row.ensures.row t)) ((known.loop-shot.invariant width within).0 t))
+    ∙ sym (one_more (λ s. shot_written known.args.num_measurements T known.if-transition-eq0.prefix_1
+        known.args.dets_prefix_2 (f s)) known.loop-shot.shot known.in_ok-w.field-0) in
+  let size : length known.row-row.result.now ≤ known.transposed_vs_ref-result.result.num_simd_words_minor =
+    omega only (ap length known.row-row.ensures.row, short_row known.transposed_vs_ref-result.result known.loop-shot.shot) in
+  let wide : length known.row-row.result.now * (64 * generics.L)
+      ≤ known.transposed_vs_ref-result.result.num_simd_words_minor * (64 * generics.L) = mul-le-mul_right (64 * generics.L) size in
+  ( printed ∙ ap (λ count. shots_written known.args.num_measurements T known.if-transition-eq0.prefix_1
+        known.args.dets_prefix_2 f count known.in_ok-w.field-0) (sym next)
+  , λ _. omega only (wide, reach, m3_is)
+  )
+  where
+    T : ℕ
+    T = known.if-transition-eq0.transition
+
+pub old-write_table_data-returns {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → needs.old-write_table_data-returns-goal {𝓁}
+old-write_table_data-returns generics known width =
+  ( single_result known.args.num_shots single
+  , all_printed generics.L (known.args.table.now.num_simd_words_major * generics.L)
+      known.args.num_shots known.loop-shot.shot known.args.num_measurements known.if-transition-eq0.transition
+      known.if-transition-eq0.prefix_1 known.args.dets_prefix_1 known.args.dets_prefix_2 known.args.dets_prefix_transition width
+      known.args.reference_sample.now known.args.table.now known.transposed_vs_ref-result.result known.args.format known.loop-shot.w
+      known.in_ok-w.field-0 known.args.out.old known.args.out.new
+      (known.transposed_vs_ref-result.ensures.value width)
+      (λ _ _ below. below)
+      single (single_made single known.make-w.ensures.value known.in_ok-w.is)
+      (omega only (known.loop-shot.is-between, known.loop-shot-test.is))
+      split.0 split.1 split.2 (known.loop-shot.invariant width split.2).0 (known.loop-shot.invariant width split.2).1
+      known.append.ensures.elements
+  )
+  where
+    single : Single known.args.format
+    single = elim known.matches!match-format.branch [
+      | inl way ↦ absurd (grind only (way, known.if-matches.is))
+      | inr way ↦ elim way.matches!in_default.is [
+        | inl a ↦ inl a.is
+        | inr (inl a) ↦ inr (inl a.is)
+        | inr (inr (inl a)) ↦ inr (inr (inl a.is))
+        | inr (inr (inr (inl a))) ↦ inr (inr (inr (inl a.is)))
+        | inr (inr (inr (inr a))) ↦ inr (inr (inr (inr a.is)))
+        ]
+      ]
+    split : (known.if-transition-eq0.transition
+          ≡ split_at known.args.num_measurements known.args.dets_prefix_1 known.args.dets_prefix_2 known.args.dets_prefix_transition)
+        × (known.if-transition-eq0.prefix_1
+          ≡ first_prefix known.args.dets_prefix_1 known.args.dets_prefix_2 known.args.dets_prefix_transition)
+        × (known.if-transition-eq0.transition ≤ known.args.num_measurements)
+    split = elim known.if-transition-eq0.branch [
+      | inl way ↦ (grind only way, grind only way, omega only way.transition-is)
+      | inr way ↦ elim way.after-if-prefix_1-dets_prefix_2.branch [
+        | inl whole ↦ elim whole.after-if-prefix_1-dets_prefix_2-else-transition-eq0.branch [
+          | inl a ↦ (grind only (way, whole, a), grind only way, omega only (way.transition-is, whole.transition-is))
+          | inr a ↦ (grind only (way, whole, a), grind only way, omega only (way.transition-is, whole.transition-is))
+          ]
+        | inr part ↦ (grind only (way, part), grind only way,
+            omega only (way.transition-is, part.transition-is, part.if-transition-num_measurements.is))
+        ]
+      ]

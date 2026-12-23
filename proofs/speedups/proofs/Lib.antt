@@ -1,0 +1,33 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Blocks
+pub mod Copying
+pub mod Exchange
+pub mod Facts
+pub mod Filling
+pub mod FirstRows
+pub mod NewPasses
+pub mod NewSquare
+pub mod OldSquare
+pub mod Pass
+pub mod Quads
+pub mod Flipping
+pub mod Bytes
+pub mod PrintedBytes
+pub mod PrintedNew
+pub mod PrintedOld
+pub mod Printing
+pub mod Shapes
+pub mod Shots
+pub mod Tables
+pub mod Transposed
+pub mod Turning
+pub mod Writer
+pub mod Writing
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from native.List use elements, lengths
+
+pub ruleset default_tactic = (with_elements, elements)

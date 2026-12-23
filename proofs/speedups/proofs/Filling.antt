@@ -1,0 +1,74 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+-- Cells of a table of words, written one at a time.
+
+from RattleGenerated.Prelude use
+    List, [], inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.speedups.crate.proofs.Copying use one_place
+from Rattle.speedups.crate.proofs.Turning use below_quotient, get_gathered, lane_digits, length_gathered
+from Rattle.speedups.specs use Width, Word, block64, cell, gathered, turned, words_for
+from native.Decide use ℕ_discrete
+from native.List use ext_get_or, get_or, get_or-set-ne, get_or-set_same, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub words_for_whole : (L : ℕ) → Width L → (m : ℕ) → words_for L (m * (64 * L)) ≡ m
+words_for_whole L width m = elim width [
+  | inl is ↦ subst (λ L. words_for L (m * (64 * L)) ≡ m) (sym is) omega
+  | inr (inl is) ↦ subst (λ L. words_for L (m * (64 * L)) ≡ m) (sym is) omega
+  | inr (inr is) ↦ subst (λ L. words_for L (m * (64 * L)) ≡ m) (sym is) omega
+]
+
+abbrev pub written : (L n r u v : ℕ) → List Word → List Word
+written L n r u v words = set words (r * n + u / L) (set (get_or words (r * n + u / L) []) (u % L) v)
+
+pub cell_same : (L n r u v : ℕ) (words : List Word) → Width L → r * n + u / L < length words
+    → length (get_or words (r * n + u / L) []) ≡ L → cell L n (written L n r u v words) r u ≡ v
+cell_same L n r u v words width inside long =
+  ap (λ word. get_or word (u % L) 0) (get_or-set_same words (r * n + u / L) _ [] inside)
+  ∙ get_or-set_same (get_or words (r * n + u / L) []) (u % L) v 0
+    (omega only (long, (lane_digits L width u).1))
+
+pub cell_other : (L n r u v r' u' : ℕ) (words : List Word) → Width L → r * n + u / L < length words
+    → u < n * L → u' < n * L
+    → (r' ≢ r) ⊎ (u' ≢ u) → cell L n (written L n r u v words) r' u' ≡ cell L n words r' u'
+cell_other L n r u v r' u' words width inside in_u in_u' differ = go (ℕ_discrete (r * n + u / L) (r' * n + u' / L))
+  where
+    word : Word
+    word = get_or words (r * n + u / L) []
+    low : (u : ℕ) → u < n * L → u / L < n
+    low u below = below_quotient (u / L) u L n (omega only (lane_digits L width u).0) below
+    go : Dec (r * n + u / L ≡ r' * n + u' / L)
+        → cell L n (written L n r u v words) r' u' ≡ cell L n words r' u'
+    go (no apart) = ap (λ word. get_or word (u' % L) 0) (get_or-set-ne words _ _ _ [] apart)
+    go (yes same) =
+      ap (λ place. get_or (get_or (written L n r u v words) place []) (u' % L) 0) (sym same)
+      ∙ ap (λ word. get_or word (u' % L) 0) (get_or-set_same words (r * n + u / L) _ [] inside)
+      ∙ get_or-set-ne word (u % L) (u' % L) v 0 lanes
+      ∙ ap (λ place. get_or (get_or words place []) (u' % L) 0) same
+      where
+        both : (r ≡ r') × (u / L ≡ u' / L)
+        both = one_place n r r' (u / L) (u' / L) (low u in_u) (low u' in_u') same
+        lanes : u % L ≢ u' % L
+        lanes same_lane = elim differ [
+          | inl rows ↦ rows (sym both.0)
+          | inr columns ↦ columns (
+              (lane_digits L width u').0 ∙ (λ t. sym both.1 t * L + sym same_lane t) ∙ sym (lane_digits L width u).0)
+        ]
+
+-- A block read from the table is the block that `turned` speaks of.
+pub block_read : (L n : ℕ) (words : List Word) (block : List ℕ) (first u w k r : ℕ)
+    → first ≡ 64 * u → r ≡ w * 64 + k → k < 64 → length block ≡ 64
+    → ((q : ℕ) → q < 64 → get_or block q 0 ≡ cell L n words (first + q) w)
+    → get_or (block64 1 block) k 0 ≡ turned L n words r u
+block_read L n words block first u w k r first_is r_is below long read =
+  (λ t. get_or (block64 1 (block_is t)) (place t) 0)
+  where
+    row : w ≡ r / 64
+    row = omega only (r_is, below)
+    place : k ≡ r % 64
+    place = omega only (r_is, below)
+    cells : ℕ → ℕ
+    cells q = cell L n words (64 * u + q) (r / 64)
+    block_is : block ≡ gathered cells 64
+    block_is = ext_get_or 0 block (gathered cells 64) (long ∙ sym (length_gathered cells 64)) (λ q in_q.
+      let in_64 : q < 64 = omega only (in_q, long) in
+      read q in_64 ∙ (λ t. cell L n words (first_is t + q) (row t)) ∙ sym (get_gathered cells 64 q in_64))

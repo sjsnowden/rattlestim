@@ -1,0 +1,358 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_bit_table.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use std::simd::{LaneCount, SupportedLaneCount};
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as range;
+use crate::mem::simd_word::{
+    self, inplace_transpose_square, min_bits_to_num_bits_padded, min_bits_to_num_simd_words, SimdWord,
+};
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+#[derive(Clone, Debug)]
+pub struct SimdBitTable<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_simd_words_major: usize,
+    pub num_simd_words_minor: usize,
+    pub data: SimdBits<L>,
+}
+
+impl<const L: usize> SimdBitTable<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(min_bits_major: usize, min_bits_minor: usize) -> SimdBitTable<L> {
+        SimdBitTable {
+            num_simd_words_major: min_bits_to_num_simd_words::<L>(min_bits_major),
+            num_simd_words_minor: min_bits_to_num_simd_words::<L>(min_bits_minor),
+            data: SimdBits::new(
+                min_bits_to_num_bits_padded::<L>(min_bits_minor) * min_bits_to_num_bits_padded::<L>(min_bits_major),
+            ),
+        }
+    }
+
+    pub fn num_major_bits_padded(&self) -> usize {
+        self.num_simd_words_major * 64 * L
+    }
+
+    pub fn num_minor_bits_padded(&self) -> usize {
+        self.num_simd_words_minor * 64 * L
+    }
+
+    #[inline]
+    pub fn row(&self, major_index: usize) -> &[SimdWord<L>] {
+        let n = self.num_simd_words_minor;
+        &self.data.words[major_index * n..(major_index + 1) * n]
+    }
+
+    #[inline]
+    pub fn row_mut(&mut self, major_index: usize) -> &mut [SimdWord<L>] {
+        let n = self.num_simd_words_minor;
+        &mut self.data.words[major_index * n..(major_index + 1) * n]
+    }
+
+    pub fn two_rows_mut(&mut self, first: usize, second: usize) -> (&mut [SimdWord<L>], &mut [SimdWord<L>]) {
+        assert!(first != second);
+        let n = self.num_simd_words_minor;
+        let (low, high) = self.data.words.split_at_mut(first.max(second) * n);
+        let low_row = &mut low[first.min(second) * n..first.min(second) * n + n];
+        let high_row = &mut high[..n];
+        if first < second {
+            (low_row, high_row)
+        } else {
+            (high_row, low_row)
+        }
+    }
+
+    pub fn get(&self, major: usize, minor: usize) -> bool {
+        range::get(self.row(major), minor)
+    }
+
+    pub fn set(&mut self, major: usize, minor: usize, value: bool) {
+        range::set(self.row_mut(major), minor, value)
+    }
+
+    pub fn xor_row_into(&mut self, src: usize, dst: usize) {
+        let n = self.num_simd_words_minor;
+        for k in 0..n {
+            let v = self.data.words[src * n + k];
+            self.data.words[dst * n + k] = self.data.words[dst * n + k] ^ v;
+        }
+    }
+
+    pub fn get_index_of_bitword(&self, major_index_high: usize, major_index_low: usize, minor_index_high: usize) -> usize {
+        let major_index = major_index_high * 64 * L + major_index_low;
+        major_index * self.num_simd_words_minor + minor_index_high
+    }
+
+    pub fn identity(n: usize) -> SimdBitTable<L> {
+        let mut result = SimdBitTable::new(n, n);
+        for k in 0..n {
+            result.set(k, k, true);
+        }
+        result
+    }
+
+    pub fn random(num_randomized_major_bits: usize, num_randomized_minor_bits: usize, rng: &mut Mt19937_64) -> SimdBitTable<L> {
+        let mut result = SimdBitTable::new(num_randomized_major_bits, num_randomized_minor_bits);
+        for maj in 0..num_randomized_major_bits {
+            range::randomize(result.row_mut(maj), num_randomized_minor_bits, rng);
+        }
+        result
+    }
+
+    pub fn from_quadrants(
+        n: usize,
+        upper_left: &SimdBitTable<L>,
+        upper_right: &SimdBitTable<L>,
+        lower_left: &SimdBitTable<L>,
+        lower_right: &SimdBitTable<L>,
+    ) -> SimdBitTable<L> {
+        let mut result = SimdBitTable::new(n << 1, n << 1);
+        for row in 0..n {
+            for col in 0..n {
+                result.set(row, col, upper_left.get(row, col));
+                result.set(row, col + n, upper_right.get(row, col));
+                result.set(row + n, col, lower_left.get(row, col));
+                result.set(row + n, col + n, lower_right.get(row, col));
+            }
+        }
+        result
+    }
+
+    pub fn from_text(text: &str, min_rows: usize, min_cols: usize) -> Option<SimdBitTable<L>> {
+        let bytes = text.as_bytes();
+        let mut lines: Vec<Vec<bool>> = Vec::new();
+        lines.push(Vec::new());
+        let mut c = 0;
+        while c < bytes.len() && (bytes[c] == b'\n' || bytes[c] == b' ') {
+            c += 1;
+        }
+        while c < bytes.len() {
+            let b = bytes[c];
+            if b == b'\n' {
+                lines.push(Vec::new());
+                c += 1;
+                while c < bytes.len() && bytes[c] == b' ' {
+                    c += 1;
+                }
+            } else if b == b'0' || b == b'.' || b == b'_' {
+                let last = lines.len() - 1;
+                lines[last].push(false);
+                c += 1;
+            } else if b == b'1' {
+                let last = lines.len() - 1;
+                lines[last].push(true);
+                c += 1;
+            } else {
+                return None;
+            }
+        }
+        if lines.len() > 0 && lines[lines.len() - 1].is_empty() {
+            lines.pop();
+        }
+        let mut num_cols = min_cols;
+        for v in lines.iter() {
+            num_cols = num_cols.max(v.len());
+        }
+        let num_rows = min_rows.max(lines.len());
+        let mut out = SimdBitTable::new(num_rows, num_cols);
+        for row in 0..lines.len() {
+            for col in 0..lines[row].len() {
+                out.set(row, col, lines[row][col]);
+            }
+        }
+        Some(out)
+    }
+
+    pub fn clear(&mut self) {
+        self.data.clear();
+    }
+
+    pub fn equals(&self, other: &SimdBitTable<L>) -> bool {
+        self.num_simd_words_minor == other.num_simd_words_minor
+            && self.num_simd_words_major == other.num_simd_words_major
+            && self.data.equals(&other.data.words)
+    }
+
+    pub fn destructive_resize(&mut self, new_min_bits_major: usize, new_min_bits_minor: usize) {
+        self.num_simd_words_minor = min_bits_to_num_simd_words::<L>(new_min_bits_minor);
+        self.num_simd_words_major = min_bits_to_num_simd_words::<L>(new_min_bits_major);
+        self.data.destructive_resize(self.num_simd_words_minor * self.num_simd_words_major * (64 * L) * (64 * L));
+    }
+
+    pub fn copy_into_different_size_table(&self, other: &mut SimdBitTable<L>) {
+        let ni = self.num_simd_words_minor;
+        let na = self.num_simd_words_major;
+        let mi = other.num_simd_words_minor;
+        let ma = other.num_simd_words_major;
+        let num_min_words = ni.min(mi);
+        let num_maj = na.min(ma) * 64 * L;
+        for maj in 0..num_maj {
+            other.data.words[maj * mi..maj * mi + num_min_words]
+                .copy_from_slice(&self.data.words[maj * ni..maj * ni + num_min_words]);
+        }
+    }
+
+    pub fn resize(&mut self, new_min_bits_major: usize, new_min_bits_minor: usize) {
+        let new_minor = min_bits_to_num_simd_words::<L>(new_min_bits_minor);
+        let new_major = min_bits_to_num_simd_words::<L>(new_min_bits_major);
+        if new_major == self.num_simd_words_major && new_minor == self.num_simd_words_minor {
+            return;
+        }
+        let mut new_table = SimdBitTable::new(new_min_bits_major, new_min_bits_minor);
+        self.copy_into_different_size_table(&mut new_table);
+        *self = new_table;
+    }
+
+    pub fn square_mat_mul(&self, rhs: &SimdBitTable<L>, n: usize) -> SimdBitTable<L> {
+        assert!(self.num_major_bits_padded() >= n && self.num_minor_bits_padded() >= n);
+        assert!(rhs.num_major_bits_padded() >= n && rhs.num_minor_bits_padded() >= n);
+        let tmp = rhs.transposed();
+        let mut result = SimdBitTable::new(n, n);
+        for row in 0..n {
+            for col in 0..n {
+                let mut acc = simd_word::zero();
+                for (w1, w2) in self.row(row).iter().zip(tmp.row(col).iter()) {
+                    acc = acc ^ (*w1 & *w2);
+                }
+                result.set(row, col, simd_word::popcount(acc) & 1 != 0);
+            }
+        }
+        result
+    }
+
+    pub fn inverse_assuming_lower_triangular(&self, n: usize) -> SimdBitTable<L> {
+        assert!(self.num_major_bits_padded() >= n && self.num_minor_bits_padded() >= n);
+        let mut result = SimdBitTable::identity(n);
+        let mut copy_row = SimdBits::new(self.num_minor_bits_padded());
+        for target in 0..n {
+            copy_row.words.copy_from_slice(self.row(target));
+            for pivot in 0..target {
+                if copy_row.get(pivot) {
+                    copy_row.xor_assign(self.row(pivot));
+                    result.xor_row_into(pivot, target);
+                }
+            }
+        }
+        result
+    }
+
+    fn exchange_low_indices(&mut self) {
+        let stride = self.num_simd_words_minor;
+        for maj_high in 0..self.num_simd_words_major {
+            for min_high in 0..self.num_simd_words_minor {
+                let block_start = self.get_index_of_bitword(maj_high, 0, min_high);
+                inplace_transpose_square(&mut self.data.words, block_start, stride);
+            }
+        }
+    }
+
+    pub fn do_square_transpose(&mut self) {
+        assert!(self.num_simd_words_minor == self.num_simd_words_major);
+        self.exchange_low_indices();
+        for maj_high in 0..self.num_simd_words_major {
+            for min_high in maj_high + 1..self.num_simd_words_minor {
+                for maj_low in 0..64 * L {
+                    let a = self.get_index_of_bitword(maj_high, maj_low, min_high);
+                    let b = self.get_index_of_bitword(min_high, maj_low, maj_high);
+                    self.data.words.swap(a, b);
+                }
+            }
+        }
+    }
+
+    pub fn transposed(&self) -> SimdBitTable<L> {
+        let mut result = SimdBitTable::new(self.num_minor_bits_padded(), self.num_major_bits_padded());
+        self.transpose_into(&mut result);
+        result
+    }
+
+    pub fn transpose_into(&self, out: &mut SimdBitTable<L>) {
+        assert!(out.num_simd_words_minor == self.num_simd_words_major);
+        assert!(out.num_simd_words_major == self.num_simd_words_minor);
+        for maj_high in 0..self.num_simd_words_major {
+            for min_high in 0..self.num_simd_words_minor {
+                for maj_low in 0..64 * L {
+                    let src = self.get_index_of_bitword(maj_high, maj_low, min_high);
+                    let dst = out.get_index_of_bitword(min_high, maj_low, maj_high);
+                    out.data.words[dst] = self.data.words[src];
+                }
+            }
+        }
+        out.exchange_low_indices();
+    }
+
+    pub fn read_across_majors_at_minor_index(&self, major_start: usize, major_stop: usize, minor_index: usize) -> SimdBits<L> {
+        assert!(major_stop >= major_start);
+        assert!(major_stop <= self.num_major_bits_padded());
+        assert!(minor_index < self.num_minor_bits_padded());
+        let mut result = SimdBits::new(major_stop - major_start);
+        for maj in major_start..major_stop {
+            result.set(maj - major_start, self.get(maj, minor_index));
+        }
+        result
+    }
+
+    pub fn slice_maj(&self, maj_start_bit: usize, maj_stop_bit: usize) -> SimdBitTable<L> {
+        let mut result = SimdBitTable::new(maj_stop_bit - maj_start_bit, self.num_minor_bits_padded());
+        for k in maj_start_bit..maj_stop_bit {
+            result.row_mut(k - maj_start_bit).copy_from_slice(self.row(k));
+        }
+        result
+    }
+
+    pub fn concat_major(&self, second: &SimdBitTable<L>, n_first: usize, n_second: usize) -> Option<SimdBitTable<L>> {
+        if self.num_major_bits_padded() < n_first
+            || second.num_major_bits_padded() < n_second
+            || self.num_minor_bits_padded() != second.num_minor_bits_padded()
+        {
+            return None;
+        }
+        let mut result = SimdBitTable::new(n_first + n_second, self.num_minor_bits_padded());
+        let n1 = n_first * self.num_simd_words_minor;
+        let n2 = n_second * self.num_simd_words_minor;
+        result.data.words[..n1].copy_from_slice(&self.data.words[..n1]);
+        result.data.words[n1..n1 + n2].copy_from_slice(&second.data.words[..n2]);
+        Some(result)
+    }
+
+    pub fn overwrite_major_range_with(
+        &mut self,
+        dst_major_start: usize,
+        src: &SimdBitTable<L>,
+        src_major_start: usize,
+        num_major_indices: usize,
+    ) {
+        assert!(src.num_minor_bits_padded() == self.num_minor_bits_padded());
+        let n = self.num_simd_words_minor;
+        self.data.words[dst_major_start * n..(dst_major_start + num_major_indices) * n]
+            .copy_from_slice(&src.data.words[src_major_start * n..(src_major_start + num_major_indices) * n]);
+    }
+
+    pub fn str_rc(&self, rows: usize, cols: usize) -> String {
+        let mut out = String::new();
+        for row in 0..rows {
+            if row != 0 {
+                out.push('\n');
+            }
+            for col in 0..cols {
+                out.push(if self.get(row, col) { '1' } else { '.' });
+            }
+        }
+        out
+    }
+
+    pub fn str_n(&self, n: usize) -> String {
+        self.str_rc(n, n)
+    }
+
+    pub fn str(&self) -> String {
+        self.str_rc(self.num_major_bits_padded(), self.num_minor_bits_padded())
+    }
+}
+
+pub fn lg(k: usize) -> u8 {
+    if k <= 1 { 0 } else { lg(k >> 1) + 1 }
+}

@@ -1,0 +1,195 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_bot/probability_util.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! The noise sampler alone: hit rates and the gaps between hits. Seeds are fixed, and every bound
+//! is 5 standard deviations.
+
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::probability_util::{biased_randomize_bits, biased_randomize_rows, RareErrorIterator};
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+/// `count` successes of `trials` independent trials of probability `p`.
+fn expect_binomial(count: u64, trials: u64, p: f64, what: &str) {
+    let mean = trials as f64 * p;
+    let bound = 5.0 * (mean * (1.0 - p)).sqrt() + 1.0;
+    let gap = count as f64 - mean;
+    assert!(gap <= bound && gap >= -bound, "{what} at p={p}: {count}, expected {mean} +- {bound}");
+}
+
+/// The gaps are geometric: `P(gap >= k) = (1-p)^k`.
+fn gaps(p: f32) {
+    const HITS: u64 = 4_000_000;
+    let q = p as f64;
+    let log_miss = (1.0 - q).ln();
+    // 1, and the gaps exceeded about 90%, 50%, 10% and 1% of the time.
+    let mut marks = [1u64; 5];
+    let tails = [0.9f64, 0.5, 0.1, 0.01];
+    for i in 0..4 {
+        marks[i + 1] = ((tails[i].ln() / log_miss).floor() as u64).max(1);
+    }
+    let mut at_least = [0u64; 5];
+    let mut total_gap = 0u64;
+    let mut rng = Mt19937_64::new(1234);
+    let mut skipper = RareErrorIterator::new(p);
+    let mut after_last = 0usize;
+    for _h in 0..HITS {
+        let s = skipper.next(&mut rng);
+        let gap = (s - after_last) as u64;
+        after_last = s + 1;
+        total_gap += gap;
+        for i in 0..5 {
+            if gap >= marks[i] {
+                at_least[i] += 1;
+            }
+        }
+    }
+    for i in 0..5 {
+        expect_binomial(at_least[i], HITS, (marks[i] as f64 * log_miss).exp(), "gaps at least a mark");
+    }
+    // The mean gap is (1-p)/p, with variance (1-p)/p^2.
+    let mean = total_gap as f64 / HITS as f64;
+    let want = (1.0 - q) / q;
+    let bound = 5.0 * ((1.0 - q) / (q * q) / HITS as f64).sqrt();
+    assert!(mean - want <= bound && want - mean <= bound, "mean gap at p={p}: {mean}, expected {want} +- {bound}");
+}
+
+fn rate(p: f64) {
+    let n = (2_000_000.0 / p) as usize;
+    let mut rng = Mt19937_64::new(5678);
+    let mut hits = 0u64;
+    RareErrorIterator::for_samples(p, n, &mut rng, |s, _| {
+        assert!(s < n);
+        hits += 1;
+    });
+    expect_binomial(hits, n as u64, p as f32 as f64, "hits");
+}
+
+fn biased_bits(p: f32) {
+    const WORDS: usize = 1 << 20;
+    let mut words = vec![0u64; WORDS];
+    let mut rng = Mt19937_64::new(91);
+    biased_randomize_bits(p, &mut words, &mut rng);
+    let mut ones = 0u64;
+    let mut pairs = 0u64;
+    for &w in words.iter() {
+        ones += w.count_ones() as u64;
+        // Disjoint neighbouring bits, both set.
+        pairs += (w & (w >> 1) & 0x5555_5555_5555_5555).count_ones() as u64;
+    }
+    let q = p as f64;
+    expect_binomial(ones, WORDS as u64 * 64, q, "set bits");
+    expect_binomial(pairs, WORDS as u64 * 32, q * q, "set neighbour pairs");
+}
+
+/// Rows of `shots` bits: each shot's rate, over many fills, and nothing but the fill's own draws.
+fn biased_rows(p: f32) {
+    const ROWS: usize = 3;
+    const SHOTS: usize = 100;
+    const FILLS: u64 = 100_000;
+    let mut words = vec![0u64; ROWS * 2];
+    let mut rng = Mt19937_64::new(17);
+    let mut ones = 0u64;
+    let mut last = 0u64;
+    for _k in 0..FILLS {
+        biased_randomize_rows(p, &mut words, ROWS, SHOTS, &mut rng);
+        for r in 0..ROWS {
+            ones += words[2 * r].count_ones() as u64 + (words[2 * r + 1] & ((1u64 << 36) - 1)).count_ones() as u64;
+            last += (words[2 * r + 1] >> 35) & 1;
+        }
+    }
+    expect_binomial(ones, FILLS * (ROWS * SHOTS) as u64, p as f64, "set shots");
+    expect_binomial(last, FILLS * ROWS as u64, p as f64, "the last shot of a row");
+}
+
+/// A fair fill takes one number for each row and 64 shots, in order.
+fn fair_rows_draw_by_shots() {
+    let mut words = vec![0u64; 6];
+    let mut rng = Mt19937_64::new(23);
+    let mut same = rng.clone();
+    biased_randomize_rows(0.5, &mut words, 3, 65, &mut rng);
+    for k in 0..6 {
+        assert_eq!(words[k], same.next_u64());
+    }
+    assert_eq!(rng.next_u64(), same.next_u64());
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("probability_util.gaps");
+    for p in [0.0001f32, 0.001, 0.01, 0.1, 0.3, 0.5, 0.9] {
+        gaps(p);
+    }
+    t.start("probability_util.hit_rate");
+    for p in [0.0001, 0.001, 0.01, 0.1, 0.5, 0.9] {
+        rate(p);
+    }
+    t.start("probability_util.biased_randomize_bits");
+    for p in [0.001f32, 0.019, 0.02, 0.1, 0.3, 0.5, 0.75, 0.999] {
+        biased_bits(p);
+    }
+    t.start("probability_util.biased_randomize_rows (new)");
+    for p in [0.001f32, 0.019, 0.02, 0.1, 0.3, 0.5, 0.75, 0.999] {
+        biased_rows(p);
+    }
+    t.start("probability_util.fair_rows_draw_by_shots (new)");
+    fair_rows_draw_by_shots();
+}
+
+/// Stim's `sample_hit_indices`, which here is what `RareErrorIterator::for_samples` visits.
+fn sample_hit_indices(p: f64, n: usize, rng: &mut Mt19937_64) -> Vec<usize> {
+    let mut hits = Vec::new();
+    RareErrorIterator::for_samples(p, n, rng, |s, _| hits.push(s));
+    hits
+}
+
+fn stim_sample_hit_indices_corner_cases() {
+    let mut rng = independent_test_rng();
+    assert_eq!(sample_hit_indices(0.0, 100000, &mut rng), Vec::<usize>::new());
+    assert_eq!(sample_hit_indices(1.0, 10, &mut rng), vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+fn stim_sample_hit_indices() {
+    let mut rng = independent_test_rng();
+    let num_buckets = 10000;
+    let num_samples = 100000;
+    let p = 0.001;
+    let mut buckets = vec![0usize; num_buckets];
+    for _ in 0..num_samples {
+        for bucket in sample_hit_indices(p, num_buckets, &mut rng) {
+            buckets[bucket] += 1;
+        }
+    }
+    let total: usize = buckets.iter().sum();
+    assert!((total as f64 / (num_buckets * num_samples) as f64 - p).abs() <= 0.0001);
+    for &b in buckets.iter() {
+        assert!((b as f64 / num_samples as f64 - p).abs() <= 0.01);
+    }
+}
+
+fn stim_biased_random<const L: usize>() {
+    let mut rng = independent_test_rng();
+    let probs: [f32; 12] = [0.0, 0.01, 0.03, 0.1, 0.4, 0.49, 0.5, 0.6, 0.9, 0.99, 0.999, 1.0];
+    let n = 1000000usize.div_ceil(64 * L) * 64 * L;
+    let mut data = vec![0u64; n / 64];
+    for p in probs {
+        biased_randomize_bits(p, &mut data, &mut rng);
+        let t: u64 = data.iter().map(|w| w.count_ones() as u64).sum();
+        let dev = (p * (1.0 - p) * n as f32).sqrt();
+        let min_expected = n as f32 * p - dev * 5.0;
+        let max_expected = n as f32 * p + dev * 5.0;
+        assert!(min_expected >= 0.0 && max_expected <= n as f32, "{min_expected}, {max_expected}");
+        assert!(min_expected <= t as f32 && t as f32 <= max_expected, "{t} for p={p}");
+    }
+}
+
+/// Stim's three tests under its names; `run` above has ours.
+pub fn run_stim(t: &mut Runner) {
+    t.start("probability_util.sample_hit_indices_corner_cases");
+    stim_sample_hit_indices_corner_cases();
+    t.start("probability_util.sample_hit_indices");
+    stim_sample_hit_indices();
+    t.start_at_width("probability_util.biased_random", 64);
+    stim_biased_random::<1>();
+    t.start_at_width("probability_util.biased_random", 128);
+    stim_biased_random::<2>();
+    t.start_at_width("probability_util.biased_random", 256);
+    stim_biased_random::<4>();
+}

@@ -1,0 +1,84 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod Pass ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], bit_and, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+from Rattle.speedups.crate.needs use
+    memory-transpose_pass-add-j-allowed-goal, memory-transpose_pass-check_bound-then-k-eq0-allowed-goal,
+    memory-transpose_pass-loop-k-preserved-goal, memory-transpose_pass-mul-then-k-eq0-2-allowed-goal
+use Rattle.speedups.crate.needs as needs
+from Rattle.speedups.crate.proofs.Facts use both_written, in_square, one_more, partner, skipped, taken
+from Rattle.speedups.specs use Word, exchange_bits, high_row, low_row, steps
+from native.Nat use mod-eq_of_lt, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub memory-transpose_pass-mul-then-k-eq0-2-allowed {𝓁} : memory-transpose_pass-mul-then-k-eq0-2-allowed-goal {𝓁}
+memory-transpose_pass-mul-then-k-eq0-2-allowed generics known failed (width, kind, has) =
+  omega (in_square (known.loop-k.k + known.args.shift) width has
+    (partner generics.L known.args.shift known.loop-k.k width kind known.loop-k-test.is known.if-k-eq0.is),
+    known.ranges.data-length, failed)
+
+pub memory-transpose_pass-add-j-allowed {𝓁} : memory-transpose_pass-add-j-allowed-goal {𝓁}
+memory-transpose_pass-add-j-allowed generics known failed (width, kind, has) =
+  omega (in_square (known.loop-k.k + known.args.shift) width has
+    (partner generics.L known.args.shift known.loop-k.k width kind known.loop-k-test.is known.if-k-eq0.is),
+    known.ranges.data-length, failed)
+
+pub memory-transpose_pass-check_bound-then-k-eq0-allowed {𝓁} :
+    memory-transpose_pass-check_bound-then-k-eq0-allowed-goal {𝓁}
+memory-transpose_pass-check_bound-then-k-eq0-allowed generics known failed (width, kind, has) =
+  omega (in_square (known.loop-k.k + known.args.shift) width has
+    (partner generics.L known.args.shift known.loop-k.k width kind known.loop-k-test.is known.if-k-eq0.is),
+    known.loop-k.data-keeps_length, known.j.is, failed)
+
+pub memory-transpose_pass-loop-k-preserved {𝓁} : memory-transpose_pass-loop-k-preserved-goal {𝓁}
+memory-transpose_pass-loop-k-preserved generics known =
+  elim known.if-k-eq0.branch [
+  | inl way ↦ (
+      way.data-is
+        ∙ both_written (low_row generics.L known.args.shift known.args.mask)
+          (high_row generics.L known.args.shift known.args.mask) known.loop-k.«data» way.i.is way.j.is
+          way.element-data.is way.element-data-2.is 
+          (rw (way.bitor-data.ensures.value, way.bitand.ensures.value, way.shl.ensures.value,
+            way.bitand-then-k-eq0.ensures.value, known.splat-m.ensures.value, known.splat-s.ensures.value) refl)
+          (rw (way.bitor-data-then-k-eq0.ensures.value, way.shr.ensures.value, way.bitand-then-k-eq0-2.ensures.value,
+            way.bitand-then-k-eq0-3.ensures.value, known.splat-not_m.ensures.value, known.splat-s.ensures.value) refl)
+        ∙ sym (taken (bit_and known.loop-k.k known.args.shift) _ known.loop-k.«data» way.if-k-eq0.is)
+        ∙ ap (step known.loop-k.k) known.loop-k.invariant.0
+        ∙ sym (one_more step known.loop-k.k known.args.«data».old)
+        ∙ ap (λ n. steps step n known.args.«data».old) (sym next),
+      λ k below clear. elim (last k below) [
+        | inl earlier ↦ known.loop-k.invariant.1 k earlier clear
+        | inr same ↦ grind only (same, way.j.is, way.check_bound-then-k-eq0.ensures.value, known.loop-k.data-keeps_length)
+      ])
+  | inr way ↦ (
+      way.data-is
+        ∙ sym (skipped (bit_and known.loop-k.k known.args.shift) _ known.loop-k.«data» way.if-k-eq0.is)
+        ∙ ap (step known.loop-k.k) known.loop-k.invariant.0
+        ∙ sym (one_more step known.loop-k.k known.args.«data».old)
+        ∙ ap (λ n. steps step n known.args.«data».old) (sym next),
+      λ k below clear. elim (last k below) [
+        | inl earlier ↦ known.loop-k.invariant.1 k earlier clear
+        | inr same ↦ absurd (way.if-k-eq0.is (ap (λ k. bit_and k known.args.shift) (sym same) ∙ clear))
+      ])
+  ]
+  where
+    step : ℕ → List Word → List Word
+    step = exchange_bits generics.L known.args.start known.args.stride known.args.shift known.args.mask
+    next : (known.loop-k.k + 1) % address_space known.target ≡ known.loop-k.k + 1
+    next = mod-eq_of_lt (omega only (known.loop-k-test.is, known.mul.passed))
+    last : (k : ℕ) → k < (known.loop-k.k + 1) % address_space known.target
+        → (k < known.loop-k.k) ⊎ (k ≡ known.loop-k.k)
+    last k below = let less : k < known.loop-k.k + 1 = subst (λ n. k < n) next below in omega only less
+
+pub memory-inplace_transpose_64x64_pass-check_bound-2-allowed {𝓁} :
+    needs.memory-inplace_transpose_64x64_pass-check_bound-2-allowed-goal {𝓁}
+memory-inplace_transpose_64x64_pass-check_bound-2-allowed known failed (kind, has) =
+  let below : known.loop-k.k + known.args.shift < 64 * 1 =
+    partner 1 known.args.shift known.loop-k.k (inl refl) kind (omega only known.loop-k-test.is) known.if-k-ne0.is in
+  let most : (known.loop-k.k + known.args.shift) * known.args.stride ≤ (64 - 1) * known.args.stride =
+    mul-le-mul_right known.args.stride (omega only below) in
+  omega only (most, has, failed, known.loop-k.data-keeps_length)

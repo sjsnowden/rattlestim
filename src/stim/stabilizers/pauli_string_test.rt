@@ -1,0 +1,736 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/pauli_string.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `pauli_string.test.cc`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gates::GateDataMap;
+use crate::mem::bit_ref::BitRef;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_word::min_bits_to_num_bits_padded;
+use crate::stabilizers::pauli_string::{pauli_xyz_to_xz, pauli_xz_to_xyz, PauliString};
+use crate::stabilizers::pauli_string_ref::{PauliStringRef, PauliStringView, SignRef};
+use crate::stabilizers::tableau::{gate_tableau, Tableau};
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn ps<const L: usize>(text: &str) -> PauliString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    PauliString::from_str(text).unwrap()
+}
+
+fn func<const L: usize, F: Fn(usize) -> u8>(sign: bool, n: usize, f: F) -> PauliString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    PauliString::from_func(sign, n, f).unwrap()
+}
+
+// suite PauliString
+fn p_pauli_xz_to_xyz() {
+    assert_eq!(pauli_xz_to_xyz(false, false), 0);
+    assert_eq!(pauli_xz_to_xyz(true, false), 1);
+    assert_eq!(pauli_xz_to_xyz(true, true), 2);
+    assert_eq!(pauli_xz_to_xyz(false, true), 3);
+}
+
+fn p_pauli_xyz_to_xz() {
+    assert_eq!(pauli_xyz_to_xz(0), 0);
+    assert_eq!(pauli_xyz_to_xz(1), 1);
+    assert_eq!(pauli_xyz_to_xz(2), 3);
+    assert_eq!(pauli_xyz_to_xz(3), 2);
+}
+
+// suite pauli_string
+fn t_str<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let p1 = ps::<L>("+IXYZ");
+    assert_eq!(p1.str(), "+_XYZ");
+    assert_eq!(ps::<L>("X").str(), "+X");
+    assert_eq!(ps::<L>("-XZ").str(), "-XZ");
+    let s1 = func::<L, _>(true, 24 * 24, |i: usize| b"_XYZ"[i & 3]);
+    let mut want = String::from("-");
+    for _ in 0..144 {
+        want.push_str("_XYZ");
+    }
+    assert_eq!(s1.str(), want);
+}
+
+fn log_i<const L: usize>(a: &PauliString<L>, b: &PauliString<L>) -> u8
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    // Stim copies both arguments.
+    let mut a = a.clone();
+    a.ref_mut().inplace_right_mul_returning_log_i_scalar(b.view())
+}
+
+fn t_log_i_scalar_byproduct<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let id = ps::<L>("_");
+    let x = ps::<L>("X");
+    let y = ps::<L>("Y");
+    let z = ps::<L>("Z");
+    let all = [&id, &x, &y, &z];
+    let want: [[u8; 4]; 4] = [[0, 0, 0, 0], [0, 0, 1, 3], [0, 3, 0, 1], [0, 1, 3, 0]];
+    for a in 0..4 {
+        for b in 0..4 {
+            assert_eq!(log_i(all[a], all[b]), want[a][b]);
+        }
+    }
+    assert_eq!(log_i(&ps::<L>("XX"), &ps::<L>("XY")), 1);
+    assert_eq!(log_i(&ps::<L>("XX"), &ps::<L>("ZY")), 0);
+    assert_eq!(log_i(&ps::<L>("XX"), &ps::<L>("YY")), 2);
+    for n in [1usize, 499, 4999, 5000] {
+        let all_x = func::<L, _>(false, n, |_i: usize| b'X');
+        let all_z = func::<L, _>(false, n, |_i: usize| b'Z');
+        assert_eq!(log_i(&all_x, &all_z) as i64, -(n as i64) & 3);
+    }
+}
+
+fn t_equality<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(ps::<L>("").equals(&ps("")));
+    assert!(!ps::<L>("").equals(&ps("-")));
+    assert!(!ps::<L>("X").equals(&ps("")));
+    assert!(ps::<L>("XX").equals(&ps("XX")));
+    assert!(!ps::<L>("XX").equals(&ps("XY")));
+    assert!(!ps::<L>("XX").equals(&ps("XZ")));
+    assert!(!ps::<L>("XX").equals(&ps("X_")));
+    let all_x1 = func::<L, _>(false, 1000, |_i: usize| b'X');
+    let all_x2 = func::<L, _>(false, 1000, |_i: usize| b'X');
+    let all_z = func::<L, _>(false, 1000, |_i: usize| b'Z');
+    assert!(all_x1.equals(&all_x2));
+    assert!(!all_x1.equals(&all_z));
+}
+
+fn t_multiplication<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let y = ps::<L>("Y");
+    let z = ps::<L>("Z");
+    let mut lhs = ps::<L>("X");
+    let log_i = lhs.ref_mut().inplace_right_mul_returning_log_i_scalar(y.view());
+    assert_eq!(log_i, 1);
+    assert!(lhs.equals(&z));
+    let mut xxi = ps::<L>("XXI");
+    let yyy = ps::<L>("YYY");
+    xxi.ref_mut().mul_assign(yyy.view());
+    assert!(xxi.equals(&ps("-ZZY")));
+}
+
+fn t_identity<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_eq!(PauliString::<L>::new(5).str(), "+_____");
+}
+
+fn t_gather<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let p = ps::<L>("-____XXXXYYYYZZZZ");
+    let mut p2 = PauliString::<L>::new(4);
+    p.view().gather_into(&mut p2.ref_mut(), &[0, 1, 2, 3]);
+    assert!(p2.equals(&ps("+IIII")));
+    p.view().gather_into(&mut p2.ref_mut(), &[4, 7, 8, 9]);
+    assert!(p2.equals(&ps("+XXYY")));
+}
+
+fn t_swap_with_overwrite_with<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let a = func::<L, _>(false, 500, |k: usize| b"XYZIX"[k % 5]);
+    let b = func::<L, _>(false, 500, |k: usize| b"ZZYIXXY"[k % 7]);
+    let mut a2 = a.clone();
+    let mut b2 = b.clone();
+    a2.ref_mut().swap_with(&mut b2.ref_mut());
+    assert!(a2.equals(&b));
+    assert!(b2.equals(&a));
+    a2.ref_mut().assign(b2.view());
+    assert!(a2.equals(&a));
+    assert!(b2.equals(&a));
+}
+
+fn t_scatter<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let s1 = ps::<L>("-_XYZ");
+    let s2 = ps::<L>("+XXZZ");
+    let mut p = PauliString::<L>::new(8);
+    s1.view().scatter_into(&mut p.ref_mut(), &[1, 3, 5, 7]);
+    assert!(p.equals(&ps("-___X_Y_Z")));
+    s1.view().scatter_into(&mut p.ref_mut(), &[1, 3, 5, 7]);
+    assert!(p.equals(&ps("+___X_Y_Z")));
+    s2.view().scatter_into(&mut p.ref_mut(), &[1, 3, 5, 7]);
+    assert!(p.equals(&ps("+_X_X_Z_Z")));
+    s2.view().scatter_into(&mut p.ref_mut(), &[4, 5, 6, 7]);
+    assert!(p.equals(&ps("+_X_XXXZZ")));
+}
+
+// Reshaped: Rust has no move assignment to tell from a copy.
+fn t_move_copy_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut x = ps::<L>("XYZ");
+    assert!(x.equals(&ps("XYZ")));
+    let z = ps::<L>("XXY");
+    x = z;
+    assert!(x.equals(&ps("XXY")));
+    let z = ps::<L>("-IIX");
+    x = z;
+    assert!(x.equals(&ps("-IIX")));
+    let mut y = ps::<L>("ZZZ");
+    x = y.clone();
+    assert!(x.equals(&ps("ZZZ")));
+    y = ps::<L>("-ZZZ");
+    x = y.clone();
+    assert!(x.equals(&ps("-ZZZ")));
+    assert!(y.equals(&x));
+}
+
+// Reshaped: two writable references to the same memory, which Stim makes, are refused by the borrow rules.
+fn t_foreign_memory<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let w = 64 * L;
+    let mut buffer = SimdBits::<L>::random(min_bits_to_num_bits_padded::<L>(2048), &mut rng);
+    let mut signs = [0u64];
+    let num_qubits = w * 2 - 12;
+    let (a, b) = buffer.words.split_at_mut(2);
+    let (b, c) = b.split_at_mut(2);
+    let (c, d) = c.split_at_mut(2);
+    let d = &mut d[..2];
+    let mut p1 = PauliStringRef { num_qubits, sign: SignRef::Bit(BitRef::new(&mut signs, 0)), xs: a, zs: c };
+    let copy_p1 = p1.view().to_owned_string();
+    assert!(p1.view().equals(copy_p1.view()));
+    let p2 = PauliStringView { num_qubits, sign: false, xs: b, zs: d };
+    p1.inplace_right_mul_returning_log_i_scalar(p2);
+    assert!(!p1.view().equals(copy_p1.view()));
+    let copy_p1 = p1.view().to_owned_string();
+    assert!(p1.view().equals(copy_p1.view()));
+}
+
+fn commute<const L: usize>(a: &str, b: &str) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let pa = ps::<L>(a);
+    let pb = ps::<L>(b);
+    pa.view().commutes(pb.view())
+}
+
+fn t_commutes<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let letters = ["I", "X", "Y", "Z"];
+    for a in 0..4 {
+        for b in 0..4 {
+            assert_eq!(commute::<L>(letters[a], letters[b]), a == 0 || b == 0 || a == b);
+        }
+    }
+    assert_eq!(commute::<L>("XX", "ZZ"), true);
+    assert_eq!(commute::<L>("-XX", "ZZ"), true);
+    assert_eq!(commute::<L>("XZ", "ZZ"), false);
+    assert_eq!(commute::<L>("-XZ", "ZZ"), false);
+    let qa = func::<L, _>(false, 5000, |k: usize| if k == 0 { b'X' } else { b'Z' });
+    let qb = func::<L, _>(false, 5000, |_k: usize| b'Z');
+    let empty = PauliString::<L>::new(0);
+    assert_eq!(qa.view().commutes(qa.view()), true);
+    assert_eq!(qb.view().commutes(qb.view()), true);
+    assert_eq!(qa.view().commutes(qb.view()), false);
+    assert_eq!(qb.view().commutes(qa.view()), false);
+    assert_eq!(qa.view().commutes(empty.view()), true);
+    assert_eq!(empty.view().commutes(qa.view()), true);
+}
+
+fn t_sparse_str<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_eq!(ps::<L>("IIIII").view().sparse_str(), "+I");
+    assert_eq!(ps::<L>("-IIIII").view().sparse_str(), "-I");
+    assert_eq!(ps::<L>("IIIXI").view().sparse_str(), "+X3");
+    assert_eq!(ps::<L>("IYIXZ").view().sparse_str(), "+Y1*X3*Z4");
+    assert_eq!(ps::<L>("-IYIXZ").view().sparse_str(), "-Y1*X3*Z4");
+    let x501 = func::<L, _>(false, 1000, |k: usize| b"IX"[(k == 501) as usize]);
+    assert_eq!(x501.view().sparse_str(), "+X501");
+}
+
+fn t_ensure_num_qubits<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut p = ps::<L>("IXYZ_I");
+    p.ensure_num_qubits(1, 1.0);
+    assert!(p.equals(&ps("IXYZ_I")));
+    p.ensure_num_qubits(6, 1.0);
+    assert!(p.equals(&ps("IXYZ_I")));
+    p.ensure_num_qubits(7, 1.0);
+    assert!(p.equals(&ps("IXYZ_I_")));
+    p.ensure_num_qubits(1000, 1.0);
+    let mut p2 = PauliString::<L>::new(1000);
+    p2.xs.set(1, true);
+    p2.xs.set(2, true);
+    p2.zs.set(2, true);
+    p2.zs.set(3, true);
+    assert!(p.equals(&p2));
+}
+
+fn t_ensure_num_qubits_padded<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut p = ps::<L>("IXYZ_I");
+    let mut p2 = p.clone();
+    p.ensure_num_qubits(1121, 10.0);
+    p2.ensure_num_qubits(1121, 1.0);
+    assert!(p.xs.num_simd_words() > p2.xs.num_simd_words());
+    assert!(p.equals(&p2));
+}
+
+fn t_py_get_item<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let p = ps::<L>("-XYZ_XYZ_XX");
+    for (index, want) in [(0, 1), (1, 2), (2, 3), (3, 0), (8, 1), (9, 1)] {
+        assert_eq!(p.py_get_item(index), Some(want));
+    }
+    for (index, want) in [(-1, 1), (-2, 1), (-3, 0), (-4, 3), (-9, 2), (-10, 1)] {
+        assert_eq!(p.py_get_item(index), Some(want));
+    }
+    assert!(p.py_get_item(10).is_none());
+    assert!(p.py_get_item(-11).is_none());
+}
+
+fn t_py_get_slice<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let p = ps::<L>("-XYZ_XYZ_YX");
+    assert!(p.py_get_slice(0, 2, 0).equals(&ps("")));
+    assert!(p.py_get_slice(0, 2, 1).equals(&ps("X")));
+    assert!(p.py_get_slice(0, 2, 2).equals(&ps("XZ")));
+    assert!(p.py_get_slice(1, 2, 2).equals(&ps("Y_")));
+    assert!(p.py_get_slice(5, 1, 4).equals(&ps("YZ_Y")));
+    assert!(p.py_get_slice(5, -1, 4).equals(&ps("YX_Z")));
+}
+
+/// The string after the circuit, or before it; `None` where Stim throws.
+fn through<const L: usize>(text: &str, circuit: &str, before: bool) -> Option<PauliString<L>>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let circuit = Circuit::from_text(&data, circuit).unwrap();
+    let p = ps::<L>(text);
+    if before {
+        p.view().before_circuit(&data, &circuit).ok()
+    } else {
+        p.view().after_circuit(&data, &circuit).ok()
+    }
+}
+
+fn check_after<const L: usize>(text: &str, circuit: &str, want: &str)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(through::<L>(text, circuit, false).unwrap().equals(&ps(want)));
+}
+
+fn check_both<const L: usize>(before: &str, circuit: &str, after: &str)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(through::<L>(before, circuit, false).unwrap().equals(&ps(after)));
+    assert!(through::<L>(after, circuit, true).unwrap().equals(&ps(before)));
+}
+
+fn t_after_circuit<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_after::<L>("+_XYZ", "H 1\nCNOT 1 2\nS 2", "-__XZ");
+    check_after::<L>("+X___", "CX 0 1 1 2 2 3", "+XXXX");
+    check_after::<L>("+X___", "REPEAT 6 {\nCX 0 1 1 2 2 3\n}", "+X_X_");
+    assert!(through::<L>("+X___", "M(0.1) 0", false).is_none());
+    assert!(through::<L>("+X", "Z_ERROR(0.1) 0", false).is_none());
+    assert!(through::<L>("+X", "H 9", false).is_none());
+}
+
+fn t_before_after_circuit_ignores_annotations<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = "QUBIT_COORDS(2, 3) 5\nREPEAT 5 {\nDETECTOR rec[-1]\n}\nH 1\nTICK\nOBSERVABLE_INCLUDE(0) rec[-1]\nCNOT 1 2\nS 2\nSHIFT_COORDS(1, 2, 3)\nTICK";
+    check_both::<L>("+_XYZ", c, "-__XZ");
+}
+
+fn t_before_after_circuit_understands_avoiding_resets<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = "R 0\nMR 1\nRX 2\nMRX 3\nRY 4\nMRY 5\nH 6";
+    check_both::<L>("+______X", c, "+______Z");
+    for text in ["+Z______", "+X______", "+_Z_____", "+__Z____", "+___Z___", "+____Z__", "+_____Z_"] {
+        assert!(through::<L>(text, c, false).is_none());
+    }
+}
+
+fn t_before_after_circuit_understands_commutation_with_m<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = "M 0\nH 1";
+    check_both::<L>("+_X", c, "+_Z");
+    check_both::<L>("+Z_", c, "+Z_");
+    assert!(through::<L>("+X_", c, false).is_none());
+    assert!(through::<L>("+Y_", c, false).is_none());
+}
+
+fn t_before_after_circuit_understands_commutation_with_mx<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = "MX 0\nH 1";
+    check_both::<L>("+_X", c, "+_Z");
+    check_both::<L>("+X_", c, "+X_");
+    assert!(through::<L>("+Z_", c, false).is_none());
+    assert!(through::<L>("+Y_", c, false).is_none());
+}
+
+fn t_before_after_circuit_understands_commutation_with_my<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = "MY 0\nH 1";
+    check_both::<L>("+_X", c, "+_Z");
+    check_both::<L>("+Y_", c, "+Y_");
+    assert!(through::<L>("+X_", c, false).is_none());
+    assert!(through::<L>("+Z_", c, false).is_none());
+}
+
+fn t_before_after_circuit_understands_commutation_with_mpp<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let c = "MPP X2*Y3*Z4 X5*X6\nH 1";
+    check_both::<L>("+_X_____", c, "+_Z_____");
+    check_both::<L>("+_XXYZXX", c, "+_ZXYZXX");
+    check_both::<L>("+_XX____", c, "+_ZX____");
+    for text in ["+__ZX___", "+__ZZ_ZZ", "+___XYZZ", "+__XXYZZ", "+__X____"] {
+        check_both::<L>(text, c, text);
+    }
+    for text in ["+__XXYZX", "+_____ZX", "+__Z____", "+__XXYXY"] {
+        assert!(through::<L>(text, c, false).is_none());
+    }
+}
+
+fn t_before_circuit<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(through::<L>("-__XZ", "H 1\nCNOT 1 2\nS 2", true).unwrap().equals(&ps("+_XYZ")));
+    assert!(through::<L>("+XXXX", "CX 0 1 1 2 2 3", true).unwrap().equals(&ps("+X___")));
+    check_after::<L>("+X_X_", "REPEAT 6 {\nCX 0 1 1 2 2 3\n}", "+X___");
+    assert!(through::<L>("+X___", "M(0.1) 0", true).is_none());
+    assert!(through::<L>("+X", "H 9", true).is_none());
+}
+
+fn t_left_mul_pauli<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut p = PauliString::<L>::new(0);
+    let mut imag = false;
+    let steps: [(GateTarget, bool, &str); 8] = [
+        (GateTarget::x(5, false), false, "_____X"),
+        (GateTarget::x(5, false), false, "______"),
+        (GateTarget::x(5, false), false, "_____X"),
+        (GateTarget::z(5, false), true, "_____Y"),
+        (GateTarget::z(5, false), false, "_____X"),
+        (GateTarget::y(5, false), true, "-_____Z"),
+        (GateTarget::y(15, false), true, "-_____Z_________Y"),
+        (GateTarget::y(15, true), true, "_____Z__________"),
+    ];
+    for (t, want_imag, want) in steps {
+        p.left_mul_pauli(t, &mut imag).unwrap();
+        assert_eq!(imag, want_imag);
+        assert!(p.equals(&ps(want)));
+    }
+}
+
+/// The Paulis named by `order` multiplied into an identity on one qubit, from the left or the right.
+fn product<const L: usize>(order: &str, right: bool, want_imag: bool, want: &str)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut p = PauliString::<L>::new(1);
+    let mut imag = false;
+    for c in order.bytes() {
+        let t = match c {
+            b'X' => GateTarget::x(0, false),
+            b'Y' => GateTarget::y(0, false),
+            _ => GateTarget::z(0, false),
+        };
+        if right {
+            p.right_mul_pauli(t, &mut imag).unwrap();
+        } else {
+            p.left_mul_pauli(t, &mut imag).unwrap();
+        }
+    }
+    assert_eq!(imag, want_imag);
+    assert!(p.equals(&ps(want)));
+}
+
+fn t_left_mul_pauli_mul_table<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for (order, i, want) in [
+        ("XYZ", true, "-I"), ("ZYX", true, "I"), ("XX", false, "I"), ("XY", true, "-Z"), ("XZ", true, "Y"),
+        ("YX", true, "Z"), ("YY", false, "I"), ("YZ", true, "-X"), ("ZX", true, "-Y"), ("ZY", true, "X"),
+        ("ZZ", false, "I"),
+    ] {
+        product::<L>(order, false, i, want);
+    }
+}
+
+fn t_right_mul_pauli_mul_table<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for (order, i, want) in [
+        ("XYZ", true, "+I"), ("ZYX", true, "-I"), ("XX", false, "I"), ("XY", true, "Z"), ("XZ", true, "-Y"),
+        ("YX", true, "-Z"), ("YY", false, "I"), ("YZ", true, "X"), ("ZX", true, "Y"), ("ZY", true, "-X"),
+        ("ZZ", false, "I"),
+    ] {
+        product::<L>(order, true, i, want);
+    }
+}
+
+fn t_after_tableau<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let cx: Tableau<L> = gate_tableau(data.at("CX").unwrap()).unwrap();
+    let p = ps::<L>("+XZ_");
+    let actual = p.view().after_tableau(&cx, &[0, 1, 1, 2]).unwrap();
+    assert!(actual.equals(&ps("-YYX")));
+    assert!(p.view().after_tableau(&cx, &[0, 1, 1]).is_err());
+    assert!(p.view().after_tableau(&cx, &[0, 5]).is_err());
+}
+
+fn t_before_tableau<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let cx: Tableau<L> = gate_tableau(data.at("CX").unwrap()).unwrap();
+    let p = ps::<L>("-YYX");
+    let actual = p.view().before_tableau(&cx, &[0, 1, 1, 2]).unwrap();
+    assert!(actual.equals(&ps("+XZ_")));
+    let p = ps::<L>("+XZ_");
+    assert!(p.view().before_tableau(&cx, &[0, 1, 1]).is_err());
+    assert!(p.view().before_tableau(&cx, &[0, 5]).is_err());
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("PauliString.pauli_xz_to_xyz");
+    p_pauli_xz_to_xyz();
+    t.start("PauliString.pauli_xyz_to_xz");
+    p_pauli_xyz_to_xz();
+    t.start_at_width("pauli_string.str", 64);
+    t_str::<1>();
+    t.start_at_width("pauli_string.str", 128);
+    t_str::<2>();
+    t.start_at_width("pauli_string.str", 256);
+    t_str::<4>();
+    t.start_at_width("pauli_string.log_i_scalar_byproduct", 64);
+    t_log_i_scalar_byproduct::<1>();
+    t.start_at_width("pauli_string.log_i_scalar_byproduct", 128);
+    t_log_i_scalar_byproduct::<2>();
+    t.start_at_width("pauli_string.log_i_scalar_byproduct", 256);
+    t_log_i_scalar_byproduct::<4>();
+    t.start_at_width("pauli_string.equality", 64);
+    t_equality::<1>();
+    t.start_at_width("pauli_string.equality", 128);
+    t_equality::<2>();
+    t.start_at_width("pauli_string.equality", 256);
+    t_equality::<4>();
+    t.start_at_width("pauli_string.multiplication", 64);
+    t_multiplication::<1>();
+    t.start_at_width("pauli_string.multiplication", 128);
+    t_multiplication::<2>();
+    t.start_at_width("pauli_string.multiplication", 256);
+    t_multiplication::<4>();
+    t.start_at_width("pauli_string.identity", 64);
+    t_identity::<1>();
+    t.start_at_width("pauli_string.identity", 128);
+    t_identity::<2>();
+    t.start_at_width("pauli_string.identity", 256);
+    t_identity::<4>();
+    t.start_at_width("pauli_string.gather", 64);
+    t_gather::<1>();
+    t.start_at_width("pauli_string.gather", 128);
+    t_gather::<2>();
+    t.start_at_width("pauli_string.gather", 256);
+    t_gather::<4>();
+    t.start_at_width("pauli_string.swap_with_overwrite_with", 64);
+    t_swap_with_overwrite_with::<1>();
+    t.start_at_width("pauli_string.swap_with_overwrite_with", 128);
+    t_swap_with_overwrite_with::<2>();
+    t.start_at_width("pauli_string.swap_with_overwrite_with", 256);
+    t_swap_with_overwrite_with::<4>();
+    t.start_at_width("pauli_string.scatter", 64);
+    t_scatter::<1>();
+    t.start_at_width("pauli_string.scatter", 128);
+    t_scatter::<2>();
+    t.start_at_width("pauli_string.scatter", 256);
+    t_scatter::<4>();
+    t.start_at_width("pauli_string.move_copy_assignment", 64);
+    t_move_copy_assignment::<1>();
+    t.start_at_width("pauli_string.move_copy_assignment", 128);
+    t_move_copy_assignment::<2>();
+    t.start_at_width("pauli_string.move_copy_assignment", 256);
+    t_move_copy_assignment::<4>();
+    t.start_at_width("pauli_string.foreign_memory", 64);
+    t_foreign_memory::<1>();
+    t.start_at_width("pauli_string.foreign_memory", 128);
+    t_foreign_memory::<2>();
+    t.start_at_width("pauli_string.foreign_memory", 256);
+    t_foreign_memory::<4>();
+    t.start_at_width("pauli_string.commutes", 64);
+    t_commutes::<1>();
+    t.start_at_width("pauli_string.commutes", 128);
+    t_commutes::<2>();
+    t.start_at_width("pauli_string.commutes", 256);
+    t_commutes::<4>();
+    t.start_at_width("pauli_string.sparse_str", 64);
+    t_sparse_str::<1>();
+    t.start_at_width("pauli_string.sparse_str", 128);
+    t_sparse_str::<2>();
+    t.start_at_width("pauli_string.sparse_str", 256);
+    t_sparse_str::<4>();
+    t.start_at_width("pauli_string.ensure_num_qubits", 64);
+    t_ensure_num_qubits::<1>();
+    t.start_at_width("pauli_string.ensure_num_qubits", 128);
+    t_ensure_num_qubits::<2>();
+    t.start_at_width("pauli_string.ensure_num_qubits", 256);
+    t_ensure_num_qubits::<4>();
+    t.start_at_width("pauli_string.ensure_num_qubits_padded", 64);
+    t_ensure_num_qubits_padded::<1>();
+    t.start_at_width("pauli_string.ensure_num_qubits_padded", 128);
+    t_ensure_num_qubits_padded::<2>();
+    t.start_at_width("pauli_string.ensure_num_qubits_padded", 256);
+    t_ensure_num_qubits_padded::<4>();
+    t.start_at_width("pauli_string.py_get_item", 64);
+    t_py_get_item::<1>();
+    t.start_at_width("pauli_string.py_get_item", 128);
+    t_py_get_item::<2>();
+    t.start_at_width("pauli_string.py_get_item", 256);
+    t_py_get_item::<4>();
+    t.start_at_width("pauli_string.py_get_slice", 64);
+    t_py_get_slice::<1>();
+    t.start_at_width("pauli_string.py_get_slice", 128);
+    t_py_get_slice::<2>();
+    t.start_at_width("pauli_string.py_get_slice", 256);
+    t_py_get_slice::<4>();
+    t.start_at_width("pauli_string.after_circuit", 64);
+    t_after_circuit::<1>();
+    t.start_at_width("pauli_string.after_circuit", 128);
+    t_after_circuit::<2>();
+    t.start_at_width("pauli_string.after_circuit", 256);
+    t_after_circuit::<4>();
+    t.start_at_width("pauli_string.before_after_circuit_ignores_annotations", 64);
+    t_before_after_circuit_ignores_annotations::<1>();
+    t.start_at_width("pauli_string.before_after_circuit_ignores_annotations", 128);
+    t_before_after_circuit_ignores_annotations::<2>();
+    t.start_at_width("pauli_string.before_after_circuit_ignores_annotations", 256);
+    t_before_after_circuit_ignores_annotations::<4>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_avoiding_resets", 64);
+    t_before_after_circuit_understands_avoiding_resets::<1>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_avoiding_resets", 128);
+    t_before_after_circuit_understands_avoiding_resets::<2>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_avoiding_resets", 256);
+    t_before_after_circuit_understands_avoiding_resets::<4>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_m", 64);
+    t_before_after_circuit_understands_commutation_with_m::<1>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_m", 128);
+    t_before_after_circuit_understands_commutation_with_m::<2>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_m", 256);
+    t_before_after_circuit_understands_commutation_with_m::<4>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_mx", 64);
+    t_before_after_circuit_understands_commutation_with_mx::<1>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_mx", 128);
+    t_before_after_circuit_understands_commutation_with_mx::<2>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_mx", 256);
+    t_before_after_circuit_understands_commutation_with_mx::<4>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_my", 64);
+    t_before_after_circuit_understands_commutation_with_my::<1>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_my", 128);
+    t_before_after_circuit_understands_commutation_with_my::<2>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_my", 256);
+    t_before_after_circuit_understands_commutation_with_my::<4>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_mpp", 64);
+    t_before_after_circuit_understands_commutation_with_mpp::<1>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_mpp", 128);
+    t_before_after_circuit_understands_commutation_with_mpp::<2>();
+    t.start_at_width("pauli_string.before_after_circuit_understands_commutation_with_mpp", 256);
+    t_before_after_circuit_understands_commutation_with_mpp::<4>();
+    t.start_at_width("pauli_string.before_circuit", 64);
+    t_before_circuit::<1>();
+    t.start_at_width("pauli_string.before_circuit", 128);
+    t_before_circuit::<2>();
+    t.start_at_width("pauli_string.before_circuit", 256);
+    t_before_circuit::<4>();
+    t.start_at_width("pauli_string.left_mul_pauli", 64);
+    t_left_mul_pauli::<1>();
+    t.start_at_width("pauli_string.left_mul_pauli", 128);
+    t_left_mul_pauli::<2>();
+    t.start_at_width("pauli_string.left_mul_pauli", 256);
+    t_left_mul_pauli::<4>();
+    t.start_at_width("pauli_string.left_mul_pauli_mul_table", 64);
+    t_left_mul_pauli_mul_table::<1>();
+    t.start_at_width("pauli_string.left_mul_pauli_mul_table", 128);
+    t_left_mul_pauli_mul_table::<2>();
+    t.start_at_width("pauli_string.left_mul_pauli_mul_table", 256);
+    t_left_mul_pauli_mul_table::<4>();
+    t.start_at_width("pauli_string.right_mul_pauli_mul_table", 64);
+    t_right_mul_pauli_mul_table::<1>();
+    t.start_at_width("pauli_string.right_mul_pauli_mul_table", 128);
+    t_right_mul_pauli_mul_table::<2>();
+    t.start_at_width("pauli_string.right_mul_pauli_mul_table", 256);
+    t_right_mul_pauli_mul_table::<4>();
+    t.start_at_width("pauli_string.after_tableau", 64);
+    t_after_tableau::<1>();
+    t.start_at_width("pauli_string.after_tableau", 128);
+    t_after_tableau::<2>();
+    t.start_at_width("pauli_string.after_tableau", 256);
+    t_after_tableau::<4>();
+    t.start_at_width("pauli_string.before_tableau", 64);
+    t_before_tableau::<1>();
+    t.start_at_width("pauli_string.before_tableau", 128);
+    t_before_tableau::<2>();
+    t.start_at_width("pauli_string.before_tableau", 256);
+    t_before_tableau::<4>();
+}

@@ -1,0 +1,30 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_bot/twiddle.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `twiddle.test.cc`.
+
+#![dialect(Rust)]
+
+use crate::util_bot::test_util::Runner;
+use crate::util_bot::twiddle::{first_set_bit, floor_lg2, is_power_of_2};
+
+pub fn run(t: &mut Runner) {
+    t.start("twiddle.is_power_of_2");
+    let expected = [false, true, true, false, true, false, false, false, true, false];
+    for k in 0..expected.len() {
+        assert!(is_power_of_2(k) == expected[k]);
+    }
+
+    t.start("twiddle.floor_lg2");
+    let expected: [u8; 9] = [0, 1, 1, 2, 2, 2, 2, 3, 3];
+    for k in 0..expected.len() {
+        assert!(floor_lg2(k + 1) == expected[k]);
+    }
+
+    t.start("twiddle.first_set_bit");
+    let expected: [usize; 9] = [3, 3, 3, 3, 6, 6, 6, 7, 8];
+    for k in 0..expected.len() {
+        assert!(first_set_bit(0b0000111001000, k).unwrap() == expected[k]);
+    }
+    assert!(first_set_bit(0b0000111001001, 0).unwrap() == 0);
+    assert!(first_set_bit(1 << 20, 0).unwrap() == 20);
+}

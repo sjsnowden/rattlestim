@@ -1,0 +1,542 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/clifford_string.h, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `clifford_string.h`: a list of single qubit Cliffords, six bits each, packed for operating on a word
+//! of them at a time.
+//!
+//! Stim reads gate data from a global table. Here a method that needs it takes the `GateDataMap`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::{GateType, GATE_IS_SINGLE_QUBIT_GATE, GATE_IS_UNITARY};
+use crate::gates::gates::GateDataMap;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_word::{self, SimdWord};
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::Tableau;
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// The bits of one word of Cliffords.
+#[derive(Clone, Copy)]
+pub struct CliffordWord<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub x_signs: SimdWord<L>,
+    pub z_signs: SimdWord<L>,
+    /// Inverted, so that all zeros is the identity.
+    pub inv_x2x: SimdWord<L>,
+    pub x2z: SimdWord<L>,
+    pub z2x: SimdWord<L>,
+    /// Inverted, so that all zeros is the identity.
+    pub inv_z2z: SimdWord<L>,
+}
+
+impl<const L: usize> CliffordWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn identity() -> CliffordWord<L> {
+        CliffordWord {
+            x_signs: simd_word::zero(),
+            z_signs: simd_word::zero(),
+            inv_x2x: simd_word::zero(),
+            x2z: simd_word::zero(),
+            z2x: simd_word::zero(),
+            inv_z2z: simd_word::zero(),
+        }
+    }
+
+    /// Stim's `operator*`. It was arrived there by rewriting something obviously correct, and is checked on all
+    /// 24*24 cases.
+    pub fn mul(&self, rhs: &CliffordWord<L>) -> CliffordWord<L> {
+        let lhs = self;
+        let inv_x2x = (lhs.inv_x2x | rhs.inv_x2x) ^ (lhs.z2x & rhs.x2z);
+        let x2z = (!rhs.inv_x2x & lhs.x2z) ^ (!lhs.inv_z2z & rhs.x2z);
+        let z2x = (!lhs.inv_x2x & rhs.z2x) ^ (!rhs.inv_z2z & lhs.z2x);
+        let inv_z2z = (lhs.x2z & rhs.z2x) ^ (lhs.inv_z2z | rhs.inv_z2z);
+
+        let rhs_x2y = !rhs.inv_x2x & rhs.x2z;
+        let rhs_z2y = !rhs.inv_z2z & rhs.z2x;
+        let dy = (lhs.x2z & lhs.z2x) ^ lhs.inv_x2x ^ lhs.z2x ^ lhs.x2z ^ lhs.inv_z2z;
+        let x_signs = rhs.x_signs ^ (!rhs.inv_x2x & lhs.x_signs) ^ (rhs_x2y & dy) ^ (rhs.x2z & lhs.z_signs);
+        let z_signs = rhs.z_signs ^ (rhs.z2x & lhs.x_signs) ^ (rhs_z2y & dy) ^ (!rhs.inv_z2z & lhs.z_signs);
+
+        CliffordWord { x_signs, z_signs, inv_x2x, x2z, z2x, inv_z2z }
+    }
+}
+
+/// The gate of each value of the six bits, z_sign the lowest.
+fn int_to_single_qubit_clifford(k: usize) -> GateType {
+    match k {
+        0 => GateType::I,
+        1 => GateType::X,
+        2 => GateType::Z,
+        3 => GateType::Y,
+        8 => GateType::S,
+        9 => GateType::H_XY,
+        10 => GateType::S_DAG,
+        11 => GateType::H_NXY,
+        16 => GateType::SQRT_X_DAG,
+        17 => GateType::SQRT_X,
+        18 => GateType::H_YZ,
+        19 => GateType::H_NYZ,
+        28 => GateType::C_ZYX,
+        29 => GateType::C_ZNYX,
+        30 => GateType::C_ZYNX,
+        31 => GateType::C_NZYX,
+        56 => GateType::C_XYZ,
+        57 => GateType::C_XYNZ,
+        58 => GateType::C_XNYZ,
+        59 => GateType::C_NXYZ,
+        60 => GateType::H,
+        61 => GateType::SQRT_Y_DAG,
+        62 => GateType::SQRT_Y,
+        63 => GateType::H_NXZ,
+        // Not reached while the string is in a good state.
+        _ => GateType::NOT_A_GATE,
+    }
+}
+
+pub fn bits2gate(bits: [bool; 6]) -> GateType {
+    let mut k = 0;
+    for j in 0..6 {
+        k |= (bits[j] as usize) << j;
+    }
+    int_to_single_qubit_clifford(k)
+}
+
+/// `[z_sign, x_sign, inv_x2x, x2z, z2x, inv_z2z]` of a single qubit Clifford.
+pub fn gate_to_bits(data: &GateDataMap, gate_type: GateType) -> Result<[bool; 6], String> {
+    let g = data.get(gate_type);
+    if g.flags & GATE_IS_SINGLE_QUBIT_GATE == 0 || g.flags & GATE_IS_UNITARY == 0 {
+        return Err(format!("Not a single qubit Clifford gate: {}", g.name));
+    }
+    let tx = g.flow_data[0].as_bytes();
+    let tz = g.flow_data[1].as_bytes();
+    let z_sign = tz[0] == b'-';
+    let inv_x2x = !(tx[1] == b'X' || tx[1] == b'Y');
+    let x2z = tx[1] == b'Z' || tx[1] == b'Y';
+    let x_sign = tx[0] == b'-';
+    let z2x = tz[1] == b'X' || tz[1] == b'Y';
+    let inv_z2z = !(tz[1] == b'Z' || tz[1] == b'Y');
+    Ok([z_sign, x_sign, inv_x2x, x2z, z2x, inv_z2z])
+}
+
+pub fn single_qubit_tableau_to_gate_type<const L: usize>(tableau: &Tableau<L>) -> GateType
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    bits2gate([
+        tableau.zs.signs.get(0),
+        tableau.xs.signs.get(0),
+        !tableau.xs.xt.get(0, 0),
+        tableau.xs.zt.get(0, 0),
+        tableau.zs.xt.get(0, 0),
+        !tableau.zs.zt.get(0, 0),
+    ])
+}
+
+#[derive(Clone, Debug)]
+pub struct CliffordString<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_qubits: usize,
+
+    // The two sign bits of each Clifford.
+    pub x_signs: SimdBits<L>,
+    pub z_signs: SimdBits<L>,
+
+    // The four tableau bits of each Clifford.
+    pub inv_x2x: SimdBits<L>,
+    pub x2z: SimdBits<L>,
+    pub z2x: SimdBits<L>,
+    pub inv_z2z: SimdBits<L>,
+}
+
+impl<const L: usize> CliffordString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    /// All identities.
+    pub fn new(num_qubits: usize) -> CliffordString<L> {
+        CliffordString {
+            num_qubits,
+            x_signs: SimdBits::new(num_qubits),
+            z_signs: SimdBits::new(num_qubits),
+            inv_x2x: SimdBits::new(num_qubits),
+            x2z: SimdBits::new(num_qubits),
+            z2x: SimdBits::new(num_qubits),
+            inv_z2z: SimdBits::new(num_qubits),
+        }
+    }
+
+    pub fn randomize(&mut self, rng: &mut Mt19937_64) {
+        let n = self.num_qubits;
+        self.x_signs.randomize(n, rng);
+        self.z_signs.randomize(n, rng);
+        for k in 0..n {
+            let v = rng.next_u64() % 6;
+            let p1 = v % 3 + 1;
+            let mut p2 = v / 3 + 1;
+            p2 += (p2 >= p1) as u64;
+            self.inv_x2x.set(k, p1 & 1 == 0);
+            self.x2z.set(k, p1 & 2 != 0);
+            self.z2x.set(k, p2 & 1 != 0);
+            self.inv_z2z.set(k, p2 & 2 == 0);
+        }
+    }
+
+    pub fn random(num_qubits: usize, rng: &mut Mt19937_64) -> CliffordString<L> {
+        let mut result = CliffordString::new(num_qubits);
+        result.randomize(rng);
+        result
+    }
+
+    /// Copies the Clifford at `from` of `source` to `to`.
+    fn copy_gate(&mut self, to: usize, source: &CliffordString<L>, from: usize) {
+        self.x_signs.set(to, source.x_signs.get(from));
+        self.z_signs.set(to, source.z_signs.get(from));
+        self.inv_x2x.set(to, source.inv_x2x.get(from));
+        self.x2z.set(to, source.x2z.get(from));
+        self.z2x.set(to, source.z2x.get(from));
+        self.inv_z2z.set(to, source.inv_z2z.get(from));
+    }
+
+    /// Stim's `operator+`: the two strings one after the other.
+    pub fn concat(&self, other: &CliffordString<L>) -> Result<CliffordString<L>, String> {
+        let total = match self.num_qubits.checked_add(other.num_qubits) {
+            Some(n) => n,
+            None => return Err("Couldn't concatenate Clifford strings due to size overflowing.".to_string()),
+        };
+        let mut result = CliffordString::new(total);
+        for k in 0..self.num_qubits {
+            result.copy_gate(k, self, k);
+        }
+        for k in 0..other.num_qubits {
+            result.copy_gate(self.num_qubits + k, other, k);
+        }
+        Ok(result)
+    }
+
+    /// Stim's `operator*(size_t)`.
+    pub fn repeat(&self, repetitions: usize) -> Result<CliffordString<L>, String> {
+        if repetitions == 0 {
+            return Ok(CliffordString::new(0));
+        }
+        let total = match self.num_qubits.checked_mul(repetitions) {
+            Some(n) => n,
+            None => return Err("Couldn't repeat CliffordString due to size overflowing.".to_string()),
+        };
+        let mut result = CliffordString::new(total);
+        for k in 0..self.num_qubits {
+            let mut k2 = k;
+            while k2 < total {
+                result.copy_gate(k2, self, k);
+                k2 += self.num_qubits;
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn num_words(&self) -> usize {
+        self.x_signs.num_simd_words()
+    }
+
+    pub fn word_at(&self, k: usize) -> CliffordWord<L> {
+        CliffordWord {
+            x_signs: self.x_signs.words[k],
+            z_signs: self.z_signs.words[k],
+            inv_x2x: self.inv_x2x.words[k],
+            x2z: self.x2z.words[k],
+            z2x: self.z2x.words[k],
+            inv_z2z: self.inv_z2z.words[k],
+        }
+    }
+
+    pub fn set_word_at(&mut self, k: usize, new_value: CliffordWord<L>) {
+        self.x_signs.words[k] = new_value.x_signs;
+        self.z_signs.words[k] = new_value.z_signs;
+        self.inv_x2x.words[k] = new_value.inv_x2x;
+        self.x2z.words[k] = new_value.x2z;
+        self.z2x.words[k] = new_value.z2x;
+        self.inv_z2z.words[k] = new_value.inv_z2z;
+    }
+
+    pub fn gate_at(&self, q: usize) -> GateType {
+        bits2gate([
+            self.z_signs.get(q),
+            self.x_signs.get(q),
+            self.inv_x2x.get(q),
+            self.x2z.get(q),
+            self.z2x.get(q),
+            self.inv_z2z.get(q),
+        ])
+    }
+
+    pub fn set_gate_at(&mut self, data: &GateDataMap, q: usize, gate_type: GateType) -> Result<(), String> {
+        let bits = gate_to_bits(data, gate_type)?;
+        self.z_signs.set(q, bits[0]);
+        self.x_signs.set(q, bits[1]);
+        self.inv_x2x.set(q, bits[2]);
+        self.x2z.set(q, bits[3]);
+        self.z2x.set(q, bits[4]);
+        self.inv_z2z.set(q, bits[5]);
+        Ok(())
+    }
+
+    /// Stim's `operator*=`.
+    pub fn mul_assign(&mut self, rhs: &CliffordString<L>) {
+        self.ensure_num_qubits(rhs.num_qubits);
+        for k in 0..rhs.num_words() {
+            let w = self.word_at(k).mul(&rhs.word_at(k));
+            self.set_word_at(k, w);
+        }
+    }
+
+    /// Multiplies the gate of the instruction onto each of its qubit targets. Annotations are ignored.
+    pub fn inplace_then(&mut self, data: &GateDataMap, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        match inst.gate_type {
+            GateType::TICK
+            | GateType::QUBIT_COORDS
+            | GateType::SHIFT_COORDS
+            | GateType::DETECTOR
+            | GateType::OBSERVABLE_INCLUDE => return Ok(()),
+            _ => {}
+        }
+
+        let v = gate_to_bits(data, inst.gate_type)?;
+        for t in inst.targets {
+            if !t.is_qubit_target() {
+                continue;
+            }
+            let q = t.qubit_value() as usize;
+            if q >= self.num_qubits {
+                return Err("Circuit acted on qubit past end of string.".to_string());
+            }
+            let w = q / (64 * L);
+            let k = q % (64 * L);
+            let mut bit = simd_word::zero::<L>();
+            bit.as_mut_array()[k / 64] = 1u64 << (k % 64);
+            let none = simd_word::zero::<L>();
+            let mut tmp = CliffordWord::<L>::identity();
+            tmp.z_signs = if v[0] { bit } else { none };
+            tmp.x_signs = if v[1] { bit } else { none };
+            tmp.inv_x2x = if v[2] { bit } else { none };
+            tmp.x2z = if v[3] { bit } else { none };
+            tmp.z2x = if v[4] { bit } else { none };
+            tmp.inv_z2z = if v[5] { bit } else { none };
+            let product = tmp.mul(&self.word_at(w));
+            self.set_word_at(w, product);
+        }
+        Ok(())
+    }
+
+    pub fn from_circuit(data: &GateDataMap, circuit: &Circuit) -> Result<CliffordString<L>, String> {
+        let mut result = CliffordString::new(circuit.count_qubits());
+        let mut failure: Option<String> = None;
+        circuit.for_each_operation(&mut |inst: CircuitInstruction<'_>| {
+            if failure.is_none() {
+                if let Err(e) = result.inplace_then(data, &inst) {
+                    failure = Some(e);
+                }
+            }
+        });
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(result),
+        }
+    }
+
+    pub fn to_circuit(&self, data: &GateDataMap) -> Result<Circuit, String> {
+        let mut result = Circuit::new();
+        for q in 0..self.num_qubits {
+            let g = self.gate_at(q);
+            if g != GateType::I || q + 1 == self.num_qubits {
+                let targets = [GateTarget::qubit(q as u32, false)];
+                result.safe_append(data, CircuitInstruction::new(g, &[], &targets, ""))?;
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn ensure_num_qubits(&mut self, min_num_qubits: usize) {
+        if self.num_qubits < min_num_qubits {
+            self.num_qubits = min_num_qubits;
+            self.x_signs.preserving_resize(min_num_qubits);
+            self.z_signs.preserving_resize(min_num_qubits);
+            self.inv_x2x.preserving_resize(min_num_qubits);
+            self.x2z.preserving_resize(min_num_qubits);
+            self.z2x.preserving_resize(min_num_qubits);
+            self.inv_z2z.preserving_resize(min_num_qubits);
+        }
+    }
+
+    pub fn inplace_left_mul_by(&mut self, lhs: &CliffordString<L>) {
+        self.ensure_num_qubits(lhs.num_qubits);
+        for k in 0..lhs.num_words() {
+            let w = lhs.word_at(k).mul(&self.word_at(k));
+            self.set_word_at(k, w);
+        }
+    }
+
+    /// Raises each Clifford to the power.
+    pub fn ipow(&mut self, power: i64) {
+        let mut power = power % 12;
+        if power < 0 {
+            power += 12;
+        }
+        for k in 0..self.num_words() {
+            let delta = self.word_at(k);
+            let mut total = CliffordWord::<L>::identity();
+            for _step in 0..power {
+                total = total.mul(&delta);
+            }
+            self.set_word_at(k, total);
+        }
+    }
+
+    /// The images of X, without their signs, which are `x_signs`.
+    pub fn x_outputs(&self) -> PauliString<L> {
+        let mut result = PauliString::<L>::new(self.num_qubits);
+        let nw = result.xs.num_simd_words();
+        for k in 0..nw {
+            result.xs.words[k] = self.inv_x2x.words[k];
+            result.zs.words[k] = self.x2z.words[k];
+        }
+        result.xs.invert_bits();
+        result.xs.clear_bits_past(self.num_qubits);
+        result
+    }
+
+    /// The images of Y without their signs, which are written to `y_signs_out`.
+    pub fn y_outputs_and_signs(&self, y_signs_out: &mut SimdBits<L>) -> PauliString<L> {
+        let mut result = PauliString::<L>::new(self.num_qubits);
+        for k in 0..result.xs.num_simd_words() {
+            let mut x_out = self.inv_x2x.words[k];
+            let mut z_out = self.x2z.words[k];
+            let x2 = self.z2x.words[k];
+            let inv_z2 = self.inv_z2z.words[k];
+            let mut y_sign = self.x_signs.words[k] ^ self.z_signs.words[k];
+            y_sign = y_sign ^ (!x_out & !inv_z2 & (z_out ^ x2));
+            y_sign = y_sign ^ (x_out & inv_z2 & z_out & x2);
+            x_out = x_out ^ !x2;
+            z_out = z_out ^ !inv_z2;
+            result.xs.words[k] = x_out;
+            result.zs.words[k] = z_out;
+            y_signs_out.words[k] = y_sign;
+        }
+        result.xs.clear_bits_past(self.num_qubits);
+        result.zs.clear_bits_past(self.num_qubits);
+        result
+    }
+
+    /// The images of Z, without their signs, which are `z_signs`.
+    pub fn z_outputs(&self) -> PauliString<L> {
+        let mut result = PauliString::<L>::new(self.num_qubits);
+        for k in 0..result.xs.num_simd_words() {
+            result.xs.words[k] = self.z2x.words[k];
+            result.zs.words[k] = self.inv_z2z.words[k];
+        }
+        result.zs.invert_bits();
+        result.zs.clear_bits_past(self.num_qubits);
+        result
+    }
+
+    /// Stim's `operator*`: the longer string's tail is copied.
+    pub fn mul(&self, rhs: &CliffordString<L>) -> CliffordString<L> {
+        let mut result = CliffordString::new(self.num_qubits.max(rhs.num_qubits));
+        let min_words = self.num_words().min(rhs.num_words());
+        for k in 0..min_words {
+            let w = self.word_at(k).mul(&rhs.word_at(k));
+            result.set_word_at(k, w);
+        }
+
+        let min_qubits = self.num_qubits.min(rhs.num_qubits);
+        for q in min_qubits..self.num_qubits {
+            result.copy_gate(q, self, q);
+        }
+        for q in min_qubits..rhs.num_qubits {
+            result.copy_gate(q, rhs, q);
+        }
+        result
+    }
+
+    pub fn equals(&self, other: &CliffordString<L>) -> bool {
+        self.x_signs.equals(&other.x_signs.words)
+            && self.z_signs.equals(&other.z_signs.words)
+            && self.inv_x2x.equals(&other.inv_x2x.words)
+            && self.x2z.equals(&other.x2z.words)
+            && self.z2x.equals(&other.z2x.words)
+            && self.inv_z2z.equals(&other.inv_z2z.words)
+    }
+
+    /// Stim's `operator<<`: two characters for each Clifford.
+    pub fn str(&self) -> String {
+        let cliffords = b"_?S?V??d??????uH";
+        let paulis = b"IXZY";
+        let mut out = String::new();
+        for q in 0..self.num_qubits {
+            if q > 0 {
+                out.push(' ');
+            }
+            let c = self.inv_x2x.get(q) as usize
+                + self.x2z.get(q) as usize * 2
+                + self.z2x.get(q) as usize * 4
+                + self.inv_z2z.get(q) as usize * 8;
+            let p = self.z_signs.get(q) as usize + self.x_signs.get(q) as usize * 2;
+            out.push(cliffords[c] as char);
+            out.push(paulis[p] as char);
+        }
+        out
+    }
+
+    /// The gate names, as Stim's Python bindings print the string.
+    pub fn py_str(&self, data: &GateDataMap) -> String {
+        let mut out = String::new();
+        for q in 0..self.num_qubits {
+            if q > 0 {
+                out.push(',');
+            }
+            out.push_str(data.get(self.gate_at(q)).name);
+        }
+        out
+    }
+
+    pub fn py_get_slice(&self, start: i64, step: i64, slice_length: i64) -> CliffordString<L> {
+        assert!(slice_length >= 0);
+        assert!(slice_length == 0 || start >= 0);
+        let mut result = CliffordString::new(slice_length as usize);
+        for k in 0..slice_length {
+            result.copy_gate(k as usize, self, (start + step * k) as usize);
+        }
+        result
+    }
+
+    pub fn py_repr(&self, data: &GateDataMap) -> String {
+        format!("stim.CliffordString(\"{}\")", self.py_str(data))
+    }
+}
+
+impl<const L: usize> CliffordString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    /// The 24 single qubit Cliffords, in the order Stim's `all_cliffords_string` gives them.
+    pub fn all_cliffords_string(data: &GateDataMap) -> Result<CliffordString<L>, String> {
+        const NAMES: [&str; 24] = [
+            "I", "X", "Y", "Z", "H_XY", "S", "S_DAG", "H_NXY", "H", "SQRT_Y_DAG", "H_NXZ", "SQRT_Y", "H_YZ",
+            "H_NYZ", "SQRT_X", "SQRT_X_DAG", "C_XYZ", "C_XYNZ", "C_NXYZ", "C_XNYZ", "C_ZYX", "C_ZNYX", "C_NZYX",
+            "C_ZYNX",
+        ];
+        let mut result = CliffordString::new(24);
+        for k in 0..24 {
+            let gate = data.at(NAMES[k]).ok_or_else(|| format!("Gate not found: '{}'", NAMES[k]))?;
+            result.set_gate_at(data, k, gate.id)?;
+        }
+        Ok(result)
+    }
+}

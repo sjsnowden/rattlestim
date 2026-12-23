@@ -1,0 +1,347 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/gen/gen_surface_code.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `gen_surface_code.{h,cc}`. Stim's coordinates are `float`s; all of them are integers, so integers here.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_target::TARGET_RECORD_BIT;
+use crate::gates::gates::GateDataMap;
+use crate::r#gen::circuit_gen_params::{CircuitGenParameters, GeneratedCircuit};
+
+/// Ordered by `x`, then `y`, as Stim's `surface_coord`.
+type Coord = (i64, i64);
+
+fn add(a: Coord, b: Coord) -> Coord {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+struct Lattice {
+    data_coords: BTreeSet<Coord>,
+    x_measure_coords: BTreeSet<Coord>,
+    z_measure_coords: BTreeSet<Coord>,
+    x_order: [Coord; 4],
+    z_order: [Coord; 4],
+    x_observable: Vec<Coord>,
+    z_observable: Vec<Coord>,
+    rotated: bool,
+    d: i64,
+}
+
+impl Lattice {
+    fn coord_to_index(&self, q: Coord) -> u32 {
+        if self.rotated {
+            // Stim: `q.x + (q.y - fmodf(q.x, 2)) * (d + 0.5)`, whose second term is a whole number.
+            let y = q.1 - q.0 % 2;
+            (q.0 + y * (2 * self.d + 1) / 2) as u32
+        } else {
+            (q.0 + q.1 * (2 * self.d - 1)) as u32
+        }
+    }
+}
+
+fn finish_surface_code_circuit(
+    data: &GateDataMap,
+    lattice: &Lattice,
+    params: &CircuitGenParameters,
+    is_memory_x: bool,
+) -> Result<GeneratedCircuit, String> {
+    let chosen_basis_observable = if is_memory_x { &lattice.x_observable } else { &lattice.z_observable };
+    let chosen_basis_measure_coords = if is_memory_x { &lattice.x_measure_coords } else { &lattice.z_measure_coords };
+    let basis = if is_memory_x { 'X' } else { 'Z' };
+
+    // Index the measurement qubits and data qubits.
+    let mut p2q: BTreeMap<Coord, u32> = BTreeMap::new();
+    for set in [&lattice.data_coords, &lattice.x_measure_coords, &lattice.z_measure_coords] {
+        for &q in set.iter() {
+            p2q.insert(q, lattice.coord_to_index(q));
+        }
+    }
+
+    // Reverse index.
+    let mut q2p: BTreeMap<u32, Coord> = BTreeMap::new();
+    for (&p, &q) in p2q.iter() {
+        q2p.insert(q, p);
+    }
+
+    // Make target lists for various types of qubits.
+    let mut data_qubits: Vec<u32> = Vec::new();
+    let mut measurement_qubits: Vec<u32> = Vec::new();
+    let mut x_measurement_qubits: Vec<u32> = Vec::new();
+    let mut all_qubits: Vec<u32> = Vec::new();
+    for q in lattice.data_coords.iter() {
+        data_qubits.push(p2q[q]);
+    }
+    for q in lattice.x_measure_coords.iter() {
+        measurement_qubits.push(p2q[q]);
+        x_measurement_qubits.push(p2q[q]);
+    }
+    for q in lattice.z_measure_coords.iter() {
+        measurement_qubits.push(p2q[q]);
+    }
+    all_qubits.extend_from_slice(&data_qubits);
+    all_qubits.extend_from_slice(&measurement_qubits);
+    all_qubits.sort();
+    data_qubits.sort();
+    measurement_qubits.sort();
+    x_measurement_qubits.sort();
+
+    // Reverse index the measurement order used for defining detectors.
+    let mut data_coord_to_order: BTreeMap<Coord, u32> = BTreeMap::new();
+    let mut measure_coord_to_order: BTreeMap<Coord, u32> = BTreeMap::new();
+    for q in data_qubits.iter() {
+        let i = data_coord_to_order.len() as u32;
+        data_coord_to_order.insert(q2p[q], i);
+    }
+    for q in measurement_qubits.iter() {
+        let i = measure_coord_to_order.len() as u32;
+        measure_coord_to_order.insert(q2p[q], i);
+    }
+    let num_data = data_qubits.len() as u32;
+    let m = measurement_qubits.len() as u32;
+
+    // List out CNOT gate targets using given interaction orders.
+    let mut cnot_targets: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for k in 0..4 {
+        for &measure in lattice.x_measure_coords.iter() {
+            let d = add(measure, lattice.x_order[k]);
+            if p2q.contains_key(&d) {
+                cnot_targets[k].push(p2q[&measure]);
+                cnot_targets[k].push(p2q[&d]);
+            }
+        }
+        for &measure in lattice.z_measure_coords.iter() {
+            let d = add(measure, lattice.z_order[k]);
+            if p2q.contains_key(&d) {
+                cnot_targets[k].push(p2q[&d]);
+                cnot_targets[k].push(p2q[&measure]);
+            }
+        }
+    }
+
+    // Build the repeated actions that make up the surface code cycle.
+    let mut cycle_actions = Circuit::new();
+    params.append_begin_round_tick(data, &mut cycle_actions, &data_qubits)?;
+    params.append_unitary_1(data, &mut cycle_actions, "H", &x_measurement_qubits)?;
+    for targets in cnot_targets.iter() {
+        cycle_actions.safe_append_u(data, "TICK", &[], &[])?;
+        params.append_unitary_2(data, &mut cycle_actions, "CNOT", targets)?;
+    }
+    cycle_actions.safe_append_u(data, "TICK", &[], &[])?;
+    params.append_unitary_1(data, &mut cycle_actions, "H", &x_measurement_qubits)?;
+    cycle_actions.safe_append_u(data, "TICK", &[], &[])?;
+    params.append_measure_reset(data, &mut cycle_actions, &measurement_qubits, 'Z')?;
+
+    // Build the start of the circuit, getting a state that's ready to cycle.
+    // In particular, the first cycle has different detectors and so has to be handled special.
+    let mut head = Circuit::new();
+    for (&q, &p) in q2p.iter() {
+        head.safe_append_u(data, "QUBIT_COORDS", &[q], &[p.0 as f64, p.1 as f64])?;
+    }
+    params.append_reset(data, &mut head, &data_qubits, basis)?;
+    params.append_reset(data, &mut head, &measurement_qubits, 'Z')?;
+    head.append(data, &cycle_actions);
+    for &measure in chosen_basis_measure_coords.iter() {
+        head.safe_append_u(
+            data,
+            "DETECTOR",
+            &[(m - measure_coord_to_order[&measure]) | TARGET_RECORD_BIT],
+            &[measure.0 as f64, measure.1 as f64, 0.0],
+        )?;
+    }
+
+    // Build the repeated body of the circuit, including the detectors comparing to previous cycles.
+    let mut body = cycle_actions.clone();
+    body.safe_append_u(data, "SHIFT_COORDS", &[], &[0.0, 0.0, 1.0])?;
+    for m_index in measurement_qubits.iter() {
+        let m_coord = q2p[m_index];
+        let k = m - measure_coord_to_order[&m_coord] - 1;
+        body.safe_append_u(
+            data,
+            "DETECTOR",
+            &[(k + 1) | TARGET_RECORD_BIT, (k + 1 + m) | TARGET_RECORD_BIT],
+            &[m_coord.0 as f64, m_coord.1 as f64, 0.0],
+        )?;
+    }
+
+    // Build the end of the circuit, getting out of the cycle state and terminating.
+    // In particular, the data measurements create detectors that have to be handled special.
+    // Also, the tail is responsible for identifying the logical observable.
+    let mut tail = Circuit::new();
+    params.append_measure(data, &mut tail, &data_qubits, basis)?;
+    // Detectors.
+    for &measure in chosen_basis_measure_coords.iter() {
+        let mut detectors: Vec<u32> = Vec::new();
+        for &delta in lattice.z_order.iter() {
+            let d = add(measure, delta);
+            if p2q.contains_key(&d) {
+                detectors.push((num_data - data_coord_to_order[&d]) | TARGET_RECORD_BIT);
+            }
+        }
+        detectors.push((num_data + m - measure_coord_to_order[&measure]) | TARGET_RECORD_BIT);
+        detectors.sort();
+        tail.safe_append_u(data, "DETECTOR", &detectors, &[measure.0 as f64, measure.1 as f64, 1.0])?;
+    }
+    // Logical observable.
+    let mut obs_inc: Vec<u32> = Vec::new();
+    for q in chosen_basis_observable.iter() {
+        obs_inc.push((num_data - data_coord_to_order[q]) | TARGET_RECORD_BIT);
+    }
+    obs_inc.sort();
+    tail.safe_append_u(data, "OBSERVABLE_INCLUDE", &obs_inc, &[0.0])?;
+
+    // Combine to form final circuit.
+    let mut full_circuit = head;
+    full_circuit.append(data, &body.repeated(params.rounds - 1)?);
+    full_circuit.append(data, &tail);
+
+    // Produce a 2d layout.
+    let mut layout: BTreeMap<(u32, u32), (char, u32)> = BTreeMap::new();
+    let kinds: [(&BTreeSet<Coord>, char); 3] =
+        [(&lattice.data_coords, 'd'), (&lattice.x_measure_coords, 'X'), (&lattice.z_measure_coords, 'Z')];
+    for (set, kind) in kinds {
+        for q in set.iter() {
+            layout.insert((q.0 as u32, q.1 as u32), (kind, p2q[q]));
+        }
+    }
+    for q in chosen_basis_observable.iter() {
+        let at = (q.0 as u32, q.1 as u32);
+        let index = layout[&at].1;
+        layout.insert(at, ('L', index));
+    }
+
+    Ok(GeneratedCircuit {
+        circuit: full_circuit,
+        layout,
+        hint_str: "# Legend:\n#     d# = data qubit\n#     L# = data qubit with logical observable crossing\n#     X# = measurement qubit (X stabilizer)\n#     Z# = measurement qubit (Z stabilizer)\n".to_string(),
+    })
+}
+
+fn rotated_lattice(d: i64) -> Lattice {
+    // Place data qubits.
+    let mut data_coords: BTreeSet<Coord> = BTreeSet::new();
+    let mut x_observable: Vec<Coord> = Vec::new();
+    let mut z_observable: Vec<Coord> = Vec::new();
+    for x in 0..d {
+        for y in 0..d {
+            let q = (2 * x + 1, 2 * y + 1);
+            data_coords.insert(q);
+            if y == 0 {
+                z_observable.push(q);
+            }
+            if x == 0 {
+                x_observable.push(q);
+            }
+        }
+    }
+
+    // Place measurement qubits.
+    let mut x_measure_coords: BTreeSet<Coord> = BTreeSet::new();
+    let mut z_measure_coords: BTreeSet<Coord> = BTreeSet::new();
+    for x in 0..d + 1 {
+        for y in 0..d + 1 {
+            let q = (2 * x, 2 * y);
+            let on_boundary_1 = x == 0 || x == d;
+            let on_boundary_2 = y == 0 || y == d;
+            let parity = x % 2 != y % 2;
+            if on_boundary_1 && parity {
+                continue;
+            }
+            if on_boundary_2 && !parity {
+                continue;
+            }
+            if parity {
+                x_measure_coords.insert(q);
+            } else {
+                z_measure_coords.insert(q);
+            }
+        }
+    }
+
+    // Define interaction orders so that hook errors run against the error grain instead of with it.
+    Lattice {
+        data_coords,
+        x_measure_coords,
+        z_measure_coords,
+        x_order: [(1, 1), (-1, 1), (1, -1), (-1, -1)],
+        z_order: [(1, 1), (1, -1), (-1, 1), (-1, -1)],
+        x_observable,
+        z_observable,
+        rotated: true,
+        d,
+    }
+}
+
+fn unrotated_lattice(d: i64) -> Lattice {
+    // Place qubits.
+    let mut data_coords: BTreeSet<Coord> = BTreeSet::new();
+    let mut x_measure_coords: BTreeSet<Coord> = BTreeSet::new();
+    let mut z_measure_coords: BTreeSet<Coord> = BTreeSet::new();
+    let mut x_observable: Vec<Coord> = Vec::new();
+    let mut z_observable: Vec<Coord> = Vec::new();
+    for x in 0..2 * d - 1 {
+        for y in 0..2 * d - 1 {
+            let q = (x, y);
+            if x % 2 != y % 2 {
+                if x % 2 == 0 {
+                    z_measure_coords.insert(q);
+                } else {
+                    x_measure_coords.insert(q);
+                }
+            } else {
+                data_coords.insert(q);
+                if x == 0 {
+                    x_observable.push(q);
+                }
+                if y == 0 {
+                    z_observable.push(q);
+                }
+            }
+        }
+    }
+
+    // Define interaction order. Doesn't matter so much for unrotated.
+    let order: [Coord; 4] = [(1, 0), (0, 1), (0, -1), (-1, 0)];
+    Lattice {
+        data_coords,
+        x_measure_coords,
+        z_measure_coords,
+        x_order: order,
+        z_order: order,
+        x_observable,
+        z_observable,
+        rotated: false,
+        d,
+    }
+}
+
+pub fn generate_surface_code_circuit(
+    data: &GateDataMap,
+    params: &CircuitGenParameters,
+) -> Result<GeneratedCircuit, String> {
+    let (rotated, is_memory_x) = match params.task.as_str() {
+        "rotated_memory_x" => (true, true),
+        "rotated_memory_z" => (true, false),
+        "unrotated_memory_x" => (false, true),
+        "unrotated_memory_z" => (false, false),
+        _ => {
+            return Err(format!(
+                "Unrecognized task '{}'. Known surface_code tasks:\n    'rotated_memory_x': Initialize logical |+> in rotated code, protect with parity measurements, measure logical X.\n    'rotated_memory_z': Initialize logical |0> in rotated code, protect with parity measurements, measure logical Z.\n    'unrotated_memory_x': Initialize logical |+> in unrotated code, protect with parity measurements, measure logical X.\n    'unrotated_memory_z': Initialize logical |0> in unrotated code, protect with parity measurements, measure logical Z.\n",
+                params.task
+            ));
+        }
+    };
+    if params.rounds < 1 {
+        return Err("Need rounds >= 1.".to_string());
+    }
+    if params.distance < 2 {
+        return Err("Need a distance >= 2.".to_string());
+    }
+    // A bound of the port: the lattice is built in memory.
+    if params.distance > 2047 {
+        return Err("The distance is too large.".to_string());
+    }
+    let d = params.distance as i64;
+    let lattice = if rotated { rotated_lattice(d) } else { unrotated_lattice(d) };
+    finish_surface_code_circuit(data, &lattice, params, is_memory_x)
+}

@@ -1,0 +1,251 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_bot/arg_parse.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `arg_parse.test.cc`. Stim's `argv` begins with the program's name, which the port's `args` leaves out.
+//! Where Stim tests a C++ helper the port has no function for, the test of that name is of what does its work:
+//! `split_view` is `flow::split_on`, and `find_open_file_argument` is `find_path_argument` with `read_file` or
+//! `RaiiFile::create` (and, for a flag that must be there, what `m2d` says of `--circuit`).
+
+use crate::cmd::command_io::read_file;
+use crate::cmd::command_m2d::command_m2d;
+use crate::gates::gates::GateDataMap;
+use crate::io::raii_file::RaiiFile;
+use crate::stabilizers::flow::split_on;
+use crate::util_bot::arg_parse::*;
+use crate::util_bot::test_util::{Runner, TempFile};
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|a| a.to_string()).collect()
+}
+
+fn refuses<T>(result: Result<T, String>, part: &str) {
+    match result {
+        Ok(_) => panic!("Expected an exception with message '{part}', but no exception was thrown."),
+        Err(e) => assert!(e.contains(part), "Didn't find '{part}' in '{e}'."),
+    }
+}
+
+fn check_for_unknown_arguments_recognize_arguments() {
+    let known = ["--mode", "--test", "--other"];
+    let args = words(&["--mode", "2", "--test", "5"]);
+    check_for_unknown_arguments(&known, &[], "", &args).unwrap();
+    check_for_unknown_arguments(&[], &known, "", &args).unwrap();
+}
+
+fn check_for_unknown_arguments_bad_arguments() {
+    let known = ["--mode", "--test"];
+    let args = words(&["--mode", "2", "--unknown", "5"]);
+    refuses(check_for_unknown_arguments(&known, &[], "", &args), "Unrecognized command line argument --unknown");
+    refuses(check_for_unknown_arguments(&[], &known, "", &args), "Unrecognized command line argument --unknown");
+}
+
+fn check_for_unknown_arguments_terminator() {
+    let args = words(&["--mode", "2", "--", "--unknown"]);
+    check_for_unknown_arguments(&["--mode"], &[], "", &args).unwrap();
+}
+
+fn flags() -> Vec<String> {
+    words(&["--mode", "2", "--test", "aba", "--a", "-b"])
+}
+
+fn find_argument_cases() {
+    let args = flags();
+    assert!(find_argument("--mode", &args) == Some("2"));
+    assert!(find_argument("-mode", &args).is_none());
+    assert!(find_argument("mode", &args).is_none());
+    assert!(find_argument("--test", &args) == Some("aba"));
+    assert!(find_argument("--a", &args) == Some(""));
+    assert!(find_argument("-a", &args).is_none());
+    assert!(find_argument("-b", &args) == Some(""));
+    assert!(find_argument("--b", &args).is_none());
+}
+
+fn require_find_argument_cases() {
+    let args = flags();
+    assert!(require_find_argument("--mode", &args) == Ok("2"));
+    assert!(require_find_argument("--test", &args) == Ok("aba"));
+    assert!(require_find_argument("--a", &args) == Ok(""));
+    assert!(require_find_argument("-b", &args) == Ok(""));
+    refuses(require_find_argument("-mode", &args), "Missing");
+    refuses(require_find_argument("-a", &args), "Missing");
+    refuses(require_find_argument("--b", &args), "Missing");
+}
+
+fn find_bool_argument_cases() {
+    let args = words(&["-other", "2", "do", "-not", "-be", "activate", "-par", "--", "-okay"]);
+    assert!(find_bool_argument("-activate", &args) == Ok(false));
+    assert!(find_bool_argument("-okay", &args) == Ok(false));
+    assert!(find_bool_argument("-not", &args) == Ok(true));
+    assert!(find_bool_argument("-par", &args) == Ok(true));
+    refuses(find_bool_argument("-be", &args), "non-empty value");
+    refuses(find_bool_argument("-other", &args), "non-empty value");
+}
+
+fn find_int_argument_cases() {
+    let args = words(&["-small=-23", "-empty", "-text", "abc", "-zero", "0", "-large", "50", "--", "-okay"]);
+    let find = |name: &str, d: i64, low: i64, high: i64| find_int64_argument(name, d, low, high, &args);
+    assert!(find("-missing", 5, -100, 100) == Ok(5));
+    assert!(find("-small", 5, -100, 100) == Ok(-23));
+    assert!(find("-large", 5, -100, 100) == Ok(50));
+    assert!(find("-zero", 5, -100, 100) == Ok(0));
+    refuses(find("-large", 0, 0, 49), "50 <= 49");
+    refuses(find("-large", 100, 51, 100), "51 <= 50");
+    refuses(find("-text", 0, 0, 0), "non-int");
+
+    refuses(find("-missing", -1, 0, 10), "Must specify");
+    refuses(find("-missing", 11, 0, 10), "Must specify");
+    refuses(find("-missing", -101, -100, 100), "Must specify");
+
+    let val = |v: &str| find_int64_argument("-val", 0, i64::MIN, i64::MAX, &words(&["-val", v]));
+    refuses(val("99999999999999999999999999999999999999999999999999"), "non-int64");
+    assert!(val("9223372036854775807") == Ok(i64::MAX));
+    refuses(val("9223372036854775808"), "non-int64");
+    assert!(val("-9223372036854775808") == Ok(i64::MIN));
+    refuses(val("-9223372036854775809"), "non-int64");
+}
+
+fn find_float_argument_cases() {
+    let args = words(&[
+        "-small=-23.5", "-empty", "-text", "abc", "-inf", "inf", "-nan", "nan", "-zero", "0", "-large", "50", "--",
+        "-okay",
+    ]);
+    let find = |name: &str, d: f32, low: f32, high: f32| find_float_argument(name, d, low, high, &args);
+    assert!(find("-missing", 5.5, -100.0, 100.0) == Ok(5.5));
+    assert!(find("-small", 5.0, -100.0, 100.0) == Ok(-23.5));
+    assert!(find("-large", 5.0, -100.0, 100.0) == Ok(50.0));
+    assert!(find("-zero", 5.0, -100.0, 100.0) == Ok(0.0));
+    refuses(find("-large", 0.0, 0.0, 49.0), "0 <= 49");
+    refuses(find("-nan", 0.0, -100.0, 100.0), "nan <= 100");
+    refuses(find("-large", 100.0, 51.0, 100.0), "<= 50");
+    refuses(find("-text", 0.0, 0.0, 0.0), "non-float");
+
+    refuses(find("-missing", -1.0, 0.0, 10.0), "Must specify");
+    refuses(find("-missing", -1.0, 11.0, 10.0), "Must specify");
+    refuses(find("-missing", -101.0, -100.0, 100.0), "Must specify");
+}
+
+fn find_enum_argument_cases() {
+    let args = words(&["-a=test", "-b", "-c=rest"]);
+    // Stim's map of names, in its order, and what each stands for.
+    let value = |key: &str| match key {
+        "" => 10,
+        "test" => 20,
+        _ => 30,
+    };
+    let names = ["", "rest", "test"];
+    let find = |name: &str, d: Option<&str>| find_enum_argument(name, d, &names, &args).map(value);
+    assert!(find("-a", None) == Ok(20));
+    assert!(find("-b", None) == Ok(10));
+    assert!(find("-c", None) == Ok(30));
+    assert!(find("-d", Some("test")) == Ok(20));
+    assert!(find("-d", Some("rest")) == Ok(30));
+    refuses(find("-d", None), "specify a value");
+    refuses(find_enum_argument("-a", None, &["", "rest"], &args), "Unrecognized value");
+}
+
+fn find_open_file_argument_cases() {
+    // A flag that must be there.
+    let data = GateDataMap::new();
+    let no_input = || -> Result<Vec<u8>, String> { Ok(Vec::new()) };
+    refuses(command_m2d::<4, _>(&data, &words(&["m2d", "--in_format=01"]), &no_input, &mut |_: &[u8]| {}), "Missing");
+    // A flag that may be left out.
+    assert!(find_path_argument("-arg", &[]) == Ok(None));
+    refuses(find_path_argument("-arg", &words(&["-arg"])), "empty");
+
+    let file = TempFile::new("arg_parse", b"x");
+    let args = words(&["-arg", file.path.as_str()]);
+    let path = find_path_argument("-arg", &args).unwrap().unwrap();
+    assert!(read_file(path).unwrap() == b"x".to_vec());
+
+    std::fs::remove_file(path).unwrap();
+    refuses(read_file(path), "Failed to open");
+    let mut written = RaiiFile::create(Some(path)).unwrap();
+    assert!(written.is_open());
+    written.done();
+}
+
+fn split_view_cases() {
+    let split = |text: &str| -> Vec<Vec<u8>> {
+        split_on(b',', text.as_bytes()).iter().map(|part| part.to_vec()).collect()
+    };
+    let parts = |list: &[&str]| -> Vec<Vec<u8>> { list.iter().map(|p| p.as_bytes().to_vec()).collect() };
+    assert!(split("") == parts(&[""]));
+    assert!(split("abc") == parts(&["abc"]));
+    assert!(split(",") == parts(&["", ""]));
+    assert!(split("abc,") == parts(&["abc", ""]));
+    assert!(split(",abc") == parts(&["", "abc"]));
+    assert!(split("abc,def,ghi") == parts(&["abc", "def", "ghi"]));
+    assert!(split("abc,def,ghi,") == parts(&["abc", "def", "ghi", ""]));
+}
+
+fn parse_exact_double_from_string_cases() {
+    for text in ["", "a", " 1", "\t1", "1 ", "banana", "1.2.3", "INFINITY", "inf", "nan"] {
+        refuses(parse_exact_double_from_string(text), "Not an exact finite double");
+    }
+    let cases: [(&str, f64); 7] =
+        [("0", 0.0), ("1", 1.0), ("+1", 1.0), ("-1", -1.0), ("1e3", 1000.0), ("1.5", 1.5), ("-1.5", -1.5)];
+    for &(text, value) in cases.iter() {
+        assert!(parse_exact_double_from_string(text) == Ok(value), "{text}");
+    }
+}
+
+fn parse_exact_uint64_t_from_string_cases() {
+    for text in [
+        "", "a", " 1", "\t1", "1 ", "banana", "1.2.3", "INFINITY", "inf", "nan", "1e3", "1.5", "-1",
+        "18446744073709551616",
+    ] {
+        refuses(parse_exact_uint64_t_from_string(text), "Not an exact integer");
+    }
+    let cases: [(&str, u64); 6] =
+        [("0", 0), ("1", 1), ("+1", 1), ("2", 2), ("13", 13), ("18446744073709551615", u64::MAX)];
+    for &(text, value) in cases.iter() {
+        assert!(parse_exact_uint64_t_from_string(text) == Ok(value), "{text}");
+    }
+}
+
+fn parse_int64_cases() {
+    assert!(parse_int64("+0") == Some(0));
+    assert!(parse_int64("-0") == Some(0));
+    assert!(parse_int64("0") == Some(0));
+    assert!(parse_int64("1") == Some(1));
+    assert!(parse_int64("-1") == Some(-1));
+    for text in ["i", "1i", "i1", "1e2", "12i1", "12 ", " 12"] {
+        assert!(parse_int64(text).is_none(), "{text}");
+    }
+    assert!(parse_int64("0123") == Some(123));
+    assert!(parse_int64("-0123") == Some(-123));
+    assert!(parse_int64("-9223372036854775809").is_none());
+    assert!(parse_int64("-9223372036854775808") == Some(i64::MIN));
+    assert!(parse_int64("9223372036854775808").is_none());
+    assert!(parse_int64("9223372036854775807") == Some(i64::MAX));
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("arg_parse.check_for_unknown_arguments_recognize_arguments");
+    check_for_unknown_arguments_recognize_arguments();
+    t.start("arg_parse.check_for_unknown_arguments_bad_arguments");
+    check_for_unknown_arguments_bad_arguments();
+    t.start("arg_parse.check_for_unknown_arguments_terminator");
+    check_for_unknown_arguments_terminator();
+    t.start("arg_parse.find_argument");
+    find_argument_cases();
+    t.start("arg_parse.require_find_argument");
+    require_find_argument_cases();
+    t.start("arg_parse.find_bool_argument");
+    find_bool_argument_cases();
+    t.start("arg_parse.find_int_argument");
+    find_int_argument_cases();
+    t.start("arg_parse.find_float_argument");
+    find_float_argument_cases();
+    t.start("arg_parse.find_enum_argument");
+    find_enum_argument_cases();
+    t.start("arg_parse.find_open_file_argument");
+    find_open_file_argument_cases();
+    t.start("arg_parse.split_view");
+    split_view_cases();
+    t.start("arg_parse.parse_exact_double_from_string");
+    parse_exact_double_from_string_cases();
+    t.start("arg_parse.parse_exact_uint64_t_from_string");
+    parse_exact_uint64_t_from_string_cases();
+    t.start("arg_parse.parse_int64");
+    parse_int64_cases();
+}

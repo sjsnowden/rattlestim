@@ -1,0 +1,86 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/hyper/search_state.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/hyper/search_state.{h,cc}`.
+
+use std::cmp::Ordering;
+
+use crate::dem::dem_instruction::DemTarget;
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::mem::sparse_xor_vec::SparseXorVec;
+use crate::search::graphlike::edge::{obs_equal, obs_xor, ObsMask};
+
+#[derive(Clone)]
+pub struct SearchState {
+    pub dets: SparseXorVec<u64>,
+    pub obs_mask: ObsMask,
+}
+
+impl SearchState {
+    pub fn append_transition_as_error_instruction_to(&self, other: &SearchState, out: &mut DetectorErrorModel) {
+        // Extract detector indices while cancelling duplicates.
+        let mut dif = self.dets.clone();
+        dif.xor_sorted_items(&other.dets.sorted_items);
+        let mut targets: Vec<DemTarget> = Vec::new();
+        for &n in dif.sorted_items.iter() {
+            targets.push(DemTarget::relative_detector_id(n));
+        }
+
+        // Extract logical observable indices.
+        let dif_mask = obs_xor(&self.obs_mask, &other.obs_mask);
+        for k in 0..dif_mask.num_bits_padded() {
+            if dif_mask.get(k) {
+                targets.push(DemTarget::observable_id(k as u64));
+            }
+        }
+
+        // Default probability to 1.
+        out.append_error_instruction(1.0, &targets, "");
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::new();
+        if self.dets.is_empty() {
+            out.push_str("[no symptoms] ");
+        } else {
+            for &d in self.dets.sorted_items.iter() {
+                out.push_str(&format!("D{d} "));
+            }
+        }
+        for k in 0..self.obs_mask.num_bits_padded() {
+            if self.obs_mask.get(k) {
+                out.push_str(&format!("L{k} "));
+            }
+        }
+        out
+    }
+}
+
+impl PartialEq for SearchState {
+    fn eq(&self, other: &SearchState) -> bool {
+        self.dets.sorted_items == other.dets.sorted_items && obs_equal(&self.obs_mask, &other.obs_mask)
+    }
+}
+
+impl Eq for SearchState {}
+
+impl Ord for SearchState {
+    fn cmp(&self, other: &SearchState) -> Ordering {
+        let dets = self.dets.sorted_items.cmp(&other.dets.sorted_items);
+        if dets != Ordering::Equal {
+            return dets;
+        }
+        if obs_equal(&self.obs_mask, &other.obs_mask) {
+            Ordering::Equal
+        } else if self.obs_mask.less_than(other.obs_mask.word_range_ref(0, other.obs_mask.num_simd_words())) {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    }
+}
+
+impl PartialOrd for SearchState {
+    fn partial_cmp(&self, other: &SearchState) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}

@@ -1,0 +1,27 @@
+{
+  "distance": 3,
+  "generator": {
+    "call": "stim.Circuit.generated",
+    "code_task": "surface_code:rotated_memory_x",
+    "distance": 3,
+    "noise": {
+      "after_clifford_depolarization": 0.01
+    },
+    "rounds": 5
+  },
+  "model_call": {
+    "allow_gauge_detectors": false,
+    "call": "stim.Circuit.detector_error_model",
+    "decompose_errors": false
+  },
+  "name": "surface_code-rotated_memory_x-d3-r5-after_clifford_depolarization",
+  "noise": {
+    "after_clifford_depolarization": 0.01
+  },
+  "rounds": 5,
+  "sha256": {
+    "circuit.stim": "41dfb443db873b4f0088680bb973f3821e60a3862ddcf4ff50641f487bcd76d7",
+    "model.dem": "07e44ca1e41cfd4fd166d6d24732c60f4441ef9c94e27b6d62bf979fd628952c"
+  },
+  "stim_version": "1.16.0"
+}

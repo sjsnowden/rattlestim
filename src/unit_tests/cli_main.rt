@@ -1,0 +1,43 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Runs the unit tests of the files of the command line, row 1 of `check_cli.sh`. A failed assertion aborts
+//! after the test's name was printed. Not all of Stim's tests of these files are ported; row 1 names the missing.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use stim::circuit;
+use stim::cmd;
+use stim::dem;
+use stim::gates;
+use stim::mem;
+use stim::main_namespaced_test;
+use stim::simulators;
+use stim::util_bot;
+use stim::util_bot::test_util::Runner;
+
+fn main() {
+    let mut t = Runner::new();
+    circuit::circuit_test::run(&mut t);
+    circuit::circuit_instruction_test::run(&mut t);
+    circuit::gate_target_test::run(&mut t);
+    dem::dem_instruction_test::run(&mut t);
+    dem::dem_instruction_test::run_stim(&mut t);
+    circuit::gate_decomposition_test::run(&mut t);
+    util_bot::probability_util_test::run_stim(&mut t);
+    mem::stim_rest_test::run(&mut t);
+    dem::detector_error_model_test::run(&mut t);
+    dem::detector_error_model_test::run_ported(&mut t);
+    gates::gates_test::run(&mut t);
+    simulators::sparse_rev_frame_tracker_test::run(&mut t);
+    simulators::sparse_rev_frame_tracker_test::run_ported(&mut t);
+    simulators::sparse_rev_frame_tracker_test::run_against_tableaus(&mut t);
+    simulators::graph_simulator_test::run(&mut t);
+    simulators::error_analyzer_stim_test::run(&mut t);
+    simulators::frame_simulator_test::run(&mut t);
+    util_bot::arg_parse_test::run(&mut t);
+    util_bot::str_util_test::run(&mut t);
+    util_bot::untested_test::run(&mut t);
+    cmd::command_analyze_errors_test::run(&mut t);
+    main_namespaced_test::run(&mut t);
+    println!("{} tests passed", t.count);
+}

@@ -1,0 +1,490 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+-- What the contracts in src/ say. `L` is the number of 64-bit lanes in a word.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], ◌∷◌, bit_and, bit_or, bit_xor, cond, drop, eqb, leb, length, ltb, not, min, take, true, false, ℕ, ◌%◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌&&◌, ◌||◌, ⊤, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+pub from Rattle.core.specs.Numbers.Simd use replicate
+from Rattle.core.specs.Numbers.Simd use u64, zip_with
+from Rattle.speedups.types use
+    memory-SimdBits, memory-SimdBitTable, Format01, FormatB8, FormatDets, FormatHits, FormatPtb64,
+    FormatR8, writer-MeasureRecordWriter, writer-SampleFormat
+pub from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Numbers.Bits use little_endian
+pub from native.List use get_or, set
+
+abbrev pub Word : Type 0
+Word = List ℕ
+
+-- The widths that RattleStim is built at: 64, 128 and 256 bits.
+abbrev pub Width : ℕ → Type 0
+Width L = (L ≡ 1) ⊎ (L ≡ 2) ⊎ (L ≡ 4)
+
+-- ---- flip_bit
+
+-- The table with its words replaced.
+abbrev pub with_words : memory-SimdBitTable → List Word → memory-SimdBitTable
+with_words table words = record table { «data» = record { words = words } }
+
+-- The word that holds a bit, by the new code's arithmetic.
+abbrev pub flipped_word : (L : ℕ) → memory-SimdBitTable → (major minor : ℕ) → ℕ
+flipped_word L table major minor = major * table.num_simd_words_minor + minor / (64 * L)
+
+-- The old code's checks: `minor` is in the row, and the row is in the table.
+abbrev pub InTable : (L : ℕ) → memory-SimdBitTable → (major minor : ℕ) → Type 0
+InTable L table major minor =
+  (minor / (64 * L) < table.num_simd_words_minor)
+    × ((major + 1) * table.num_simd_words_minor ≤ length table.«data».words)
+
+-- The table's words are its rows and nothing more, and the bits of a row can be counted.
+abbrev pub IsRectangle : (L : ℕ) → memory-SimdBitTable → Type 0
+IsRectangle L table =
+  (length table.«data».words ≡ table.num_simd_words_minor * (64 * L) * table.num_simd_words_major)
+    × (table.num_simd_words_minor * (64 * L) < 2 ^ 64)
+
+-- The words, with bit `bit % (64 * L)` of word `word` changed if `value` is true.
+abbrev pub flipped : (L : ℕ) → List Word → (word bit : ℕ) → (value : Bool) → List Word
+flipped L words word bit value =
+  set words word
+    (set (get_or words word []) ((bit / 64) % L)
+      (bit_xor (get_or (get_or words word []) ((bit / 64) % L) 0) (cond value 1 0 * 2 ^ bit_and bit 63 % 2 ^ 64)))
+
+abbrev pub flip_bit : (L : ℕ) → memory-SimdBitTable → (major minor : ℕ) → Bool → memory-SimdBitTable
+flip_bit L table major minor value =
+  with_words table (flipped L table.«data».words (flipped_word L table major minor) minor value)
+
+-- A row, for `row_mut`.
+abbrev pub HasRow : memory-SimdBitTable → ℕ → Type 0
+HasRow table major = (major + 1) * table.num_simd_words_minor ≤ length table.«data».words
+
+abbrev pub row : memory-SimdBitTable → ℕ → List Word
+row table major =
+  drop (major * table.num_simd_words_minor)
+    (take ((major + 1) * table.num_simd_words_minor) table.«data».words)
+
+abbrev pub with_row : memory-SimdBitTable → ℕ → List Word → memory-SimdBitTable
+with_row table major new =
+  with_words table
+    (take (major * table.num_simd_words_minor)
+      (take ((major + 1) * table.num_simd_words_minor) table.«data».words)
+      ++ new
+      ++ drop ((major + 1) * table.num_simd_words_minor) table.«data».words)
+
+-- ---- inplace_transpose_square
+
+-- `step 0`, then `step 1`, up to `step (count - 1)`.
+abbrev pub steps : {A : Type 0} → (step : ℕ → A → A) → (count : ℕ) → A → A
+steps _ zero start = start
+steps step (suc count) start = step count (steps step count start)
+
+-- Rows `start`, `start + stride`, .. of a square of `64 * L` bits are in the memory.
+abbrev pub HasSquare : (L start stride : ℕ) → List Word → Type 0
+HasSquare L start stride words = start + (64 * L - 1) * stride < length words
+
+abbrev pub Shift : ℕ → Type 0
+Shift shift = (shift ≡ 1) ⊎ (shift ≡ 2) ⊎ (shift ≡ 4) ⊎ (shift ≡ 8) ⊎ (shift ≡ 16) ⊎ (shift ≡ 32)
+
+-- The shifts of the passes that are done two at a time, `shift` and `2 * shift`.
+abbrev pub ShiftPair : ℕ → Type 0
+ShiftPair shift = (shift ≡ 1) ⊎ (shift ≡ 4) ⊎ (shift ≡ 16)
+
+-- What `transpose_pass` makes of rows `x` and `y`, with `m`, `not_m` and `s` the same in each lane.
+abbrev pub low_row : (L shift mask : ℕ) → (x y : Word) → Word
+low_row L shift mask x y =
+  zip_with u64.or (zip_with u64.and x (replicate L mask))
+    (zip_with u64.shl (zip_with u64.and y (replicate L mask)) (replicate L shift))
+
+abbrev pub high_row : (L shift mask : ℕ) → (x y : Word) → Word
+high_row L shift mask x y =
+  zip_with u64.or
+    (zip_with u64.shr (zip_with u64.and x (replicate L (2 ^ 64 - 1 - mask))) (replicate L shift))
+    (zip_with u64.and y (replicate L (2 ^ 64 - 1 - mask)))
+
+-- The same with the vectors `m`, `not_m` and `s` given, as `exchange` takes them.
+abbrev pub low_of : (m s : Word) → (x y : Word) → Word
+low_of m s x y = zip_with u64.or (zip_with u64.and x m) (zip_with u64.shl (zip_with u64.and y m) s)
+
+abbrev pub high_of : (not_m s : Word) → (x y : Word) → Word
+high_of not_m s x y = zip_with u64.or (zip_with u64.shr (zip_with u64.and x not_m) s) (zip_with u64.and y not_m)
+
+-- The same for one lane: `a` and `b` are the lanes of `x` and `y`.
+abbrev pub low_lane : (shift mask : ℕ) → (a b : ℕ) → ℕ
+low_lane shift mask a b = u64.or (u64.and a mask) (u64.shl (u64.and b mask) shift)
+
+abbrev pub high_lane : (shift mask : ℕ) → (a b : ℕ) → ℕ
+high_lane shift mask a b =
+  u64.or (u64.shr (u64.and a (2 ^ 64 - 1 - mask)) shift) (u64.and b (2 ^ 64 - 1 - mask))
+
+-- Entries `i` and `j` become `f` and `g` of what they were. `none` stands for an entry that isn't there.
+abbrev pub both_rows : {A : Type 0} → (none : A) → (f g : A → A → A) → (i j : ℕ) → List A → List A
+both_rows none f g i j rows =
+  set (set rows i (f (get_or rows i none) (get_or rows j none))) j (g (get_or rows i none) (get_or rows j none))
+
+-- That for the rows `k` and `k + far` of a square, if `k` lacks the bit `far`.
+abbrev pub exchange_rows : {A : Type 0}
+    → (none : A) → (f g : A → A → A) → (start stride far : ℕ) → (k : ℕ) → List A → List A
+exchange_rows none f g start stride far k rows =
+  cond (eqb (bit_and k far) 0) (both_rows none f g (start + k * stride) (start + (k + far) * stride) rows) rows
+
+-- One step of `transpose_pass`, for the rows `k` and `k + shift`.
+abbrev pub exchange_bits : (L start stride shift mask : ℕ) → (k : ℕ) → List Word → List Word
+exchange_bits L start stride shift mask =
+  exchange_rows [] (low_row L shift mask) (high_row L shift mask) start stride shift
+
+abbrev pub pass : (L start stride shift mask : ℕ) → List Word → List Word
+pass L start stride shift mask = steps (exchange_bits L start stride shift mask) (64 * L)
+
+-- One step of the loop over lanes: `x[lane]` and `y[lane ^ b]` change places.
+abbrev pub exchange_lane : (b lane : ℕ) → Word × Word → Word × Word
+exchange_lane b lane (x, y) =
+  cond (eqb (bit_and lane b) 0) (x, y)
+    (set x lane (get_or y (bit_xor lane b) 0), set y (bit_xor lane b) (get_or x lane 0))
+
+abbrev pub lanes_exchanged_upto : (count b : ℕ) → (x y : Word) → Word × Word
+lanes_exchanged_upto count b x y = steps (exchange_lane b) count (x, y)
+
+-- One step of the loop over rows, for the rows `k` and `k + 64 * b`.
+abbrev pub exchange_lanes : (L start stride b : ℕ) → (k : ℕ) → List Word → List Word
+exchange_lanes L start stride b =
+  exchange_rows [] (λ x y. (lanes_exchanged_upto L b x y).0) (λ x y. (lanes_exchanged_upto L b x y).1) start stride
+    (64 * b)
+
+-- The first `count` rounds of the last loop, where `b` is 1, 2, 4, ..
+abbrev pub rounds : (L start stride count : ℕ) → List Word → List Word
+rounds L start stride = steps λ round. steps (exchange_lanes L start stride (2 ^ round)) (64 * L)
+
+-- How many rounds there are: the least `n` with `L ≤ 2 ^ n`, looked for below `L`.
+abbrev pub log_from : (fuel n L : ℕ) → ℕ
+log_from zero n _ = n
+log_from (suc fuel) n L = cond (ltb (2 ^ n) L) (log_from fuel (suc n) L) n
+
+abbrev pub square : (L start stride : ℕ) → List Word → List Word
+square L start stride words =
+  rounds L start stride (log_from L 0 L)
+    (pass L start stride 32 0x00000000FFFFFFFF
+      (pass L start stride 16 0x0000FFFF0000FFFF
+        (pass L start stride 8 0x00FF00FF00FF00FF
+          (pass L start stride 4 0x0F0F0F0F0F0F0F0F
+            (pass L start stride 2 0x3333333333333333
+              (pass L start stride 1 0x5555555555555555 words))))))
+
+-- ---- inplace_transpose_64x64
+
+abbrev pub pass64 : (stride shift mask : ℕ) → List ℕ → List ℕ
+pass64 stride shift mask =
+  steps (exchange_rows 0 (low_lane shift mask) (high_lane shift mask) 0 stride shift) 64
+
+abbrev pub block64 : (stride : ℕ) → List ℕ → List ℕ
+block64 stride words =
+  pass64 stride 32 0x00000000FFFFFFFF
+    (pass64 stride 16 0x0000FFFF0000FFFF
+      (pass64 stride 8 0x00FF00FF00FF00FF
+        (pass64 stride 4 0x0F0F0F0F0F0F0F0F
+          (pass64 stride 2 0x3333333333333333 (pass64 stride 1 0x5555555555555555 words)))))
+
+-- Its 64 words are there.
+abbrev pub HasBlock : ℕ → List ℕ → Type 0
+HasBlock stride words = 0 + (64 - 1) * stride < length words
+
+-- ---- Tables as 64-bit lanes, whatever the width
+
+-- `f 0`, .., `f (count - 1)`.
+abbrev pub gathered : (f : ℕ → ℕ) → (count : ℕ) → List ℕ
+gathered f zero = []
+gathered f (suc count) = gathered f count ++ [ f count ]
+
+-- Lane `u` of a slice of words, as `range::get_u64` reads it.
+abbrev pub lane : (L : ℕ) → List Word → (u : ℕ) → ℕ
+lane L words u = get_or (get_or words (u / L) []) (u % L) 0
+
+-- Lane `u` of row `r`, when a row takes `n` words.
+abbrev pub cell : (L n : ℕ) → List Word → (r u : ℕ) → ℕ
+cell L n words r u = get_or (get_or words (r * n + u / L) []) (u % L) 0
+
+-- What lane `u` of row `r` is in the transposed table, from the words before. It is an entry of the block of 64 rows
+-- `64 * u ..` and lane `r / 64`, transposed by the passes of `inplace_transpose_64x64`.
+abbrev pub turned : (L n : ℕ) → List Word → (r u : ℕ) → ℕ
+turned L n words r u =
+  get_or (block64 1 (gathered (λ q. cell L n words (64 * u + q) (r / 64)) 64)) (r % 64) 0
+
+-- The first `count` lanes of every row of `after` are those of the transposed `before`.
+abbrev pub TurnedCells : (L count : ℕ) → (before after : memory-SimdBitTable) → Type 0
+TurnedCells L count before after =
+  (r u : ℕ) → r < before.num_simd_words_minor * (64 * L) → u < count
+    → cell L before.num_simd_words_major after.«data».words r u
+      ≡ turned L before.num_simd_words_minor before.«data».words r u
+
+-- `after` has the shape of the transposed `before`, and those lanes. Lanes from `count` on are not spoken of.
+abbrev pub Turns : (L count : ℕ) → (before after : memory-SimdBitTable) → Type 0
+Turns L count before after =
+  (after.num_simd_words_major ≡ before.num_simd_words_minor)
+    × (after.num_simd_words_minor ≡ before.num_simd_words_major)
+    × (length after.«data».words ≡ before.num_simd_words_minor * (64 * L) * before.num_simd_words_major)
+    × TurnedCells L count before after
+
+-- Two tables have the same shape, and the first `count` lanes of each of their first `rows` rows are the same.
+abbrev pub SameLanes : (L count rows : ℕ) → (one other : memory-SimdBitTable) → Type 0
+SameLanes L count rows one other =
+  (one.num_simd_words_major ≡ other.num_simd_words_major)
+    × (one.num_simd_words_minor ≡ other.num_simd_words_minor)
+    × (length one.«data».words ≡ length other.«data».words)
+    × ((r u : ℕ) → r < rows → u < count
+        → cell L one.num_simd_words_minor one.«data».words r u ≡ cell L other.num_simd_words_minor other.«data».words r u)
+
+-- How many words hold `bits` bits.
+abbrev pub words_for : (L bits : ℕ) → ℕ
+words_for L bits = (bits + (64 * L - 1)) / (64 * L)
+
+abbrev pub blank : (L major minor : ℕ) → memory-SimdBitTable
+blank L major minor = record {
+  num_simd_words_major = major;
+  num_simd_words_minor = minor;
+  «data» = record { words = replicate (minor * (64 * L) * major) (replicate L 0) };
+}
+
+-- The sizes in bits of a table of `major` by `minor` words can be computed.
+abbrev pub Sized : (L major minor : ℕ) → Type 0
+Sized L major minor =
+  (major * (64 * L) + (64 * L - 1) < 2 ^ 64)
+    × (minor * (64 * L) + (64 * L - 1) < 2 ^ 64)
+    × (minor * (64 * L) * (major * (64 * L)) + (64 * L - 1) < 2 ^ 64)
+
+-- ---- exchange_low_indices
+
+abbrev pub index_of_bitword : (L : ℕ) → memory-SimdBitTable → (major_high major_low minor_high : ℕ) → ℕ
+index_of_bitword L table major_high major_low minor_high =
+  (major_high * 64 * L + major_low) * table.num_simd_words_minor + minor_high
+
+-- The words that the table's two sizes speak of are there.
+abbrev pub IsWhole : ℕ → memory-SimdBitTable → Type 0
+IsWhole L table =
+  table.num_simd_words_major * (64 * L) * table.num_simd_words_minor ≤ length table.«data».words
+
+abbrev pub exchanged_row : (L stride major_high count : ℕ) → List Word → List Word
+exchanged_row L stride major_high = steps λ minor_high.
+  square L ((major_high * 64 * L + 0) * stride + minor_high) stride
+
+abbrev pub exchanged_rows : (L stride count : ℕ) → List Word → List Word
+exchanged_rows L stride = steps λ major_high. exchanged_row L stride major_high stride
+
+abbrev pub exchanged : ℕ → memory-SimdBitTable → memory-SimdBitTable
+exchanged L table = with_words table
+  (exchanged_rows L table.num_simd_words_minor table.num_simd_words_major table.«data».words)
+
+-- What `transposed` accepts.
+abbrev pub CanTurn : ℕ → memory-SimdBitTable → Type 0
+CanTurn L table = IsWhole L table × Sized L table.num_simd_words_minor table.num_simd_words_major
+
+-- How many lanes of a row `rows` rows give, in a table of `major` words.
+abbrev pub lanes_for : (L major rows : ℕ) → ℕ
+lanes_for L major rows = min ((rows + 63) / 64) (major * L)
+
+-- The first `count` lanes of every row are done, and lane `count` of the rows below `edge`.
+abbrev pub Filled : (L : ℕ) → (before after : memory-SimdBitTable) → (count edge : ℕ) → Type 0
+Filled L before after count edge =
+  (r u : ℕ) → r < before.num_simd_words_minor * (64 * L) → (u < count) ⊎ ((u ≡ count) × (r < edge))
+    → cell L before.num_simd_words_major after.«data».words r u
+      ≡ turned L before.num_simd_words_minor before.«data».words r u
+
+abbrev pub TurnedShape : (L : ℕ) → (before after : memory-SimdBitTable) → Type 0
+TurnedShape L before after =
+  (after.num_simd_words_major ≡ before.num_simd_words_minor)
+    × (after.num_simd_words_minor ≡ before.num_simd_words_major)
+    × (length after.«data».words ≡ before.num_simd_words_minor * (64 * L) * before.num_simd_words_major)
+
+-- ---- write_table_data
+
+-- Each word of `b` is flipped into the word of `a` at its place, as far as both go.
+abbrev pub xored : (a b : List Word) → List Word
+xored [] _ = []
+xored (x ∷ a) [] = x ∷ a
+xored (x ∷ a) (y ∷ b) = zip_with u64.xor x y ∷ xored a b
+
+-- The writer, one call at a time. A step that would overflow or has no meaning panics in the code, so what it gives here
+-- doesn't matter.
+abbrev pub Writer : Type 0
+Writer = writer-MeasureRecordWriter
+
+abbrev pub fresh : writer-SampleFormat → Writer
+fresh format = record {
+  format = format;
+  out = [];
+  payload = 0;
+  count = 0;
+  position = 0;
+  first = true;
+  result_type = 77;
+  run_length = 0;
+}
+
+abbrev pub Made : writer-SampleFormat → Result Writer (List ℕ) → Type 0
+Made FormatPtb64 result = (writer : Writer) → ¬ (result ≡ Ok writer)
+Made format result = result ≡ Ok (fresh format)
+
+-- `out` with more bytes.
+abbrev pub put : Writer → List ℕ → Writer
+put w bytes = record w { out = w.out ++ bytes }
+
+abbrev pub begun : Writer → (result_type : ℕ) → Writer
+begun w result_type = go w.format
+  where
+    go : writer-SampleFormat → Writer
+    go FormatDets = record w { result_type = result_type; position = 0 }
+    go _ = w
+
+-- "shot"
+abbrev pub shot : List ℕ
+shot = [ 115, 104, 111, 116 ]
+
+abbrev pub bit_as : writer-SampleFormat → Writer → Bool → Writer
+bit_as Format01 w b = put w [ cond b 49 48 ]
+bit_as FormatB8 w b =
+  let payload : ℕ = bit_or w.payload (cond b 1 0 * 2 ^ w.count % 2 ^ 8) in
+  cond (eqb (w.count + 1) 8)
+    (record w { out = w.out ++ [ payload ]; count = 0; payload = 0 })
+    (record w { count = w.count + 1; payload = payload })
+bit_as FormatHits w b =
+  cond b
+    (record w {
+      out = (w.out ++ cond w.first [] [ 44 ]) ++ of_natural w.position;
+      first = false;
+      position = w.position + 1;
+    })
+    (record w { position = w.position + 1 })
+bit_as FormatR8 w b =
+  cond b
+    (record w { out = w.out ++ [ w.run_length % 2 ^ 8 ]; run_length = 0 })
+    (cond (eqb (w.run_length + 1) 255)
+      (record w { out = w.out ++ [ 255 ]; run_length = 0 })
+      (record w { run_length = w.run_length + 1 }))
+bit_as FormatDets w b =
+  cond b
+    (record w {
+      out = (((w.out ++ cond w.first shot []) ++ [ 32 ]) ++ [ w.result_type ]) ++ of_natural w.position;
+      first = false;
+      position = w.position + 1;
+    })
+    (record w { position = w.position + 1 })
+bit_as FormatPtb64 w b = w
+
+abbrev pub wrote_bit : Writer → Bool → Writer
+wrote_bit w b = bit_as w.format w b
+
+-- The eight bits of a byte, the lowest first.
+abbrev pub wrote_bits : Writer → (byte : ℕ) → (count : ℕ) → Writer
+wrote_bits w byte count = steps (λ k w. wrote_bit w (not (eqb (bit_and (byte / 2 ^ k) 1) 0))) count w
+
+abbrev pub byte_as : writer-SampleFormat → Writer → ℕ → Writer
+byte_as FormatB8 w byte = cond (eqb w.count 0) (put w [ byte ]) (wrote_bits w byte 8)
+byte_as FormatHits w byte = cond (eqb byte 0) (record w { position = w.position + 8 }) (wrote_bits w byte 8)
+byte_as FormatDets w byte = cond (eqb byte 0) (record w { position = w.position + 8 }) (wrote_bits w byte 8)
+byte_as FormatR8 w byte =
+  cond (eqb byte 0)
+    (cond (leb 255 (w.run_length + 8))
+      (record w { out = w.out ++ [ 255 ]; run_length = w.run_length + 8 - 255 })
+      (record w { run_length = w.run_length + 8 }))
+    (wrote_bits w byte 8)
+byte_as _ w byte = wrote_bits w byte 8
+
+abbrev pub wrote_byte : Writer → ℕ → Writer
+wrote_byte w byte = byte_as w.format w byte
+
+abbrev pub end_as : writer-SampleFormat → Writer → Writer
+end_as Format01 w = put w [ 10 ]
+end_as FormatB8 w =
+  cond (ltb 0 w.count) (record w { out = w.out ++ [ w.payload ]; count = 0; payload = 0 }) w
+end_as FormatHits w = record w { out = w.out ++ [ 10 ]; position = 0; first = true }
+end_as FormatR8 w = record w { out = w.out ++ [ w.run_length % 2 ^ 8 ]; run_length = 0 }
+end_as FormatDets w = record w { out = (w.out ++ cond w.first shot []) ++ [ 10 ]; position = 0; first = true }
+end_as FormatPtb64 w = w
+
+abbrev pub ended : Writer → Writer
+ended w = end_as w.format w
+
+-- Bit `k` of a row whose lane `u` is `lanes u`, as `bits::get` reads it.
+abbrev pub bit_of : (lanes : ℕ → ℕ) → (k : ℕ) → Bool
+bit_of lanes k = not (eqb (bit_and (lanes (k / 64) / 2 ^ bit_and k 63) 1) 0)
+
+-- Byte `j` of such a row, as `write_table_data` reads it.
+abbrev pub byte_of : (lanes : ℕ → ℕ) → (j : ℕ) → ℕ
+byte_of lanes j = lanes (j / 2 ^ 3) / 2 ^ (bit_and j 7 * 8) % 2 ^ 8
+
+-- Bits `from`, .., `from + count - 1` of a row.
+abbrev pub bits_written : (lanes : ℕ → ℕ) → (from count : ℕ) → Writer → Writer
+bits_written lanes from = steps λ i w. wrote_bit w (bit_of lanes (from + i))
+
+abbrev pub bytes_written : (lanes : ℕ → ℕ) → (count : ℕ) → Writer → Writer
+bytes_written lanes = steps λ j w. wrote_byte w (byte_of lanes j)
+
+-- One shot: the results below `split` as `first`, in bytes and then bits, and the rest as `second`.
+abbrev pub shot_written : (rows split first second : ℕ) → (lanes : ℕ → ℕ) → Writer → Writer
+shot_written rows split first second lanes w =
+  ended
+    (bits_written lanes split (rows - split)
+      (begun
+        (bits_written lanes (split / 2 ^ 3 * 2 ^ 3) (split - split / 2 ^ 3 * 2 ^ 3)
+          (bytes_written lanes (split / 2 ^ 3) (begun w first)))
+        second))
+
+-- Lane `u` of shot `s`: the measurements' bits, with the reference sample flipped in.
+abbrev pub shot_lane : (L : ℕ) → memory-SimdBits → memory-SimdBitTable → (s u : ℕ) → ℕ
+shot_lane L reference table s u =
+  bit_xor (turned L table.num_simd_words_minor table.«data».words s u) (lane L reference.words u)
+
+-- `after` has the shape of the transposed table, and the first `count` lanes of its first `shots` rows are the shots'.
+abbrev pub FlippedTurns : (L count shots : ℕ) → memory-SimdBits → (table after : memory-SimdBitTable) → Type 0
+FlippedTurns L count shots reference table after =
+  (after.num_simd_words_minor ≡ table.num_simd_words_major)
+    × ((s : ℕ) → s < shots → HasRow after s)
+    × ((s u : ℕ) → s < shots → u < count
+        → cell L table.num_simd_words_major after.«data».words s u ≡ shot_lane L reference table s u)
+
+-- What the loop over shots does to one row.
+abbrev pub flip_reference : memory-SimdBits → (s : ℕ) → memory-SimdBitTable → memory-SimdBitTable
+flip_reference reference s table =
+  with_row table s
+    (xored (take (length reference.words) (row table s)) reference.words
+      ++ drop (length reference.words) (row table s))
+
+-- The split and the first prefix that `write_table_data` works with.
+abbrev pub split_at : (rows first second transition : ℕ) → ℕ
+split_at rows first second transition =
+  cond (eqb transition 0) rows (cond (eqb first second || leb rows transition) rows transition)
+
+abbrev pub first_prefix : (first second transition : ℕ) → ℕ
+first_prefix first second transition = cond (eqb transition 0) second first
+
+abbrev pub shots_written :
+    (rows split first second : ℕ) → (lanes : ℕ → ℕ → ℕ) → (count : ℕ) → Writer → Writer
+shots_written rows split first second lanes = steps λ s. shot_written rows split first second (lanes s)
+
+-- PTB64: for 64 shots at a time, the lane of each measurement.
+abbrev pub ptb_lane : (L : ℕ) → memory-SimdBits → memory-SimdBitTable → (s m : ℕ) → ℕ
+ptb_lane L reference table s m =
+  let v : ℕ = lane L (row table m) s in
+  cond (ltb m (length reference.words * (64 * L)) && bit_of (lane L reference.words) m) (2 ^ 64 - 1 - v) v
+
+abbrev pub ptb_row : (L : ℕ) → memory-SimdBits → memory-SimdBitTable → (s count : ℕ) → List ℕ → List ℕ
+ptb_row L reference table s = steps λ m out. out ++ little_endian 8 (ptb_lane L reference table s m)
+
+abbrev pub ptb_rows : (L rows : ℕ) → memory-SimdBits → memory-SimdBitTable → (count : ℕ) → List ℕ → List ℕ
+ptb_rows L rows reference table = steps λ s. ptb_row L reference table s rows
+
+-- What `write_table_data` appends, and what it returns.
+abbrev pub table_bytes :
+    (L shots rows : ℕ) → memory-SimdBits → memory-SimdBitTable → writer-SampleFormat → (first second transition : ℕ)
+    → List ℕ
+table_bytes L shots rows reference table FormatPtb64 _ _ _ =
+  cond (eqb (shots % 64) 0) (ptb_rows L rows reference table (shots / 2 ^ 6) []) []
+table_bytes L shots rows reference table format first second transition =
+  (shots_written rows (split_at rows first second transition) (first_prefix first second transition) second
+    (shot_lane L reference table) shots (fresh format)).out
+
+-- "shots must be a multiple of 64 to use ptb64 format."
+abbrev pub not_whole : List ℕ
+not_whole = [ 115, 104, 111, 116, 115, 32, 109, 117, 115, 116, 32, 98, 101, 32, 97, 32, 109, 117, 108, 116, 105, 112, 108, 101, 32, 111, 102, 32, 54, 52, 32, 116, 111, 32, 117, 115, 101, 32, 112, 116, 98, 54, 52, 32, 102, 111, 114, 109, 97, 116, 46 ]
+
+abbrev pub table_result : (shots : ℕ) → writer-SampleFormat → Result ⊤ (List ℕ)
+table_result shots FormatPtb64 = cond (eqb (shots % 64) 0) (Ok tt) (Err not_whole)
+table_result _ _ = Ok tt

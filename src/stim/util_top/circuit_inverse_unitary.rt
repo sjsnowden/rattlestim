@@ -1,0 +1,53 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_inverse_unitary.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `util_top/circuit_inverse_unitary.{h,cc}`.
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::{GATE_IS_UNITARY, GATE_TARGETS_PAIRS, GATE_TARGETS_PAULI_STRING};
+use crate::gates::gates::GateDataMap;
+
+/// The circuit that undoes a circuit of unitary gates. Repeat blocks are unrolled.
+pub fn circuit_inverse_unitary(data: &GateDataMap, unitary_circuit: &Circuit) -> Result<Circuit, String> {
+    let mut inverted = Circuit::new();
+    let mut result = Ok(());
+    unitary_circuit.for_each_operation_reverse(&mut |op| {
+        if result.is_err() {
+            return;
+        }
+        let gate = data.get(op.gate_type);
+        if gate.flags & GATE_IS_UNITARY == 0 {
+            result = Err(format!("Not unitary: {}", op.str(data)));
+            return;
+        }
+        let inverse = match data.inverse(gate) {
+            Some(g) => g.id,
+            None => {
+                result = Err(format!("Not unitary: {}", op.str(data)));
+                return;
+            }
+        };
+        let mut k = op.targets.len();
+        while k > 0 {
+            // A product of SPP is one piece. Stim takes it target by target, so that a combiner stands alone and
+            // the append refuses it.
+            let mut start = k - if gate.flags & GATE_TARGETS_PAIRS != 0 { 2 } else { 1 };
+            if gate.flags & GATE_TARGETS_PAULI_STRING != 0 {
+                while start >= 2 && op.targets[start - 1].is_combiner() {
+                    start -= 2;
+                }
+            }
+            let mut piece: Vec<GateTarget> = op.targets[start..k].to_vec();
+            if gate.flags & GATE_TARGETS_PAULI_STRING != 0 {
+                piece.reverse();
+            }
+            if let Err(e) = inverted.safe_append(data, CircuitInstruction::new(inverse, op.args, &piece, op.tag)) {
+                result = Err(e);
+                return;
+            }
+            k = start;
+        }
+    });
+    result.map(|_| inverted)
+}

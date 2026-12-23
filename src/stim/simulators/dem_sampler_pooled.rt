@@ -1,0 +1,78 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/dem_sampler.inl, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! `sample_dem` as rule D2 (docs/DESIGN.md) draws it: the model's errors are one list of places, and only the errors that fire touch
+//! the buffers.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::simulators::frame_simulator::flip_bit;
+use crate::simulators::pooled::{Cursor, PlaceList};
+
+pub struct PooledModel {
+    list: PlaceList,
+    cursor: Cursor,
+    key: u64,
+    /// The rows error `e` flips: `detectors[detector_end[e - 1]..detector_end[e]]`, and likewise the observables.
+    detector_end: Vec<usize>,
+    detectors: Vec<u32>,
+    observable_end: Vec<usize>,
+    observables: Vec<u32>,
+}
+
+impl PooledModel {
+    pub fn new(model: &DetectorErrorModel, key: u64) -> PooledModel {
+        let mut rates = Vec::new();
+        let mut detector_end = Vec::new();
+        let mut detectors = Vec::new();
+        let mut observable_end = Vec::new();
+        let mut observables = Vec::new();
+        model.iter_flatten_error_instructions(&mut |op| {
+            rates.push(op.arg_data[0]);
+            for t in op.target_data.iter() {
+                if t.is_relative_detector_id() {
+                    detectors.push(t.raw_id() as u32);
+                } else if t.is_observable_id() {
+                    observables.push(t.raw_id() as u32);
+                }
+            }
+            detector_end.push(detectors.len());
+            observable_end.push(observables.len());
+        });
+        let (list, cursor) = PlaceList::new(rates);
+        PooledModel { list, cursor, key, detector_end, detectors, observable_end, observables }
+    }
+
+    /// Clears the buffers and fills them with batch `batch`. The errors that fired are kept only if `errors` is given.
+    pub fn resample<const L: usize>(
+        &mut self,
+        batch: u64,
+        det: &mut SimdBitTable<L>,
+        obs: &mut SimdBitTable<L>,
+        mut errors: Option<&mut SimdBitTable<L>>,
+    ) where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        det.clear();
+        obs.clear();
+        if let Some(table) = &mut errors {
+            table.clear();
+        }
+        self.cursor.start_batch(self.key, batch);
+        let PooledModel { list, cursor, detector_end, detectors, observable_end, observables, .. } = self;
+        list.draw_all(cursor, |e, shot, _| {
+            let from = if e == 0 { 0 } else { detector_end[e - 1] };
+            for &d in detectors[from..detector_end[e]].iter() {
+                flip_bit(det, d as usize, shot, true);
+            }
+            let from = if e == 0 { 0 } else { observable_end[e - 1] };
+            for &o in observables[from..observable_end[e]].iter() {
+                flip_bit(obs, o as usize, shot, true);
+            }
+            if let Some(table) = &mut errors {
+                flip_bit(table, e, shot, true);
+            }
+        });
+    }
+}

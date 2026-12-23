@@ -1,0 +1,766 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/dem/detector_error_model.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `detector_error_model.{h,cc}`: the model, its text reader and its printer.
+//!
+//! Not here: concatenation and repetition operators, slicing, detector coordinates, tag removal and
+//! reading from an open file.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::circuit::circuit::{
+    read_parens_arguments, read_past_dead_space_between_commands, read_tag, read_until_next_line_arg,
+};
+use crate::circuit::gate_target::{Source, EOF};
+use crate::dem::dem_instruction::{DemInstruction, DemInstructionType, DemTarget};
+
+/// An instruction that owns its data.
+#[derive(Clone, PartialEq, Debug)]
+pub struct DemOperation {
+    pub arg_data: Vec<f64>,
+    pub target_data: Vec<DemTarget>,
+    pub tag: String,
+    pub kind: DemInstructionType,
+}
+
+impl DemOperation {
+    #[inline]
+    pub fn view(&self) -> DemInstruction<'_> {
+        DemInstruction { arg_data: &self.arg_data, target_data: &self.target_data, tag: &self.tag, kind: self.kind }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DetectorErrorModel {
+    pub instructions: Vec<DemOperation>,
+    pub blocks: Vec<DetectorErrorModel>,
+}
+
+/// C's `%.19g`, which is what Stim prints with (`std::setprecision(19)`).
+pub fn format_double(x: f64) -> String {
+    if x == 0.0 {
+        return if x.to_bits() == 0 { "0".to_string() } else { "-0".to_string() };
+    }
+    let sci = format!("{:.18e}", x);
+    let (mantissa, exponent) = match sci.split_once('e') {
+        Some(parts) => parts,
+        None => return sci,
+    };
+    let exponent: i32 = exponent.parse().unwrap();
+    let negative = mantissa.starts_with("-");
+    let digits: Vec<u8> = mantissa.bytes().filter(|b| *b >= b'0' && *b <= b'9').collect();
+    let mut used = digits.len();
+    while used > 1 && digits[used - 1] == b'0' {
+        used -= 1;
+    }
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if exponent < -4 || exponent >= 19 {
+        out.push(digits[0] as char);
+        if used > 1 {
+            out.push('.');
+            for k in 1..used {
+                out.push(digits[k] as char);
+            }
+        }
+        out.push('e');
+        out.push(if exponent < 0 { '-' } else { '+' });
+        let magnitude = if exponent < 0 { -exponent } else { exponent };
+        if magnitude < 10 {
+            out.push('0');
+        }
+        out.push_str(&format!("{magnitude}"));
+    } else if exponent < 0 {
+        out.push_str("0.");
+        for _k in 0..(-exponent - 1) {
+            out.push('0');
+        }
+        for k in 0..used {
+            out.push(digits[k] as char);
+        }
+    } else {
+        let whole = exponent as usize + 1;
+        for k in 0..whole {
+            out.push(if k < used { digits[k] as char } else { '0' });
+        }
+        if used > whole {
+            out.push('.');
+            for k in whole..used {
+                out.push(digits[k] as char);
+            }
+        }
+    }
+    out
+}
+
+pub fn write_tag_escaped(tag: &str, out: &mut String) {
+    for c in tag.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\B"),
+            ']' => out.push_str("\\C"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn is_name_char(c: i32) -> bool {
+    (c >= b'A' as i32 && c <= b'Z' as i32)
+        || (c >= b'a' as i32 && c <= b'z' as i32)
+        || (c >= b'0' as i32 && c <= b'9' as i32)
+        || c == b'_' as i32
+}
+
+fn read_instruction_name(c: &mut i32, source: &mut Source<'_>) -> Result<DemInstructionType, String> {
+    let mut name = String::new();
+    while is_name_char(*c) && name.len() < 31 {
+        let mut b = *c as u8;
+        if b >= b'A' && b <= b'Z' {
+            b += 32;
+        }
+        name.push(b as char);
+        *c = source.read_char();
+    }
+    match name.as_str() {
+        "error" => Ok(DemInstructionType::DemError),
+        "shift_detectors" => Ok(DemInstructionType::DemShiftDetectors),
+        "detector" => Ok(DemInstructionType::DemDetector),
+        "logical_observable" => Ok(DemInstructionType::DemLogicalObservable),
+        "repeat" => Ok(DemInstructionType::DemRepeatBlock),
+        _ => Err(format!("Unrecognized instruction name: {name}")),
+    }
+}
+
+fn read_uint60_t(c: &mut i32, source: &mut Source<'_>) -> Result<u64, String> {
+    let is_digit = |c: i32| c >= b'0' as i32 && c <= b'9' as i32;
+    if !is_digit(*c) {
+        return Err("Expected a digit.".to_string());
+    }
+    let mut result: u64 = 0;
+    while is_digit(*c) {
+        result = result * 10 + (*c - b'0' as i32) as u64;
+        if result >= 1u64 << 60 {
+            return Err("Number too large.".to_string());
+        }
+        *c = source.read_char();
+    }
+    Ok(result)
+}
+
+fn read_arbitrary_dem_targets_into(c: &mut i32, source: &mut Source<'_>, out: &mut Vec<DemTarget>) -> Result<(), String> {
+    while read_until_next_line_arg(c, source, true)? {
+        let lead = *c as u8;
+        if lead == b'd' || lead == b'D' {
+            *c = source.read_char();
+            out.push(DemTarget::relative_detector_id(read_uint60_t(c, source)?));
+        } else if lead == b'l' || lead == b'L' {
+            *c = source.read_char();
+            let id = read_uint60_t(c, source)?;
+            if id > crate::dem::dem_instruction::MAX_OBS {
+                return Err("id > 0xFFFFFFFF".to_string());
+            }
+            out.push(DemTarget::observable_id(id));
+        } else if lead == b'^' {
+            *c = source.read_char();
+            out.push(DemTarget::separator());
+        } else {
+            return Err(format!("Unrecognized target prefix '{}'.", lead as char));
+        }
+    }
+    Ok(())
+}
+
+fn dem_read_instruction(model: &mut DetectorErrorModel, lead_char: i32, source: &mut Source<'_>) -> Result<(), String> {
+    let mut c = lead_char;
+    let kind = read_instruction_name(&mut c, source)?;
+    let tag = read_tag(&mut c, "", source)?;
+    let mut arg_data = Vec::new();
+    let mut target_data = Vec::new();
+    if kind == DemInstructionType::DemRepeatBlock {
+        if !read_until_next_line_arg(&mut c, source, true)? {
+            return Err("Missing repeat count of repeat block.".to_string());
+        }
+        target_data.push(DemTarget { data: read_uint60_t(&mut c, source)? });
+        if read_until_next_line_arg(&mut c, source, true)? {
+            return Err("Too many numeric values given to repeat block.".to_string());
+        }
+        if c != b'{' as i32 {
+            return Err("Missing '{' at start of repeat block.".to_string());
+        }
+    } else {
+        arg_data = read_parens_arguments(&mut c, "detector error model instruction", source)?;
+        if kind == DemInstructionType::DemShiftDetectors && read_until_next_line_arg(&mut c, source, true)? {
+            target_data.push(DemTarget { data: read_uint60_t(&mut c, source)? });
+        }
+        read_arbitrary_dem_targets_into(&mut c, source, &mut target_data)?;
+        if c == b'{' as i32 {
+            return Err("Unexpected '{'.".to_string());
+        }
+        DemInstruction::new(kind, &arg_data, &target_data, &tag).validate()?;
+    }
+    model.instructions.push(DemOperation { arg_data, target_data, tag, kind });
+    Ok(())
+}
+
+fn model_read_operations(
+    model: &mut DetectorErrorModel,
+    source: &mut Source<'_>,
+    in_block: bool,
+    depth: usize,
+    stop_asap: bool,
+) -> Result<(), String> {
+    loop {
+        let mut c = source.read_char();
+        read_past_dead_space_between_commands(&mut c, source);
+        if c == EOF {
+            if in_block {
+                return Err("Unterminated block. Got a '{' without an eventual '}'.".to_string());
+            }
+            return Ok(());
+        }
+        if c == b'}' as i32 {
+            if !in_block {
+                return Err("Uninitiated block. Got a '}' without a '{'.".to_string());
+            }
+            return Ok(());
+        }
+        dem_read_instruction(model, c, source)?;
+
+        if model.instructions[model.instructions.len() - 1].kind == DemInstructionType::DemRepeatBlock {
+            // Temporarily remove instruction until block is parsed.
+            let op = model.instructions.pop().unwrap();
+            let repeat_count = op.target_data[0].data;
+            // (Stim recurses without a limit.)
+            if depth >= 1000 {
+                return Err("Blocks are nested too deeply.".to_string());
+            }
+            let mut block = DetectorErrorModel::new();
+            model_read_operations(&mut block, source, true, depth + 1, false)?;
+            model.append_repeat_block(repeat_count, block, &op.tag);
+        }
+        if stop_asap {
+            return Ok(());
+        }
+    }
+}
+
+fn print_detector_error_model(out: &mut String, v: &DetectorErrorModel, indent: usize) {
+    let mut first = true;
+    for op in v.instructions.iter() {
+        if first {
+            first = false;
+        } else {
+            out.push('\n');
+        }
+        for _k in 0..indent {
+            out.push(' ');
+        }
+        if op.kind == DemInstructionType::DemRepeatBlock {
+            out.push_str("repeat");
+            if !op.tag.is_empty() {
+                out.push('[');
+                write_tag_escaped(&op.tag, out);
+                out.push(']');
+            }
+            out.push_str(&format!(" {} {{\n", op.view().repeat_block_rep_count()));
+            print_detector_error_model(out, op.view().repeat_block_body(v), indent + 4);
+            out.push('\n');
+            for _k in 0..indent {
+                out.push(' ');
+            }
+            out.push('}');
+        } else {
+            out.push_str(&op.view().text());
+        }
+    }
+}
+
+fn vec_pad_add_mul(target: &mut Vec<f64>, offset: &[f64], mul: u64) {
+    while target.len() < offset.len() {
+        target.push(0.0);
+    }
+    for k in 0..offset.len() {
+        target[k] += offset[k] * mul as f64;
+    }
+}
+
+fn flattened_helper(
+    body: &DetectorErrorModel,
+    cur_coordinate_shift: &mut Vec<f64>,
+    cur_detector_shift: &mut u64,
+    out: &mut DetectorErrorModel,
+) {
+    for op in body.instructions.iter() {
+        match op.kind {
+            DemInstructionType::DemShiftDetectors => {
+                vec_pad_add_mul(cur_coordinate_shift, &op.arg_data, 1);
+                if !op.target_data.is_empty() {
+                    *cur_detector_shift += op.target_data[0].data;
+                }
+            }
+            DemInstructionType::DemRepeatBlock => {
+                let loop_body = op.view().repeat_block_body(body);
+                for _k in 0..op.view().repeat_block_rep_count() {
+                    flattened_helper(loop_body, cur_coordinate_shift, cur_detector_shift, out);
+                }
+            }
+            DemInstructionType::DemLogicalObservable => {
+                out.append_dem_instruction(op.view());
+            }
+            DemInstructionType::DemDetector => {
+                while cur_coordinate_shift.len() < op.arg_data.len() {
+                    cur_coordinate_shift.push(0.0);
+                }
+                let mut shifted_coords = Vec::new();
+                for k in 0..op.arg_data.len() {
+                    shifted_coords.push(op.arg_data[k] + cur_coordinate_shift[k]);
+                }
+                let mut shifted = op.target_data.clone();
+                for t in shifted.iter_mut() {
+                    t.shift_if_detector_id(*cur_detector_shift as i64);
+                }
+                out.append_dem_instruction(DemInstruction::new(DemInstructionType::DemDetector, &shifted_coords, &shifted, &op.tag));
+            }
+            DemInstructionType::DemError => {
+                let mut shifted = op.target_data.clone();
+                for t in shifted.iter_mut() {
+                    t.shift_if_detector_id(*cur_detector_shift as i64);
+                }
+                out.append_dem_instruction(DemInstruction::new(DemInstructionType::DemError, &op.arg_data, &shifted, &op.tag));
+            }
+        }
+    }
+}
+
+impl DetectorErrorModel {
+    pub fn new() -> DetectorErrorModel {
+        DetectorErrorModel { instructions: Vec::new(), blocks: Vec::new() }
+    }
+
+    /// The `DetectorErrorModel(text)` constructor.
+    pub fn from_text(text: &str) -> Result<DetectorErrorModel, String> {
+        let mut result = DetectorErrorModel::new();
+        result.append_from_text(text)?;
+        Ok(result)
+    }
+
+    pub fn append_from_text(&mut self, text: &str) -> Result<(), String> {
+        let mut source = Source::new(text.as_bytes());
+        model_read_operations(self, &mut source, false, 0, false)
+    }
+
+    /// Stim's `append_from_file` with `stop_asap`: the next instruction of the source, a whole block counting as one,
+    /// or with `stop_asap` false all the rest.
+    pub fn append_from_source(&mut self, source: &mut Source<'_>, stop_asap: bool) -> Result<(), String> {
+        model_read_operations(self, source, false, 0, stop_asap)
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        print_detector_error_model(&mut out, self, 0);
+        out
+    }
+
+    pub fn clear(&mut self) {
+        self.instructions.clear();
+        self.blocks.clear();
+    }
+
+    /// `Err` where Stim throws.
+    pub fn try_append_dem_instruction(&mut self, instruction: DemInstruction<'_>) -> Result<(), String> {
+        assert!(instruction.kind != DemInstructionType::DemRepeatBlock);
+        instruction.validate()?;
+        self.instructions.push(DemOperation {
+            arg_data: instruction.arg_data.to_vec(),
+            target_data: instruction.target_data.to_vec(),
+            tag: instruction.tag.to_string(),
+            kind: instruction.kind,
+        });
+        Ok(())
+    }
+
+    /// For instructions the program itself made; an invalid one is a bug.
+    pub fn append_dem_instruction(&mut self, instruction: DemInstruction<'_>) {
+        if let Err(message) = self.try_append_dem_instruction(instruction) {
+            panic!("{}", message);
+        }
+    }
+
+    pub fn append_error_instruction(&mut self, probability: f64, targets: &[DemTarget], tag: &str) {
+        let args = [probability];
+        self.append_dem_instruction(DemInstruction::new(DemInstructionType::DemError, &args, targets, tag));
+    }
+
+    pub fn append_shift_detectors_instruction(&mut self, coord_shift: &[f64], detector_shift: u64, tag: &str) {
+        let shift = [DemTarget { data: detector_shift }];
+        self.append_dem_instruction(DemInstruction::new(DemInstructionType::DemShiftDetectors, coord_shift, &shift, tag));
+    }
+
+    pub fn append_detector_instruction(&mut self, coords: &[f64], target: DemTarget, tag: &str) {
+        let targets = [target];
+        self.append_dem_instruction(DemInstruction::new(DemInstructionType::DemDetector, coords, &targets, tag));
+    }
+
+    pub fn append_logical_observable_instruction(&mut self, target: DemTarget, tag: &str) {
+        let targets = [target];
+        self.append_dem_instruction(DemInstruction::new(DemInstructionType::DemLogicalObservable, &[], &targets, tag));
+    }
+
+    pub fn append_repeat_block(&mut self, repeat_count: u64, body: DetectorErrorModel, tag: &str) {
+        let targets = vec![DemTarget { data: repeat_count }, DemTarget { data: self.blocks.len() as u64 }];
+        self.blocks.push(body);
+        self.instructions.push(DemOperation {
+            arg_data: Vec::new(),
+            target_data: targets,
+            tag: tag.to_string(),
+            kind: DemInstructionType::DemRepeatBlock,
+        });
+    }
+
+    pub fn approx_equals(&self, other: &DetectorErrorModel, atol: f64) -> bool {
+        if self.instructions.len() != other.instructions.len() || self.blocks.len() != other.blocks.len() {
+            return false;
+        }
+        for k in 0..self.instructions.len() {
+            if !self.instructions[k].view().approx_equals(&other.instructions[k].view(), atol) {
+                return false;
+            }
+        }
+        for k in 0..self.blocks.len() {
+            if !self.blocks[k].approx_equals(&other.blocks[k], atol) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn total_detector_shift(&self) -> u64 {
+        let mut result: u64 = 0;
+        for op in self.instructions.iter() {
+            if op.kind == DemInstructionType::DemShiftDetectors {
+                result += op.target_data[0].data;
+            } else if op.kind == DemInstructionType::DemRepeatBlock {
+                result += op.view().repeat_block_rep_count() * op.view().repeat_block_body(self).total_detector_shift();
+            }
+        }
+        result
+    }
+
+    pub fn count_detectors(&self) -> u64 {
+        let mut offset: u64 = 1;
+        let mut max_num: u64 = 0;
+        for op in self.instructions.iter() {
+            match op.kind {
+                DemInstructionType::DemLogicalObservable => {}
+                DemInstructionType::DemShiftDetectors => offset += op.target_data[0].data,
+                DemInstructionType::DemRepeatBlock => {
+                    let block = op.view().repeat_block_body(self);
+                    let n = block.count_detectors();
+                    let reps = op.view().repeat_block_rep_count();
+                    let block_shift = block.total_detector_shift();
+                    offset += block_shift * reps;
+                    if reps > 0 && n > 0 {
+                        max_num = max_num.max(offset + n - 1 - block_shift);
+                    }
+                }
+                DemInstructionType::DemDetector | DemInstructionType::DemError => {
+                    for t in op.target_data.iter() {
+                        if t.is_relative_detector_id() {
+                            max_num = max_num.max(offset + t.raw_id());
+                        }
+                    }
+                }
+            }
+        }
+        max_num
+    }
+
+    pub fn count_errors(&self) -> u64 {
+        let mut total: u64 = 0;
+        for op in self.instructions.iter() {
+            if op.kind == DemInstructionType::DemRepeatBlock {
+                total += op.view().repeat_block_body(self).count_errors() * op.view().repeat_block_rep_count();
+            } else if op.kind == DemInstructionType::DemError {
+                total += 1;
+            }
+        }
+        total
+    }
+
+    pub fn count_observables(&self) -> u64 {
+        let mut max_num: u64 = 0;
+        for op in self.instructions.iter() {
+            match op.kind {
+                DemInstructionType::DemShiftDetectors | DemInstructionType::DemDetector => {}
+                DemInstructionType::DemRepeatBlock => {
+                    max_num = max_num.max(op.view().repeat_block_body(self).count_observables());
+                }
+                DemInstructionType::DemLogicalObservable | DemInstructionType::DemError => {
+                    for t in op.target_data.iter() {
+                        if t.is_observable_id() {
+                            max_num = max_num.max(t.raw_id() + 1);
+                        }
+                    }
+                }
+            }
+        }
+        max_num
+    }
+
+    pub fn flattened(&self) -> DetectorErrorModel {
+        let mut result = DetectorErrorModel::new();
+        let mut shift = Vec::new();
+        let mut det_shift = 0;
+        flattened_helper(self, &mut shift, &mut det_shift, &mut result);
+        result
+    }
+
+    fn iter_flatten_helper<F: FnMut(DemInstruction<'_>)>(&self, callback: &mut F, detector_shift: &mut u64) {
+        for op in self.instructions.iter() {
+            match op.kind {
+                DemInstructionType::DemError => {
+                    let mut moved = op.target_data.clone();
+                    for t in moved.iter_mut() {
+                        t.shift_if_detector_id(*detector_shift as i64);
+                    }
+                    callback(DemInstruction::new(op.kind, &op.arg_data, &moved, &op.tag));
+                }
+                DemInstructionType::DemRepeatBlock => {
+                    let block = op.view().repeat_block_body(self);
+                    for _k in 0..op.view().repeat_block_rep_count() {
+                        block.iter_flatten_helper(callback, detector_shift);
+                    }
+                }
+                DemInstructionType::DemShiftDetectors => *detector_shift += op.target_data[0].data,
+                DemInstructionType::DemDetector | DemInstructionType::DemLogicalObservable => {}
+            }
+        }
+    }
+
+    pub fn iter_flatten_error_instructions<F: FnMut(DemInstruction<'_>)>(&self, callback: &mut F) {
+        let mut offset = 0;
+        self.iter_flatten_helper(callback, &mut offset);
+    }
+
+    pub fn final_detector_and_coord_shift(&self) -> (u64, Vec<f64>) {
+        let mut detector_offset: u64 = 0;
+        let mut coord_shift = Vec::new();
+        for op in self.instructions.iter() {
+            if op.kind == DemInstructionType::DemShiftDetectors {
+                vec_pad_add_mul(&mut coord_shift, &op.arg_data, 1);
+                detector_offset += op.target_data[0].data;
+            } else if op.kind == DemInstructionType::DemRepeatBlock {
+                let reps = op.view().repeat_block_rep_count();
+                let (dets, coords) = op.view().repeat_block_body(self).final_detector_and_coord_shift();
+                vec_pad_add_mul(&mut coord_shift, &coords, reps);
+                detector_offset += reps * dets;
+            }
+        }
+        (detector_offset, coord_shift)
+    }
+
+    /// Error probabilities rounded to a number of decimal digits.
+    pub fn rounded(&self, digits: u8) -> DetectorErrorModel {
+        let mut scale: f64 = 1.0;
+        for _k in 0..digits {
+            scale *= 10.0;
+        }
+        let mut result = DetectorErrorModel::new();
+        for op in self.instructions.iter() {
+            if op.kind == DemInstructionType::DemRepeatBlock {
+                let block = op.view().repeat_block_body(self).rounded(digits);
+                result.append_repeat_block(op.view().repeat_block_rep_count(), block, &op.tag);
+            } else if op.kind == DemInstructionType::DemError {
+                let args: Vec<f64> = op.arg_data.iter().map(|a| (a * scale).round() / scale).collect();
+                result.append_dem_instruction(DemInstruction::new(op.kind, &args, &op.target_data, &op.tag));
+            } else {
+                result.append_dem_instruction(op.view());
+            }
+        }
+        result
+    }
+}
+
+/// Joining, repeating, slicing, tags, coordinates and files, as `detector_error_model.cc` has them.
+impl DetectorErrorModel {
+    pub fn from_file(path: &str) -> Result<DetectorErrorModel, String> {
+        let text = std::fs::read_to_string(path).map_err(|_| format!("Failed to open '{path}'"))?;
+        DetectorErrorModel::from_text(&text)
+    }
+
+    /// The text of the model and a line end, written to a file.
+    pub fn to_file(&self, path: &str) -> Result<(), String> {
+        let mut text = self.text();
+        text.push('\n');
+        std::fs::write(path, text.as_bytes()).map_err(|_| format!("Failed to open '{path}'"))
+    }
+
+    /// Stim's `operator+=`.
+    pub fn add_assign(&mut self, other: &DetectorErrorModel) {
+        for op in other.instructions.iter() {
+            if op.kind == DemInstructionType::DemRepeatBlock {
+                let view = op.view();
+                let body = view.repeat_block_body(other).clone();
+                self.append_repeat_block(view.repeat_block_rep_count(), body, &op.tag);
+            } else {
+                self.append_dem_instruction(op.view());
+            }
+        }
+    }
+
+    /// Stim's `operator+`.
+    pub fn add(&self, other: &DetectorErrorModel) -> DetectorErrorModel {
+        let mut result = self.clone();
+        result.add_assign(other);
+        result
+    }
+
+    /// Stim's `operator*=`.
+    pub fn mul_assign(&mut self, repetitions: u64) {
+        if repetitions == 0 {
+            self.clear();
+        }
+        if repetitions <= 1 {
+            return;
+        }
+        let body = self.clone();
+        self.clear();
+        self.append_repeat_block(repetitions, body, "");
+    }
+
+    /// Stim's `operator*`.
+    pub fn mul(&self, repetitions: u64) -> DetectorErrorModel {
+        let mut result = self.clone();
+        result.mul_assign(repetitions);
+        result
+    }
+
+    /// The instructions `start`, `start + step`, ..., `slice_length` of them.
+    pub fn py_get_slice(&self, start: i64, step: i64, slice_length: i64) -> DetectorErrorModel {
+        let mut result = DetectorErrorModel::new();
+        for k in 0..slice_length {
+            let op = &self.instructions[(start + step * k) as usize];
+            if op.kind == DemInstructionType::DemRepeatBlock {
+                let view = op.view();
+                let body = view.repeat_block_body(self).clone();
+                result.append_repeat_block(view.repeat_block_rep_count(), body, &op.tag);
+            } else {
+                result.instructions.push(op.clone());
+            }
+        }
+        result
+    }
+
+    pub fn without_tags(&self) -> DetectorErrorModel {
+        let mut result = DetectorErrorModel::new();
+        for op in self.instructions.iter() {
+            if op.kind == DemInstructionType::DemRepeatBlock {
+                let view = op.view();
+                let body = view.repeat_block_body(self).without_tags();
+                result.append_repeat_block(view.repeat_block_rep_count(), body, "");
+            } else {
+                let mut copy = op.clone();
+                copy.tag.clear();
+                result.instructions.push(copy);
+            }
+        }
+        result
+    }
+
+    /// The coordinates of the detectors with these indices. A detector the model never gives coordinates has none.
+    pub fn get_detector_coordinates(&self, included: &[u64]) -> Result<BTreeMap<u64, Vec<f64>>, String> {
+        let wanted: BTreeSet<u64> = included.iter().copied().collect();
+        let mut search = CoordinateSearch { wanted, offset: 0, shift: Vec::new(), out: BTreeMap::new() };
+        self.get_detector_coordinates_helper(&mut search);
+        if !search.wanted.is_empty() {
+            // Every index not yet given data and below the number of detectors has none.
+            let n = self.count_detectors();
+            while let Some(&first) = search.wanted.iter().next() {
+                if first >= n {
+                    return Err(format!("Detector index {first} is too big. The detector error model has {n} detectors)"));
+                }
+                search.fill(first, &[]);
+            }
+        }
+        Ok(search.out)
+    }
+
+    fn get_detector_coordinates_helper(&self, search: &mut CoordinateSearch) {
+        for op in self.instructions.iter() {
+            if search.wanted.is_empty() {
+                return;
+            }
+            if op.kind == DemInstructionType::DemShiftDetectors {
+                vec_pad_add_mul(&mut search.shift, &op.arg_data, 1);
+                search.offset += op.target_data[0].data;
+                // Shifting past an index shows that it will never be given data.
+                while let Some(&first) = search.wanted.iter().next() {
+                    if first >= search.offset {
+                        break;
+                    }
+                    search.fill(first, &[]);
+                }
+            } else if op.kind == DemInstructionType::DemDetector {
+                for t in op.target_data.iter() {
+                    search.fill(t.data + search.offset, &op.arg_data);
+                }
+            } else if op.kind == DemInstructionType::DemRepeatBlock {
+                let view = op.view();
+                let block = view.repeat_block_body(self);
+                let reps = view.repeat_block_rep_count();
+                let step = block.total_detector_shift();
+                let (_, block_coords) = block.final_detector_and_coord_shift();
+                let size = block.count_detectors();
+                let mut k = 0;
+                while k < reps {
+                    let first = match search.wanted.iter().next() {
+                        Some(&d) => d,
+                        None => return,
+                    };
+                    // Iterations wholly before the first wanted detector only shift. (Stim walks every one.)
+                    let skip = if step == 0 || first < search.offset + size {
+                        0
+                    } else {
+                        ((first - search.offset - size) / step).min(reps - k)
+                    };
+                    if skip > 0 {
+                        vec_pad_add_mul(&mut search.shift, &block_coords, skip);
+                        search.offset += skip * step;
+                        k += skip;
+                        continue;
+                    }
+                    let before = search.wanted.len();
+                    block.get_detector_coordinates_helper(search);
+                    k += 1;
+                    // A block that shifts nothing gives the same answers every time.
+                    if step == 0 && search.wanted.len() == before {
+                        vec_pad_add_mul(&mut search.shift, &block_coords, reps - k);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct CoordinateSearch {
+    wanted: BTreeSet<u64>,
+    offset: u64,
+    shift: Vec<f64>,
+    out: BTreeMap<u64, Vec<f64>>,
+}
+
+impl CoordinateSearch {
+    fn fill(&mut self, index: u64, data: &[f64]) {
+        if !self.wanted.remove(&index) {
+            return;
+        }
+        let mut coords = data.to_vec();
+        for k in 0..coords.len().min(self.shift.len()) {
+            coords[k] += self.shift[k];
+        }
+        self.out.insert(index, coords);
+    }
+}

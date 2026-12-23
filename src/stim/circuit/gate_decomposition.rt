@@ -1,0 +1,322 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/circuit/gate_decomposition.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `gate_decomposition.{h,cc}`: what the frame sampler needs of it. Stim multiplies the
+//! terms of a product into a `PauliString`; `Product` below is the little of that used here.
+
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+
+/// A product of Paulis, as the bits of its X and Z parts and its sign.
+struct Product {
+    xs: Vec<bool>,
+    zs: Vec<bool>,
+    sign: bool,
+    /// The power of `i` accumulated so far, mod 4.
+    phase: u32,
+}
+
+impl Product {
+    fn new(num_qubits: usize) -> Product {
+        Product { xs: vec![false; num_qubits], zs: vec![false; num_qubits], sign: false, phase: 0 }
+    }
+
+    /// `this = pauli * this` (`left_mul_pauli`).
+    fn left_mul_pauli(&mut self, t: GateTarget) {
+        let q = t.qubit_value() as usize;
+        let (x1, z1) = (t.is_x_target() || t.is_y_target(), t.is_z_target() || t.is_y_target());
+        let (x2, z2) = (self.xs[q], self.zs[q]);
+        // With the order X, Y, Z (cyclic), XY = iZ and the reverse product is -i.
+        let index = |x: bool, z: bool| -> u32 {
+            match (x, z) {
+                (true, false) => 0,
+                (true, true) => 1,
+                (false, true) => 2,
+                _ => 3,
+            }
+        };
+        let a = index(x1, z1);
+        let b = index(x2, z2);
+        if a != 3 && b != 3 && a != b {
+            self.phase = (self.phase + if (a + 1) % 3 == b { 1 } else { 3 }) % 4;
+        }
+        self.xs[q] ^= x1;
+        self.zs[q] ^= z1;
+        self.sign ^= t.is_inverted_result_target();
+    }
+
+    fn active_qubits(&self) -> Vec<u32> {
+        (0..self.xs.len()).filter(|&q| self.xs[q] || self.zs[q]).map(|q| q as u32).collect()
+    }
+}
+
+/// Reads the next product of `instruction` from `start`. `false` at the end.
+fn accumulate_next_obs_terms(
+    instruction: &CircuitInstruction<'_>,
+    start: &mut usize,
+    obs: &mut Product,
+    bits: Option<&mut Vec<GateTarget>>,
+) -> Result<bool, String> {
+    let targets = instruction.targets;
+    if *start >= targets.len() {
+        return Ok(false);
+    }
+    for b in obs.xs.iter_mut() {
+        *b = false;
+    }
+    for b in obs.zs.iter_mut() {
+        *b = false;
+    }
+    obs.sign = false;
+    obs.phase = 0;
+    let mut bits = bits;
+    if let Some(v) = bits.as_mut() {
+        v.clear();
+    }
+
+    // Find end of current product.
+    let mut end = *start + 1;
+    while end < targets.len() && targets[end].is_combiner() {
+        end += 2;
+    }
+
+    // Accumulate terms.
+    let mut k = *start;
+    while k < end {
+        let t = targets[k];
+        if t.is_pauli_target() {
+            obs.left_mul_pauli(t);
+        } else {
+            match bits.as_mut() {
+                Some(v) if t.is_classical_bit_target() => v.push(t),
+                _ => return Err(format!("Found an unsupported target `{}`", t.target_str())),
+            }
+        }
+        k += 2;
+    }
+    if obs.phase & 1 != 0 {
+        return Err(format!(
+            "Acted on an anti-Hermitian operator (e.g. X0*Z0 instead of Y0) in {}",
+            instruction.str(&GateDataMap::new())
+        ));
+    }
+    obs.sign ^= obs.phase == 2;
+
+    *start = end;
+    Ok(true)
+}
+
+fn conjugate<F: FnMut(CircuitInstruction<'_>)>(gate: GateType, targets: &[GateTarget], tag: &str, callback: &mut F) {
+    if !targets.is_empty() {
+        callback(CircuitInstruction::new(gate, &[], targets, tag));
+    }
+}
+
+pub fn decompose_mpp_operation<F: FnMut(CircuitInstruction<'_>)>(
+    mpp_op: &CircuitInstruction<'_>,
+    num_qubits: usize,
+    callback: &mut F,
+) -> Result<(), String> {
+    let mut current = Product::new(num_qubits);
+    let mut merged = vec![false; num_qubits];
+    let mut h_xz: Vec<GateTarget> = Vec::new();
+    let mut h_yz: Vec<GateTarget> = Vec::new();
+    let mut cnot: Vec<GateTarget> = Vec::new();
+    let mut meas: Vec<GateTarget> = Vec::new();
+    let tag = mpp_op.tag;
+
+    let mut start = 0;
+    loop {
+        let more = accumulate_next_obs_terms(mpp_op, &mut start, &mut current, None)?;
+        let active = if more { current.active_qubits() } else { Vec::new() };
+        // Flush at the end, before a constant product, and when this group overlaps the previous ones.
+        let overlaps = active.iter().any(|&q| merged[q as usize]);
+        if (!more || active.is_empty() || overlaps) && !meas.is_empty() {
+            conjugate(GateType::H, &h_xz, tag, callback);
+            conjugate(GateType::H_YZ, &h_yz, tag, callback);
+            conjugate(GateType::CX, &cnot, tag, callback);
+            callback(CircuitInstruction::new(GateType::M, mpp_op.args, &meas, tag));
+            conjugate(GateType::CX, &cnot, tag, callback);
+            conjugate(GateType::H_YZ, &h_yz, tag, callback);
+            conjugate(GateType::H, &h_xz, tag, callback);
+            h_xz.clear();
+            h_yz.clear();
+            cnot.clear();
+            meas.clear();
+            for b in merged.iter_mut() {
+                *b = false;
+            }
+        }
+        if !more {
+            break;
+        }
+        // Products equal to +-I become MPAD instructions.
+        if active.is_empty() {
+            let t = [GateTarget { data: current.sign as u32 }];
+            callback(CircuitInstruction::new(GateType::MPAD, mpp_op.args, &t, tag));
+            continue;
+        }
+        // Buffer operations to perform the desired measurement.
+        let mut first = true;
+        for &q in active.iter() {
+            merged[q as usize] = true;
+            let x = current.xs[q as usize];
+            let z = current.zs[q as usize];
+            // Include single qubit gates transforming the Pauli into a Z.
+            if x {
+                if z {
+                    h_yz.push(GateTarget { data: q });
+                } else {
+                    h_xz.push(GateTarget { data: q });
+                }
+            }
+            // Include CNOT gates folding onto a single measured qubit.
+            if first {
+                meas.push(GateTarget::qubit(q, current.sign));
+                first = false;
+            } else {
+                cnot.push(GateTarget { data: q });
+                cnot.push(GateTarget { data: meas[meas.len() - 1].qubit_value() });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn decompose_spp_or_spp_dag_operation<F: FnMut(CircuitInstruction<'_>)>(
+    spp_op: &CircuitInstruction<'_>,
+    num_qubits: usize,
+    invert_sign: bool,
+    callback: &mut F,
+) -> Result<(), String> {
+    let mut obs = Product::new(num_qubits);
+    let mut bits = Vec::new();
+    let invert_sign = match spp_op.gate_type {
+        GateType::SPP => invert_sign,
+        GateType::SPP_DAG => !invert_sign,
+        _ => return Err("Not an SPP or SPP_DAG instruction".to_string()),
+    };
+    let tag = spp_op.tag;
+
+    let mut start = 0;
+    while accumulate_next_obs_terms(spp_op, &mut start, &mut obs, Some(&mut bits))? {
+        let mut h_xz = Vec::new();
+        let mut h_yz = Vec::new();
+        let mut cnot = Vec::new();
+        let active = obs.active_qubits();
+        // Products need a quantum part to have an observable effect.
+        if active.is_empty() {
+            continue;
+        }
+        let focus = active[0];
+        for &q in active.iter() {
+            let x = obs.xs[q as usize];
+            let z = obs.zs[q as usize];
+            if x {
+                if z {
+                    h_yz.push(GateTarget { data: q });
+                } else {
+                    h_xz.push(GateTarget { data: q });
+                }
+            }
+            if q != focus {
+                cnot.push(GateTarget { data: q });
+                cnot.push(GateTarget { data: focus });
+            }
+        }
+        for &t in bits.iter() {
+            cnot.push(t);
+            cnot.push(GateTarget { data: focus });
+        }
+        let t = [GateTarget { data: focus }];
+        let g = if invert_sign ^ obs.sign { GateType::S_DAG } else { GateType::S };
+        conjugate(GateType::H, &h_xz, tag, callback);
+        conjugate(GateType::H_YZ, &h_yz, tag, callback);
+        conjugate(GateType::CX, &cnot, tag, callback);
+        callback(CircuitInstruction::new(g, &[], &t, tag));
+        conjugate(GateType::CX, &cnot, tag, callback);
+        conjugate(GateType::H_YZ, &h_yz, tag, callback);
+        conjugate(GateType::H, &h_xz, tag, callback);
+    }
+    Ok(())
+}
+
+/// Splits a pair instruction where a qubit comes up again.
+pub fn decompose_pair_instruction_into_disjoint_segments<F: FnMut(CircuitInstruction<'_>)>(
+    inst: &CircuitInstruction<'_>,
+    num_qubits: usize,
+    callback: &mut F,
+) {
+    let mut used_as_control = vec![false; num_qubits];
+    let mut num_flushed = 0;
+    let mut cur_index = 0;
+    while cur_index < inst.targets.len() {
+        let q0 = inst.targets[cur_index].qubit_value() as usize;
+        let q1 = inst.targets[cur_index + 1].qubit_value() as usize;
+        if used_as_control[q0] || used_as_control[q1] {
+            callback(CircuitInstruction::new(inst.gate_type, inst.args, &inst.targets[num_flushed..cur_index], inst.tag));
+            for b in used_as_control.iter_mut() {
+                *b = false;
+            }
+            num_flushed = cur_index;
+        }
+        used_as_control[q0] = true;
+        used_as_control[q1] = true;
+        cur_index += 2;
+    }
+    if num_flushed < inst.targets.len() {
+        callback(CircuitInstruction::new(inst.gate_type, inst.args, &inst.targets[num_flushed..cur_index], inst.tag));
+    }
+}
+
+/// Calls `callback` for each run of targets that names no qubit twice, taking the runs from the end.
+pub fn for_each_disjoint_target_segment_in_instruction_reversed<
+    'a,
+    F: FnMut(CircuitInstruction<'a>) -> Result<(), String>,
+>(
+    inst: &CircuitInstruction<'a>,
+    num_qubits: usize,
+    callback: &mut F,
+) -> Result<(), String> {
+    let targets = inst.targets;
+    let mut used = vec![false; num_qubits];
+    let mut end = targets.len();
+    let mut start = end;
+    while start > 0 {
+        let t = targets[start - 1];
+        if t.has_qubit_value() {
+            let q = t.qubit_value() as usize;
+            if used[q] {
+                callback(CircuitInstruction::new(inst.gate_type, inst.args, &targets[start..end], inst.tag))?;
+                used.fill(false);
+                end = start;
+            }
+            used[q] = true;
+        }
+        start -= 1;
+    }
+    if end > 0 {
+        callback(CircuitInstruction::new(inst.gate_type, inst.args, &targets[..end], inst.tag))?;
+    }
+    Ok(())
+}
+
+/// Calls `callback` for each product (targets joined by combiners) or single target of the instruction.
+pub fn for_each_combined_targets_group<'a, F: FnMut(CircuitInstruction<'a>) -> Result<(), String>>(
+    inst: &CircuitInstruction<'a>,
+    callback: &mut F,
+) -> Result<(), String> {
+    let targets = inst.targets;
+    let n = targets.len();
+    let mut start = 0;
+    while start < n {
+        let mut end = start + 1;
+        while end < n && targets[end].is_combiner() {
+            end += 2;
+        }
+        callback(CircuitInstruction::new(inst.gate_type, inst.args, &targets[start..end.min(n)], inst.tag))?;
+        start = end;
+    }
+    Ok(())
+}

@@ -1,0 +1,111 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/gen/circuit_gen_params.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `circuit_gen_params.test.cc`.
+
+#![dialect(Rust)]
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gates::GateDataMap;
+use crate::r#gen::circuit_gen_params::CircuitGenParameters;
+use crate::util_bot::test_util::Runner;
+
+fn is(data: &GateDataMap, circuit: &Circuit, expected: &str) {
+    assert!(circuit.equals(&Circuit::from_text(data, expected).unwrap()));
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+
+    t.start("circuit_gen_params.append_begin_round_tick");
+    {
+        let mut params = CircuitGenParameters::new(3, 5, "test");
+        let mut c = Circuit::new();
+        params.append_begin_round_tick(&data, &mut c, &[1, 2, 3]).unwrap();
+        is(&data, &c, "TICK");
+        params.before_round_data_depolarization = 0.125;
+        c.clear();
+        params.append_begin_round_tick(&data, &mut c, &[1, 2, 3]).unwrap();
+        is(&data, &c, "TICK\nDEPOLARIZE1(0.125) 1 2 3");
+    }
+
+    t.start("circuit_gen_params.append_unitary_1");
+    {
+        let mut params = CircuitGenParameters::new(3, 5, "test");
+        let mut c = Circuit::new();
+        params.append_unitary_1(&data, &mut c, "H", &[2, 3, 5]).unwrap();
+        is(&data, &c, "H 2 3 5");
+        params.after_clifford_depolarization = 0.125;
+        c.clear();
+        params.append_unitary_1(&data, &mut c, "H", &[2, 3, 5]).unwrap();
+        is(&data, &c, "H 2 3 5\nDEPOLARIZE1(0.125) 2 3 5");
+    }
+
+    t.start("circuit_gen_params.append_unitary_2");
+    {
+        let mut params = CircuitGenParameters::new(3, 5, "test");
+        let mut c = Circuit::new();
+        params.append_unitary_2(&data, &mut c, "CNOT", &[2, 3, 5, 7]).unwrap();
+        is(&data, &c, "CX 2 3 5 7");
+        params.after_clifford_depolarization = 0.125;
+        c.clear();
+        params.append_unitary_2(&data, &mut c, "CNOT", &[2, 3, 5, 7]).unwrap();
+        is(&data, &c, "CX 2 3 5 7\nDEPOLARIZE2(0.125) 2 3 5 7");
+    }
+
+    t.start("circuit_gen_params.append_reset");
+    {
+        let mut params = CircuitGenParameters::new(3, 5, "test");
+        let mut c = Circuit::new();
+        params.append_reset(&data, &mut c, &[2, 3, 5], 'Z').unwrap();
+        params.append_reset(&data, &mut c, &[2, 3, 5], 'Z').unwrap();
+        is(&data, &c, "R 2 3 5\nR 2 3 5");
+        params.append_reset(&data, &mut c, &[1], 'X').unwrap();
+        params.append_reset(&data, &mut c, &[4], 'Y').unwrap();
+        is(&data, &c, "R 2 3 5\nR 2 3 5\nRX 1\nRY 4");
+        params.after_reset_flip_probability = 0.125;
+        c.clear();
+        params.append_reset(&data, &mut c, &[2, 3, 5], 'Z').unwrap();
+        is(&data, &c, "R 2 3 5\nX_ERROR(0.125) 2 3 5");
+        params.append_reset(&data, &mut c, &[1], 'X').unwrap();
+        params.append_reset(&data, &mut c, &[4], 'Y').unwrap();
+        is(&data, &c, "R 2 3 5\nX_ERROR(0.125) 2 3 5\nRX 1\nZ_ERROR(0.125) 1\nRY 4\nX_ERROR(0.125) 4");
+    }
+
+    t.start("circuit_gen_params.append_measure");
+    {
+        let mut params = CircuitGenParameters::new(3, 5, "test");
+        let mut c = Circuit::new();
+        params.append_measure(&data, &mut c, &[2, 3, 5], 'Z').unwrap();
+        params.append_measure(&data, &mut c, &[2, 3, 5], 'Z').unwrap();
+        is(&data, &c, "M 2 3 5\nM 2 3 5");
+        params.append_measure(&data, &mut c, &[1], 'X').unwrap();
+        params.append_measure(&data, &mut c, &[4], 'Y').unwrap();
+        is(&data, &c, "M 2 3 5\nM 2 3 5\nMX 1\nMY 4");
+        params.before_measure_flip_probability = 0.125;
+        c.clear();
+        params.append_measure(&data, &mut c, &[2, 3, 5], 'Z').unwrap();
+        is(&data, &c, "X_ERROR(0.125) 2 3 5\nM 2 3 5");
+        params.append_measure(&data, &mut c, &[1], 'X').unwrap();
+        params.append_measure(&data, &mut c, &[4], 'Y').unwrap();
+        is(&data, &c, "X_ERROR(0.125) 2 3 5\nM 2 3 5\nZ_ERROR(0.125) 1\nMX 1\nX_ERROR(0.125) 4\nMY 4");
+    }
+
+    t.start("circuit_gen_params.append_measure_reset");
+    {
+        let mut params = CircuitGenParameters::new(3, 5, "test");
+        let mut c = Circuit::new();
+        params.append_measure_reset(&data, &mut c, &[2, 3, 5], 'Z').unwrap();
+        params.append_measure_reset(&data, &mut c, &[2, 3, 5], 'Z').unwrap();
+        is(&data, &c, "MR 2 3 5\nMR 2 3 5");
+        params.append_measure_reset(&data, &mut c, &[1], 'X').unwrap();
+        params.append_measure_reset(&data, &mut c, &[4], 'Y').unwrap();
+        is(&data, &c, "MR 2 3 5\nMR 2 3 5\nMRX 1\nMRY 4");
+        params.before_measure_flip_probability = 0.125;
+        params.after_reset_flip_probability = 0.25;
+        c.clear();
+        params.append_measure_reset(&data, &mut c, &[2, 3, 5], 'Z').unwrap();
+        params.append_measure_reset(&data, &mut c, &[1], 'X').unwrap();
+        params.append_measure_reset(&data, &mut c, &[4], 'Y').unwrap();
+        is(&data, &c, "X_ERROR(0.125) 2 3 5\nMR 2 3 5\nX_ERROR(0.25) 2 3 5\nZ_ERROR(0.125) 1\nMRX 1\nZ_ERROR(0.25) 1\nX_ERROR(0.125) 4\nMRY 4\nX_ERROR(0.25) 4");
+    }
+}

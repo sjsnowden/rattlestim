@@ -1,0 +1,391 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/gates/gates.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `gates.test.cc`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::cmd::command_help::gate_decomposition_help_targets_for_gate_type;
+use crate::gates::gate_type::*;
+use crate::gates::gates::{gate_name_to_hash, Gate, GateDataMap, ARG_COUNT_SYGIL_ANY, ARG_COUNT_SYGIL_ZERO_OR_ONE};
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::simulators::vector_simulator::VectorSimulator;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+use crate::util_top::circuit_flow_generators::circuit_flow_generators;
+use crate::util_top::has_flow::sample_if_circuit_has_stabilizer_flows;
+
+fn lookup(data: &GateDataMap) {
+    assert!(data.has("H"));
+    assert!(!data.has("H2345"));
+    assert!(data.at("H").unwrap().id == data.at("H_XZ").unwrap().id);
+    assert!(data.at("H").unwrap().id != data.at("H_XY").unwrap().id);
+    assert!(data.at("MISSING").is_none());
+    assert!(data.has("h"));
+    assert!(data.has("Cnot"));
+    assert!(data.at("h").unwrap().id == data.at("H").unwrap().id);
+    assert!(data.at("H_xz").unwrap().id == data.at("H").unwrap().id);
+}
+
+fn zero_flag_means_not_a_gate(data: &GateDataMap) {
+    assert!(GATE_TYPES[0] == GateType::NOT_A_GATE);
+    assert!(data.get(GATE_TYPES[0]).id == GATE_TYPES[0]);
+    assert_eq!(data.get(GATE_TYPES[0]).flags, NO_GATE_FLAG);
+    for k in 0..data.items.len() {
+        let g = data.get(GATE_TYPES[k]);
+        if g.id != GateType::NOT_A_GATE {
+            assert!(g.flags != NO_GATE_FLAG, "{}", g.name);
+        }
+    }
+}
+
+fn one_step_to_canonical_gate(data: &GateDataMap) {
+    for k in 0..data.items.len() {
+        let g = data.get(GATE_TYPES[k]);
+        if g.id != GateType::NOT_A_GATE {
+            assert!(g.id == GATE_TYPES[k] || data.get(g.id).id == g.id, "{}", g.name);
+        }
+    }
+}
+
+fn hash_matches_storage_location(data: &GateDataMap) {
+    for k in 0..data.items.len() {
+        let g = data.get(GATE_TYPES[k]);
+        assert!(g.id == GATE_TYPES[k], "{}", g.name);
+        if g.id != GateType::NOT_A_GATE {
+            assert!(data.hashed_name_to_gate_type_table[gate_name_to_hash(g.name) as usize].id == g.id, "{}", g.name);
+        }
+    }
+}
+
+type Cx = (f32, f32);
+
+fn canonicalize_global_phase(mut v: [Cx; 4]) -> [Cx; 4] {
+    for k in 0..4 {
+        let pivot = v[k];
+        let d = pivot.0 * pivot.0 + pivot.1 * pivot.1;
+        if d.sqrt() > 1e-5 {
+            for t in v.iter_mut() {
+                *t = ((t.0 * pivot.0 + t.1 * pivot.1) / d, (t.1 * pivot.0 - t.0 * pivot.1) / d);
+            }
+            return v;
+        }
+    }
+    v
+}
+
+fn expect_close_up_to_global_phase(g: &Gate, u1: [Cx; 4], u2: [Cx; 4]) {
+    let u1 = canonicalize_global_phase(u1);
+    let u2 = canonicalize_global_phase(u2);
+    for k in 0..4 {
+        let dx = u1[k].0 - u2[k].0;
+        let dy = u1[k].1 - u2[k].1;
+        assert!((dx * dx + dy * dy).sqrt() <= 1e-5, "{}", g.name);
+    }
+}
+
+fn unitary_of(g: &Gate) -> [Cx; 4] {
+    [g.unitary_data[0][0], g.unitary_data[0][1], g.unitary_data[1][0], g.unitary_data[1][1]]
+}
+
+fn polar(r: f32, angle: f32) -> Cx {
+    (r * angle.cos(), r * angle.sin())
+}
+
+fn single_qubit_unitaries(data: &GateDataMap, euler: bool) {
+    let mut seen = 0;
+    for g in data.items.iter() {
+        if g.flags & GATE_IS_UNITARY == 0 || g.flags & GATE_IS_SINGLE_QUBIT_GATE == 0 {
+            continue;
+        }
+        seen += 1;
+        let u2 = if euler {
+            let xyz = g.to_euler_angles().unwrap();
+            let c = (xyz[0] / 2.0).cos();
+            let s = (xyz[0] / 2.0).sin();
+            [(c, 0.0), polar(-s, xyz[2]), polar(s, xyz[1]), polar(c, xyz[1] + xyz[2])]
+        } else {
+            let v = g.to_axis_angle().unwrap();
+            let c = (v[3] / 2.0).cos();
+            let s = -(v[3] / 2.0).sin();
+            [(c, s * v[2]), (s * v[1], s * v[0]), (-s * v[1], s * v[0]), (c, -s * v[2])]
+        };
+        expect_close_up_to_global_phase(g, unitary_of(g), u2);
+    }
+    assert!(seen >= 24);
+}
+
+fn circuit_output_eq_val<const L: usize>(data: &GateDataMap, circuit: &Circuit) -> [Vec<PauliString<L>>; 2]
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    // CAUTION: this is not 100% reliable when measurement count is larger than 1.
+    let n = circuit.count_qubits();
+    let mut sim1: TableauSimulator<L> = TableauSimulator::new(data, independent_test_rng(), n, -1);
+    let mut sim2: TableauSimulator<L> = TableauSimulator::new(data, independent_test_rng(), n, 1);
+    sim1.safe_do_circuit(circuit, 1).unwrap();
+    sim2.safe_do_circuit(circuit, 1).unwrap();
+    [sim1.canonical_stabilizers(), sim2.canonical_stabilizers()]
+}
+
+fn is_decomposition_correct<const L: usize>(data: &GateDataMap, gate: &Gate) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let decomposition = match gate.h_s_cx_m_r_decomposition {
+        Some(d) => d,
+        None => return false,
+    };
+
+    let mut original = Circuit::new();
+    let targets = gate_decomposition_help_targets_for_gate_type(data, gate.id);
+    original.safe_append(data, CircuitInstruction::new(gate.id, &[], &targets, "")).unwrap();
+    let n = original.count_qubits() as u32;
+
+    let mut epr = Circuit::new();
+    for q in 0..n {
+        epr.safe_append_u(data, "H", &[q], &[]).unwrap();
+    }
+    for q in 0..n {
+        epr.safe_append_u(data, "CNOT", &[q, q + n], &[]).unwrap();
+    }
+
+    let mut circuit1 = epr.clone();
+    circuit1.safe_append(data, CircuitInstruction::new(gate.id, &[], &targets, "")).unwrap();
+    let mut circuit2 = epr;
+    circuit2.append_from_text(data, decomposition).unwrap();
+
+    // Reset gates make the ancillary qubits irrelevant because the final value is unrelated to the initial value.
+    // So, for reset gates, discard the ancillary qubits.
+    // CAUTION: this could give false positives if "partial reset" gates are added in the future.
+    //          (E.g. a two qubit gate that resets only one of the qubits.)
+    if gate.flags & GATE_IS_RESET != 0 && gate.flags & GATE_PRODUCES_RESULTS == 0 {
+        for q in 0..n {
+            circuit1.safe_append_u(data, "R", &[q + n], &[]).unwrap();
+            circuit2.safe_append_u(data, "R", &[q + n], &[]).unwrap();
+        }
+    }
+
+    for op in circuit2.operations.iter() {
+        if !matches!(op.gate_type, GateType::CX | GateType::H | GateType::S | GateType::M | GateType::R) {
+            return false;
+        }
+    }
+
+    let v1 = circuit_output_eq_val::<L>(data, &circuit1);
+    let v2 = circuit_output_eq_val::<L>(data, &circuit2);
+    (0..2).all(|s| v1[s].len() == v2[s].len() && v1[s].iter().zip(v2[s].iter()).all(|(a, b)| a.equals(b)))
+}
+
+fn decompositions_are_correct<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for g in data.items.iter() {
+        if g.flags & GATE_IS_UNITARY != 0 {
+            assert!(g.h_s_cx_m_r_decomposition.is_some(), "{}", g.name);
+        }
+        if g.h_s_cx_m_r_decomposition.is_some() {
+            assert!(is_decomposition_correct::<L>(data, g), "{}", g.name);
+        }
+    }
+}
+
+fn unitary_inverses_are_correct<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for g in data.items.iter() {
+        if g.has_known_unitary_matrix() {
+            let g_t_inv = g.tableau::<L>().unwrap().inverse(false);
+            let g_inv_t = data.get(g.best_candidate_inverse_id).tableau::<L>().unwrap();
+            assert!(g_t_inv.equals(&g_inv_t), "{}", g.name);
+        }
+    }
+}
+
+fn stabilizer_flows_are_correct<const L: usize>(data: &GateDataMap, decomposed: bool)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for g in data.items.iter() {
+        let flows = g.flows::<L>().unwrap();
+        if flows.is_empty() {
+            continue;
+        }
+        let c = if decomposed {
+            Circuit::from_text(data, g.h_s_cx_m_r_decomposition.unwrap()).unwrap()
+        } else {
+            let targets = gate_decomposition_help_targets_for_gate_type(data, g.id);
+            let mut c = Circuit::new();
+            c.safe_append(data, CircuitInstruction::new(g.id, &[], &targets, "")).unwrap();
+            c
+        };
+        let r = sample_if_circuit_has_stabilizer_flows::<L>(data, 256, &mut rng, &c, &flows).unwrap();
+        for k in 0..flows.len() {
+            assert!(r[k], "gate {} (decomposed: {decomposed}) has an unsatisfied flow: {}", g.name, flows[k].str());
+        }
+    }
+}
+
+fn run_at_width<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("gate_data.decompositions_are_correct", 64 * L);
+    decompositions_are_correct::<L>(data);
+    t.start_at_width("gate_data.unitary_inverses_are_correct", 64 * L);
+    unitary_inverses_are_correct::<L>(data);
+    t.start_at_width("gate_data.stabilizer_flows_are_correct", 64 * L);
+    stabilizer_flows_are_correct::<L>(data, false);
+    t.start_at_width("gate_data.stabilizer_flows_are_also_correct_for_decomposed_circuit", 64 * L);
+    stabilizer_flows_are_correct::<L>(data, true);
+}
+
+fn to_euler_angles_axis_reference(data: &GateDataMap) {
+    let y_rots = ["I", "SQRT_Y", "Y", "SQRT_Y_DAG"];
+    let z_rots = ["I", "S", "Z", "S_DAG"];
+    for g in data.items.iter() {
+        if g.flags & GATE_IS_UNITARY == 0 || g.flags & GATE_IS_SINGLE_QUBIT_GATE == 0 {
+            continue;
+        }
+        let xyz = g.to_euler_angles().unwrap();
+        let mut half_turns = [0usize; 3];
+        for k in 0..3 {
+            half_turns[k] = (((xyz[k] / 3.14159265359f32 * 2.0).round() as i32) & 3) as usize;
+        }
+        // Recover the unitary matrix via the state channel duality.
+        let mut c = Circuit::new();
+        c.safe_append_u(data, "H", &[0], &[]).unwrap();
+        c.safe_append_u(data, "CX", &[0, 1], &[]).unwrap();
+        c.safe_append_u(data, z_rots[half_turns[2]], &[1], &[]).unwrap();
+        c.safe_append_u(data, y_rots[half_turns[0]], &[1], &[]).unwrap();
+        c.safe_append_u(data, z_rots[half_turns[1]], &[1], &[]).unwrap();
+        let mut v = VectorSimulator::new(2);
+        v.do_unitary_circuit(data, &c).unwrap();
+        expect_close_up_to_global_phase(g, unitary_of(g), [v.state[0], v.state[1], v.state[2], v.state[3]]);
+    }
+}
+
+fn is_symmetric_vs_flow_generators_of_two_qubit_gates(data: &GateDataMap) {
+    for g in data.items.iter() {
+        if g.flags & GATE_IS_NOISY != 0 && g.flags & GATE_PRODUCES_RESULTS == 0 {
+            continue;
+        }
+        if g.flags & GATE_TARGETS_PAIRS != 0 {
+            let mut c1 = Circuit::new();
+            let mut c2 = Circuit::new();
+            c1.safe_append_u(data, g.name, &[0, 1], &[]).unwrap();
+            c2.safe_append_u(data, g.name, &[1, 0], &[]).unwrap();
+            let f1 = circuit_flow_generators::<1>(data, &c1).unwrap();
+            let f2 = circuit_flow_generators::<1>(data, &c2).unwrap();
+            let same = f1.len() == f2.len() && f1.iter().zip(f2.iter()).all(|(a, b)| a.equals(b));
+            assert_eq!(g.is_symmetric(), same, "{}", g.name);
+        }
+    }
+}
+
+fn flow_key(data: &GateDataMap, circuit: &Circuit, ignore_sign: bool) -> String {
+    let mut f = circuit_flow_generators::<1>(data, circuit).unwrap();
+    let mut key = String::new();
+    for e in f.iter_mut() {
+        if ignore_sign {
+            e.input.sign = false;
+            e.output.sign = false;
+        }
+        key.push_str(e.str().as_str());
+        key.push_str(", ");
+    }
+    key
+}
+
+fn hadamard_conjugated_vs_flow_generators_of_two_qubit_gates(data: &GateDataMap) {
+    let mut known_flows_s: Vec<(String, GateType)> = Vec::new();
+    let mut known_flows_u: Vec<(String, GateType)> = Vec::new();
+    let skipped = |g: &Gate| {
+        g.arg_count != 0 && g.arg_count != ARG_COUNT_SYGIL_ZERO_OR_ONE && g.arg_count != ARG_COUNT_SYGIL_ANY
+    };
+    let pairs_or_single = GATE_TARGETS_PAIRS | GATE_IS_SINGLE_QUBIT_GATE;
+
+    for g in data.items.iter() {
+        if matches!(g.id, GateType::II | GateType::II_ERROR | GateType::I_ERROR) {
+            assert!(g.hadamard_conjugated(false) == g.id, "{}", g.name);
+            assert!(g.hadamard_conjugated(true) == g.id, "{}", g.name);
+            continue;
+        }
+        if skipped(g) || g.flags & pairs_or_single == 0 {
+            continue;
+        }
+        let mut c = Circuit::new();
+        c.safe_append_u(data, g.name, &[0, 1], &[]).unwrap();
+        let key_s = flow_key(data, &c, false);
+        let key_u = flow_key(data, &c, true);
+        for (k, other) in known_flows_s.iter() {
+            assert!(*k != key_s, "collision between {} and {}", g.name, data.get(*other).name);
+        }
+        known_flows_s.push((key_s, g.id));
+        known_flows_u.push((key_u, g.id));
+    }
+    for g in data.items.iter() {
+        if matches!(g.id, GateType::II | GateType::II_ERROR | GateType::I_ERROR) {
+            continue;
+        }
+        if skipped(g) || g.flags & pairs_or_single == 0 {
+            continue;
+        }
+        let mut c = Circuit::new();
+        c.safe_append_u(data, "H", &[0, 1], &[]).unwrap();
+        c.safe_append_u(data, g.name, &[0, 1], &[]).unwrap();
+        c.safe_append_u(data, "H", &[0, 1], &[]).unwrap();
+        let key_s = flow_key(data, &c, false);
+        let key_u = flow_key(data, &c, true);
+        let expected_s = known_flows_s.iter().find(|e| e.0 == key_s).map(|e| e.1).unwrap_or(GateType::NOT_A_GATE);
+        let mut other_us: Vec<GateType> = known_flows_u.iter().filter(|e| e.0 == key_u).map(|e| e.1).collect();
+        if other_us.is_empty() {
+            other_us.push(GateType::NOT_A_GATE);
+        }
+        let actual_s = g.hadamard_conjugated(false);
+        let actual_u = g.hadamard_conjugated(true);
+        assert!(
+            actual_s == expected_s,
+            "signed {} -> {} != {}",
+            g.name,
+            data.get(actual_s).name,
+            data.get(expected_s).name
+        );
+        assert!(
+            other_us.contains(&actual_u),
+            "unsigned {} -> {} not in {}",
+            g.name,
+            data.get(actual_u).name,
+            data.get(other_us[0]).name
+        );
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    t.start("gate_data.lookup");
+    lookup(&data);
+    t.start("gate_data.zero_flag_means_not_a_gate");
+    zero_flag_means_not_a_gate(&data);
+    t.start("gate_data.one_step_to_canonical_gate");
+    one_step_to_canonical_gate(&data);
+    t.start("gate_data.hash_matches_storage_location");
+    hash_matches_storage_location(&data);
+    t.start("gate_data.to_euler_angles");
+    single_qubit_unitaries(&data, true);
+    t.start("gate_data.to_axis_angle");
+    single_qubit_unitaries(&data, false);
+    t.start("gate_data.to_euler_angles_axis_reference");
+    to_euler_angles_axis_reference(&data);
+    t.start("gate_data.is_symmetric_vs_flow_generators_of_two_qubit_gates");
+    is_symmetric_vs_flow_generators_of_two_qubit_gates(&data);
+    t.start("gate_data.hadamard_conjugated_vs_flow_generators_of_two_qubit_gates");
+    hadamard_conjugated_vs_flow_generators_of_two_qubit_gates(&data);
+    run_at_width::<1>(t, &data);
+    run_at_width::<2>(t, &data);
+    run_at_width::<4>(t, &data);
+}

@@ -1,0 +1,1058 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/circuit/circuit.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `circuit.{h,cc}`: the circuit and its text reader.
+//!
+//! The reference sample is in `cmd/command_sample.rt`.
+
+use std::collections::BTreeMap;
+
+use crate::circuit::circuit_instruction::{write_tag_escaped_string_to, CircuitInstruction, CircuitStats};
+use crate::circuit::gate_target::*;
+use crate::gates::gate_type::*;
+use crate::gates::gates::{Gate, GateDataMap};
+
+/// An instruction that owns its data.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Operation {
+    pub gate_type: GateType,
+    pub args: Vec<f64>,
+    pub targets: Vec<GateTarget>,
+    pub tag: String,
+}
+
+impl Operation {
+    #[inline]
+    pub fn view(&self) -> CircuitInstruction<'_> {
+        CircuitInstruction { gate_type: self.gate_type, args: &self.args, targets: &self.targets, tag: &self.tag }
+    }
+}
+
+fn vec_pad_add_mul(target: &mut Vec<f64>, offset: &[f64], mul: u64) {
+    while target.len() < offset.len() {
+        target.push(0.0);
+    }
+    for k in 0..offset.len() {
+        target[k] += offset[k] * mul as f64;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Circuit {
+    /// Operations in the circuit, from earliest to latest.
+    pub operations: Vec<Operation>,
+    pub blocks: Vec<Circuit>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadCondition {
+    ReadUntilEndOfBlock,
+    ReadUntilEndOfFile,
+    ReadAsLittleAsPossible,
+}
+
+fn read_past_within_line_whitespace(c: &mut i32, source: &mut Source<'_>) {
+    while *c == b' ' as i32 || *c == b'\t' as i32 {
+        *c = source.read_char();
+    }
+}
+
+pub(crate) fn read_until_next_line_arg(c: &mut i32, source: &mut Source<'_>, space_required: bool) -> Result<bool, String> {
+    let is = |c: i32, b: u8| c == b as i32;
+    if is(*c, b'*') {
+        return Ok(true);
+    }
+    if space_required {
+        if !(is(*c, b' ') || is(*c, b'#') || is(*c, b'\t') || is(*c, b'\n') || is(*c, b'\r') || is(*c, b'{') || *c == EOF)
+        {
+            return Err("Targets must be separated by spacing.".to_string());
+        }
+    }
+    while is(*c, b' ') || is(*c, b'\t') || is(*c, b'\r') {
+        *c = source.read_char();
+    }
+    if is(*c, b'#') {
+        loop {
+            *c = source.read_char();
+            if is(*c, b'\n') || *c == EOF {
+                break;
+            }
+        }
+    }
+    Ok(!is(*c, b'\n') && !is(*c, b'{') && *c != EOF)
+}
+
+fn is_space(c: i32) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+pub(crate) fn read_past_dead_space_between_commands(c: &mut i32, source: &mut Source<'_>) {
+    loop {
+        while is_space(*c) {
+            *c = source.read_char();
+        }
+        if *c != b'#' as i32 {
+            break;
+        }
+        while *c != b'\n' as i32 && *c != EOF {
+            *c = source.read_char();
+        }
+    }
+}
+
+fn is_double_char(c: i32) -> bool {
+    (c >= b'0' as i32 && c <= b'9' as i32)
+        || c == b'.' as i32
+        || c == b'e' as i32
+        || c == b'E' as i32
+        || c == b'+' as i32
+        || c == b'-' as i32
+}
+
+fn read_normal_double(c: &mut i32, source: &mut Source<'_>) -> Result<f64, String> {
+    let mut buf = String::new();
+    while buf.len() < 63 && is_double_char(*c) {
+        buf.push(*c as u8 as char);
+        *c = source.read_char();
+    }
+    match buf.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(format!("Not a real number: {buf}")),
+    }
+}
+
+pub(crate) fn read_tag(c: &mut i32, name: &str, source: &mut Source<'_>) -> Result<String, String> {
+    let mut out: Vec<u8> = Vec::new();
+    if *c != b'[' as i32 {
+        return Ok(String::new());
+    }
+    *c = source.read_char();
+    while *c != b']' as i32 {
+        if *c == b'\r' as i32 || *c == b'\n' as i32 || *c == EOF {
+            return Err(format!("A tag wasn't closed with ']' before the end of the line, in a '{name}' instruction."));
+        } else if *c == b'\\' as i32 {
+            *c = source.read_char();
+            match *c as u8 {
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b'B' => out.push(b'\\'),
+                b'C' => out.push(b']'),
+                _ => return Err("Unrecognized escape sequence in a tag.".to_string()),
+            }
+        } else {
+            out.push(*c as u8);
+        }
+        *c = source.read_char();
+    }
+    *c = source.read_char();
+    String::from_utf8(out).map_err(|_| "A tag isn't UTF-8.".to_string())
+}
+
+pub(crate) fn read_parens_arguments(c: &mut i32, name: &str, source: &mut Source<'_>) -> Result<Vec<f64>, String> {
+    let mut out = Vec::new();
+    if *c != b'(' as i32 {
+        return Ok(out);
+    }
+    *c = source.read_char();
+    read_past_within_line_whitespace(c, source);
+    loop {
+        out.push(read_normal_double(c, source)?);
+        read_past_within_line_whitespace(c, source);
+        if *c != b',' as i32 {
+            break;
+        }
+        *c = source.read_char();
+        read_past_within_line_whitespace(c, source);
+    }
+    read_past_within_line_whitespace(c, source);
+    if *c != b')' as i32 {
+        return Err(format!("Parens arguments for '{name}' didn't end with a ')'."));
+    }
+    *c = source.read_char();
+    Ok(out)
+}
+
+fn is_name_char(c: i32) -> bool {
+    (c >= b'A' as i32 && c <= b'Z' as i32)
+        || (c >= b'a' as i32 && c <= b'z' as i32)
+        || (c >= b'0' as i32 && c <= b'9' as i32)
+        || c == b'_' as i32
+}
+
+fn read_gate_name<'d>(data: &'d GateDataMap, c: &mut i32, source: &mut Source<'_>) -> Result<&'d Gate, String> {
+    let mut name = String::new();
+    while is_name_char(*c) && name.len() < 32 {
+        name.push(*c as u8 as char);
+        *c = source.read_char();
+    }
+    // Note: in the name-too-long case, the full buffer name won't match any gate.
+    data.at(&name).ok_or_else(|| format!("Gate not found: '{name}'"))
+}
+
+fn read_uint63_t(c: &mut i32, source: &mut Source<'_>) -> Result<u64, String> {
+    let is_digit = |c: i32| c >= b'0' as i32 && c <= b'9' as i32;
+    if !is_digit(*c) {
+        return Err("Expected a digit.".to_string());
+    }
+    let mut result: u64 = 0;
+    while is_digit(*c) {
+        result = result
+            .checked_mul(10)
+            .and_then(|r| r.checked_add((*c - b'0' as i32) as u64))
+            .filter(|r| *r < 1u64 << 63)
+            .ok_or_else(|| "Number too large.".to_string())?;
+        *c = source.read_char();
+    }
+    Ok(result)
+}
+
+fn circuit_read_single_operation(
+    data: &GateDataMap,
+    circuit: &mut Circuit,
+    lead_char: i32,
+    source: &mut Source<'_>,
+) -> Result<(), String> {
+    let mut c = lead_char;
+    let gate = read_gate_name(data, &mut c, source)?;
+    let tag = read_tag(&mut c, gate.name, source)?;
+    let args = read_parens_arguments(&mut c, gate.name, source)?;
+    let mut targets = Vec::new();
+    if gate.flags & GATE_IS_BLOCK != 0 {
+        while read_until_next_line_arg(&mut c, source, true)? {
+            let q = read_uint63_t(&mut c, source)?;
+            targets.push(GateTarget { data: (q & 0xFFFF_FFFF) as u32 });
+            targets.push(GateTarget { data: (q >> 32) as u32 });
+        }
+        if c != b'{' as i32 {
+            return Err(format!("Missing '{{' at start of {} block.", gate.name));
+        }
+    } else {
+        let mut need_space = true;
+        while read_until_next_line_arg(&mut c, source, need_space)? {
+            let t = read_single_gate_target(&mut c, source)?;
+            targets.push(t);
+            need_space = !t.is_combiner();
+        }
+        if c == b'{' as i32 {
+            return Err("Unexpected '{'.".to_string());
+        }
+        CircuitInstruction::new(gate.id, &args, &targets, &tag).validate(data)?;
+    }
+    circuit.operations.push(Operation { gate_type: gate.id, args, targets, tag });
+    Ok(())
+}
+
+fn circuit_read_operations(
+    data: &GateDataMap,
+    circuit: &mut Circuit,
+    source: &mut Source<'_>,
+    read_condition: ReadCondition,
+    depth: usize,
+) -> Result<(), String> {
+    loop {
+        let mut c = source.read_char();
+        read_past_dead_space_between_commands(&mut c, source);
+        if c == EOF {
+            if read_condition == ReadCondition::ReadUntilEndOfBlock {
+                return Err("Unterminated block. Got a '{' without an eventual '}'.".to_string());
+            }
+            return Ok(());
+        }
+        if c == b'}' as i32 {
+            if read_condition != ReadCondition::ReadUntilEndOfBlock {
+                return Err("Uninitiated block. Got a '}' without a '{'.".to_string());
+            }
+            return Ok(());
+        }
+        circuit_read_single_operation(data, circuit, c, source)?;
+
+        let last = circuit.operations.len() - 1;
+        if circuit.operations[last].gate_type == GateType::REPEAT {
+            if circuit.operations[last].targets.len() != 2 {
+                return Err("Invalid instruction. Expected one repetition arg like `REPEAT 100 {`.".to_string());
+            }
+            let low = circuit.operations[last].targets[0].data;
+            let high = circuit.operations[last].targets[1].data;
+            let block_id = circuit.blocks.len() as u32;
+            if low == 0 && high == 0 {
+                return Err("Repeating 0 times is not supported.".to_string());
+            }
+            // Read block. (Stim recurses without a limit.)
+            if depth >= 1000 {
+                return Err("Blocks are nested too deeply.".to_string());
+            }
+            let mut block = Circuit::new();
+            circuit_read_operations(data, &mut block, source, ReadCondition::ReadUntilEndOfBlock, depth + 1)?;
+            circuit.blocks.push(block);
+            // Rewrite target data to reference the parsed block.
+            circuit.operations[last].targets = vec![
+                GateTarget { data: block_id },
+                GateTarget { data: low },
+                GateTarget { data: high },
+            ];
+        }
+
+        // Fuse operations.
+        circuit.try_fuse_last_two_ops(data);
+        if read_condition == ReadCondition::ReadAsLittleAsPossible {
+            return Ok(());
+        }
+    }
+}
+
+impl Circuit {
+    pub fn new() -> Circuit {
+        Circuit { operations: Vec::new(), blocks: Vec::new() }
+    }
+
+    /// The `Circuit(text)` constructor.
+    pub fn from_text(data: &GateDataMap, text: &str) -> Result<Circuit, String> {
+        let mut result = Circuit::new();
+        result.append_from_text(data, text)?;
+        Ok(result)
+    }
+
+    /// Stim's `append_from_file` with `stop_asap`: the next operation or block, or nothing at the end.
+    pub fn read_next(data: &GateDataMap, source: &mut Source<'_>) -> Result<Circuit, String> {
+        let mut result = Circuit::new();
+        circuit_read_operations(data, &mut result, source, ReadCondition::ReadAsLittleAsPossible, 0)?;
+        Ok(result)
+    }
+
+    pub fn append_from_text(&mut self, data: &GateDataMap, text: &str) -> Result<(), String> {
+        let mut source = Source::new(text.as_bytes());
+        circuit_read_operations(data, self, &mut source, ReadCondition::ReadUntilEndOfFile, 0)
+    }
+
+    fn try_fuse_last_two_ops(&mut self, data: &GateDataMap) {
+        let n = self.operations.len();
+        if n >= 2 && self.operations[n - 2].view().can_fuse(data, &self.operations[n - 1].view()) {
+            let mut next = self.operations.pop().unwrap();
+            self.operations[n - 2].targets.append(&mut next.targets);
+        }
+    }
+
+    pub fn safe_append(
+        &mut self,
+        data: &GateDataMap,
+        operation: CircuitInstruction<'_>,
+    ) -> Result<(), String> {
+        if data.get(operation.gate_type).flags & GATE_IS_BLOCK != 0 {
+            return Err("Can't append a block like a normal operation.".to_string());
+        }
+        operation.validate(data)?;
+        let n = self.operations.len();
+        if n > 0 && self.operations[n - 1].view().can_fuse(data, &operation) {
+            // Extend targets of last gate.
+            self.operations[n - 1].targets.extend_from_slice(operation.targets);
+        } else {
+            self.operations.push(Operation {
+                gate_type: operation.gate_type,
+                args: operation.args.to_vec(),
+                targets: operation.targets.to_vec(),
+                tag: operation.tag.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The circuit with its noise taken out. A heralded error becomes an `MPAD` of zeros, and a measurement loses
+    /// its flip probability.
+    pub fn without_noise(&self, data: &GateDataMap) -> Result<Circuit, String> {
+        let mut result = Circuit::new();
+        for op in self.operations.iter() {
+            let flags = data.get(op.gate_type).flags;
+            if flags & GATE_PRODUCES_RESULTS != 0 {
+                if op.gate_type == GateType::HERALDED_ERASE || op.gate_type == GateType::HERALDED_PAULI_CHANNEL_1 {
+                    result.operations.push(Operation {
+                        gate_type: GateType::MPAD,
+                        args: Vec::new(),
+                        targets: vec![GateTarget::qubit(0, false); op.targets.len()],
+                        tag: op.tag.clone(),
+                    });
+                } else {
+                    result.safe_append(data, CircuitInstruction::new(op.gate_type, &[], &op.targets, &op.tag))?;
+                }
+            } else if op.gate_type == GateType::REPEAT {
+                result.operations.push(Operation {
+                    gate_type: op.gate_type,
+                    args: op.args.clone(),
+                    targets: op.targets.clone(),
+                    tag: op.tag.clone(),
+                });
+            } else if flags & GATE_IS_NOISY == 0 {
+                result.safe_append(data, op.view())?;
+            }
+            // Instructions that are rewritten can become fusable.
+            result.try_fuse_last_two_ops(data);
+        }
+        for block in self.blocks.iter() {
+            result.blocks.push(block.without_noise(data)?);
+        }
+        Ok(result)
+    }
+
+    /// `append_repeat_block`.
+    pub fn append_repeat_block(&mut self, repeat_count: u64, body: Circuit, tag: &str) -> Result<(), String> {
+        if repeat_count == 0 {
+            return Err("Can't repeat 0 times.".to_string());
+        }
+        let targets = vec![
+            GateTarget { data: self.blocks.len() as u32 },
+            GateTarget { data: (repeat_count & 0xFFFF_FFFF) as u32 },
+            GateTarget { data: (repeat_count >> 32) as u32 },
+        ];
+        self.blocks.push(body);
+        self.operations.push(Operation { gate_type: GateType::REPEAT, args: Vec::new(), targets, tag: tag.to_string() });
+        Ok(())
+    }
+
+    /// Stim's `operator+=`: the other circuit's instructions after this one's, the two at the join fused if they can be.
+    pub fn append(&mut self, data: &GateDataMap, other: &Circuit) {
+        let block_offset = self.blocks.len() as u32;
+        let mut skip = 0;
+        let n = self.operations.len();
+        if n > 0 && !other.operations.is_empty() && self.operations[n - 1].view().can_fuse(data, &other.operations[0].view()) {
+            self.operations[n - 1].targets.extend_from_slice(&other.operations[0].targets);
+            skip = 1;
+        }
+        for block in other.blocks.iter() {
+            self.blocks.push(block.clone());
+        }
+        for op in other.operations.iter().skip(skip) {
+            let mut copy = op.clone();
+            if copy.gate_type == GateType::REPEAT {
+                copy.targets[0].data += block_offset;
+            }
+            self.operations.push(copy);
+        }
+    }
+
+    /// Stim's `c += c`: the instructions a second time, the two at the join fused if they can be. Both copies of a
+    /// repeat block name the one body. Stim 1.16.0 writes the fused target twice when the last instruction fuses with
+    /// an earlier first one; this adds it once.
+    pub fn append_self(&mut self, data: &GateDataMap) {
+        let n = self.operations.len();
+        if n == 0 {
+            return;
+        }
+        let copy: Vec<Operation> = self.operations.clone();
+        let mut skip = 0;
+        if copy[n - 1].view().can_fuse(data, &copy[0].view()) {
+            self.operations[n - 1].targets.extend_from_slice(&copy[0].targets);
+            skip = 1;
+        }
+        self.operations.extend(copy.into_iter().skip(skip));
+    }
+
+    /// Stim's `operator*`: the circuit run `repetitions` times.
+    pub fn repeated(&self, repetitions: u64) -> Result<Circuit, String> {
+        if repetitions == 0 {
+            return Ok(Circuit::new());
+        }
+        if repetitions == 1 {
+            return Ok(self.clone());
+        }
+        // If the entire circuit is a repeat block, just adjust its repeat count.
+        if self.operations.len() == 1 && self.operations[0].gate_type == GateType::REPEAT {
+            let old = self.operations[0].view().repeat_block_rep_count();
+            let new = old.checked_mul(repetitions).ok_or_else(|| "Fused repetition count is too large.".to_string())?;
+            let mut copy = Circuit::new();
+            copy.append_repeat_block(new, self.operations[0].view().repeat_block_body(self).clone(), "")?;
+            return Ok(copy);
+        }
+        let mut result = Circuit::new();
+        result.append_repeat_block(repetitions, self.clone(), "")?;
+        Ok(result)
+    }
+
+    /// `safe_append_reversed_targets`: the instruction with its targets in reverse order, or its pairs.
+    pub fn safe_append_reversed_targets(
+        &mut self,
+        data: &GateDataMap,
+        operation: CircuitInstruction<'_>,
+        reverse_in_pairs: bool,
+    ) -> Result<(), String> {
+        let n = operation.targets.len();
+        let mut targets = Vec::with_capacity(n);
+        if reverse_in_pairs {
+            if n % 2 != 0 {
+                return Err("targets.size() % 2 != 0".to_string());
+            }
+            let mut k = n;
+            while k > 0 {
+                k -= 2;
+                targets.push(operation.targets[k]);
+                targets.push(operation.targets[k + 1]);
+            }
+        } else {
+            for k in (0..n).rev() {
+                targets.push(operation.targets[k]);
+            }
+        }
+        self.safe_append(
+            data,
+            CircuitInstruction::new(operation.gate_type, operation.args, &targets, operation.tag),
+        )
+    }
+
+    pub fn safe_append_u(
+        &mut self,
+        data: &GateDataMap,
+        gate_name: &str,
+        targets: &[u32],
+        args: &[f64],
+    ) -> Result<(), String> {
+        let gate = data.at(gate_name).ok_or_else(|| format!("Gate not found: '{gate_name}'"))?;
+        let converted: Vec<GateTarget> = targets.iter().map(|&d| GateTarget { data: d }).collect();
+        self.safe_append(data, CircuitInstruction::new(gate.id, args, &converted, ""))
+    }
+
+    /// The same circuit without its noise, as a reference sample is taken from it: results lose their flip
+    /// probability and heralded errors become `MPAD 0`. Stim's result points into the circuit; this one is a copy.
+    pub fn aliased_noiseless_circuit(&self, data: &GateDataMap) -> Circuit {
+        let mut result = Circuit::new();
+        for op in self.operations.iter() {
+            let flags = data.get(op.gate_type).flags;
+            if flags & GATE_PRODUCES_RESULTS != 0 {
+                if op.gate_type == GateType::HERALDED_ERASE || op.gate_type == GateType::HERALDED_PAULI_CHANNEL_1 {
+                    // Replace heralded errors with fixed MPAD.
+                    let targets = vec![GateTarget { data: 0 }; op.targets.len()];
+                    result.operations.push(Operation {
+                        gate_type: GateType::MPAD,
+                        args: Vec::new(),
+                        targets,
+                        tag: op.tag.clone(),
+                    });
+                } else {
+                    // Drop result flip probability.
+                    let mut copy = op.clone();
+                    copy.args.clear();
+                    result.operations.push(copy);
+                }
+            } else if flags & GATE_IS_NOISY == 0 {
+                // Keep noiseless operations.
+                result.operations.push(op.clone());
+            }
+
+            // Because some operations are rewritten into others, and some become fusable due to
+            // arguments getting removed, just keep trying to fuse things.
+            result.try_fuse_last_two_ops(data);
+        }
+        for block in self.blocks.iter() {
+            result.blocks.push(block.aliased_noiseless_circuit(data));
+        }
+        result
+    }
+
+    pub fn clear(&mut self) {
+        self.operations.clear();
+        self.blocks.clear();
+    }
+
+    /// Stim's `str` (`print_circuit`).
+    pub fn str(&self, data: &GateDataMap) -> String {
+        let mut out = String::new();
+        self.print(data, &mut out, 0);
+        out
+    }
+
+    fn print(&self, data: &GateDataMap, out: &mut String, indentation: usize) {
+        let mut first = true;
+        for op in self.operations.iter() {
+            if !first {
+                out.push('\n');
+            }
+            first = false;
+            for _k in 0..indentation {
+                out.push(' ');
+            }
+            if op.gate_type == GateType::REPEAT {
+                out.push_str("REPEAT");
+                if !op.tag.is_empty() {
+                    out.push('[');
+                    write_tag_escaped_string_to(&op.tag, out);
+                    out.push(']');
+                }
+                out.push_str(&format!(" {} {{\n", op.view().repeat_block_rep_count()));
+                op.view().repeat_block_body(self).print(data, out, indentation + 4);
+                out.push('\n');
+                for _k in 0..indentation {
+                    out.push(' ');
+                }
+                out.push('}');
+                continue;
+            }
+            out.push_str(&op.view().str(data));
+        }
+    }
+
+    pub fn equals(&self, other: &Circuit) -> bool {
+        if self.operations.len() != other.operations.len() || self.blocks.len() != other.blocks.len() {
+            return false;
+        }
+        for k in 0..self.operations.len() {
+            let a = &self.operations[k];
+            let b = &other.operations[k];
+            if a.gate_type == GateType::REPEAT && b.gate_type == GateType::REPEAT {
+                if a.view().repeat_block_rep_count() != b.view().repeat_block_rep_count() {
+                    return false;
+                }
+                if !a.view().repeat_block_body(self).equals(b.view().repeat_block_body(other)) {
+                    return false;
+                }
+            } else if a != b {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `count_qubits`. Unlike `compute_stats`, it counts the 0 and 1 of an `MPAD` as qubits, as Stim's does.
+    pub fn count_qubits(&self) -> usize {
+        let mut result: u32 = 0;
+        for op in self.operations.iter() {
+            if op.gate_type == GateType::REPEAT {
+                result = result.max(op.view().repeat_block_body(self).count_qubits() as u32);
+                continue;
+            }
+            for t in op.view().targets.iter() {
+                if !t.is_measurement_record_target() && !t.is_sweep_bit_target() {
+                    result = result.max(t.qubit_value() + 1);
+                }
+            }
+        }
+        result as usize
+    }
+
+    /// `final_coord_shift`: the sum of every SHIFT_COORDS, repeat blocks multiplied out.
+    pub fn final_coord_shift(&self) -> Vec<f64> {
+        let mut shift: Vec<f64> = Vec::new();
+        for op in self.operations.iter() {
+            if op.gate_type == GateType::SHIFT_COORDS {
+                vec_pad_add_mul(&mut shift, &op.args, 1);
+            } else if op.gate_type == GateType::REPEAT {
+                let block = op.view().repeat_block_body(self).final_coord_shift();
+                vec_pad_add_mul(&mut shift, &block, op.view().repeat_block_rep_count());
+            }
+        }
+        shift
+    }
+
+    /// The coordinates of the detectors with these indices, which are in increasing order.
+    pub fn get_detector_coordinates(
+        &self,
+        data: &GateDataMap,
+        included: &[u64],
+    ) -> Result<BTreeMap<u64, Vec<f64>>, String> {
+        let mut out = BTreeMap::new();
+        let mut at = 0;
+        let mut next = 0u64;
+        self.detector_coordinates_helper(data, included, &mut at, &[], &mut next, &mut out);
+        if at < included.len() {
+            let n = self.compute_stats(data).num_detectors;
+            return Err(format!("Detector index {} is too big. The circuit has {n} detectors)", included[at]));
+        }
+        Ok(out)
+    }
+
+    pub fn coords_of_detector(&self, data: &GateDataMap, detector_index: u64) -> Result<Vec<f64>, String> {
+        let mut all = self.get_detector_coordinates(data, &[detector_index])?;
+        Ok(all.remove(&detector_index).unwrap_or_default())
+    }
+
+    fn detector_coordinates_helper(
+        &self,
+        data: &GateDataMap,
+        included: &[u64],
+        at: &mut usize,
+        initial_shift: &[f64],
+        next: &mut u64,
+        out: &mut BTreeMap<u64, Vec<f64>>,
+    ) {
+        if *at == included.len() {
+            return;
+        }
+        let mut shift: Vec<f64> = initial_shift.to_vec();
+        for op in self.operations.iter() {
+            if op.gate_type == GateType::SHIFT_COORDS {
+                vec_pad_add_mul(&mut shift, &op.args, 1);
+            } else if op.gate_type == GateType::REPEAT {
+                let view = op.view();
+                let block = view.repeat_block_body(self);
+                let block_shift = block.final_coord_shift();
+                let per = block.compute_stats(data).num_detectors;
+                let reps = view.repeat_block_rep_count();
+                let mut used = 0u64;
+                while used < reps {
+                    let skip = if per == 0 || *at == included.len() {
+                        reps - used
+                    } else {
+                        (reps - used).min((included[*at] - *next) / per)
+                    };
+                    used += skip;
+                    *next = next.wrapping_add(per.wrapping_mul(skip));
+                    vec_pad_add_mul(&mut shift, &block_shift, skip);
+                    if used < reps {
+                        block.detector_coordinates_helper(data, included, at, &shift, next, out);
+                        used += 1;
+                        vec_pad_add_mul(&mut shift, &block_shift, 1);
+                        if *at == included.len() {
+                            return;
+                        }
+                    }
+                }
+            } else if op.gate_type == GateType::DETECTOR {
+                if *next == included[*at] {
+                    let mut coords = Vec::new();
+                    for k in 0..op.args.len() {
+                        coords.push(if k < shift.len() { op.args[k] + shift[k] } else { op.args[k] });
+                    }
+                    out.insert(*next, coords);
+                    *at += 1;
+                    if *at == included.len() {
+                        return;
+                    }
+                }
+                *next += 1;
+            }
+        }
+    }
+
+    /// Where an instruction of this circuit is, for an error message.
+    pub fn describe_instruction_location(&self, data: &GateDataMap, offset: usize) -> String {
+        let op = self.operations[offset].view();
+        if op.gate_type == GateType::REPEAT {
+            format!("    at instruction #{} [which is a REPEAT {} block]", offset + 1, op.repeat_block_rep_count())
+        } else {
+            format!("    at instruction #{} [which is {}]", offset + 1, op.str(data))
+        }
+    }
+
+    /// Each qubit's last QUBIT_COORDS, shifted. Stim appends the coordinates when one instruction or block
+    /// names a qubit twice; here the last one wins, as its documentation says.
+    pub fn get_final_qubit_coords(&self) -> BTreeMap<u64, Vec<f64>> {
+        let mut shift: Vec<f64> = Vec::new();
+        let mut coords: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
+        self.final_qubit_coords_helper(1, &mut shift, &mut coords);
+        coords
+    }
+
+    fn final_qubit_coords_helper(&self, repetitions: u64, shift: &mut Vec<f64>, out: &mut BTreeMap<u64, Vec<f64>>) {
+        let initial_shift = shift.clone();
+        let mut found: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
+        for op in self.operations.iter() {
+            if op.gate_type == GateType::REPEAT {
+                let reps = op.view().repeat_block_rep_count();
+                op.view().repeat_block_body(self).final_qubit_coords_helper(reps, shift, &mut found);
+            } else if op.gate_type == GateType::SHIFT_COORDS {
+                vec_pad_add_mul(shift, &op.args, 1);
+            } else if op.gate_type == GateType::QUBIT_COORDS {
+                while shift.len() < op.args.len() {
+                    shift.push(0.0);
+                }
+                for t in op.targets.iter() {
+                    if t.is_qubit_target() {
+                        let mut v: Vec<f64> = Vec::new();
+                        for k in 0..op.args.len() {
+                            v.push(op.args[k] + shift[k]);
+                        }
+                        found.insert(t.qubit_value() as u64, v);
+                    }
+                }
+            }
+        }
+        // The later iterations are accounted for by the shift of one.
+        if repetitions > 1 && *shift != initial_shift {
+            let mut gain = shift.clone();
+            for k in 0..initial_shift.len() {
+                gain[k] -= initial_shift[k];
+            }
+            for v in found.values_mut() {
+                for k in 0..v.len() {
+                    v[k] += gain[k] * (repetitions - 1) as f64;
+                }
+            }
+            vec_pad_add_mul(shift, &gain, repetitions - 1);
+        }
+        for (q, v) in found {
+            out.insert(q, v);
+        }
+    }
+
+    pub fn compute_stats(&self, data: &GateDataMap) -> CircuitStats {
+        let mut total = CircuitStats::default();
+        for op in self.operations.iter() {
+            op.view().add_stats_to(data, &mut total, Some(self));
+        }
+        total
+    }
+
+    /// `for_each_operation`: the instructions in order, with repeat blocks unrolled.
+    pub fn for_each_operation<F: FnMut(CircuitInstruction<'_>)>(&self, callback: &mut F) {
+        for op in self.operations.iter() {
+            if op.gate_type == GateType::REPEAT {
+                let reps = op.view().repeat_block_rep_count();
+                let block = op.view().repeat_block_body(self);
+                for _k in 0..reps {
+                    block.for_each_operation(callback);
+                }
+            } else {
+                callback(op.view());
+            }
+        }
+    }
+
+    /// `for_each_operation_reverse`: the instructions in reverse order, with repeat blocks unrolled.
+    pub fn for_each_operation_reverse<F: FnMut(CircuitInstruction<'_>)>(&self, callback: &mut F) {
+        for op in self.operations.iter().rev() {
+            if op.gate_type == GateType::REPEAT {
+                let reps = op.view().repeat_block_rep_count();
+                let block = op.view().repeat_block_body(self);
+                for _k in 0..reps {
+                    block.for_each_operation_reverse(callback);
+                }
+            } else {
+                callback(op.view());
+            }
+        }
+    }
+}
+
+/// Joining, slicing, inserting and the queries, as `circuit.{h,cc}` and the Python methods on top of it have them.
+impl Circuit {
+    /// Stim's `from_file`.
+    pub fn from_file(data: &GateDataMap, path: &str) -> Result<Circuit, String> {
+        let text = std::fs::read_to_string(path).map_err(|_| format!("Failed to open '{path}'"))?;
+        Circuit::from_text(data, &text)
+    }
+
+    /// The text of the circuit and a line end, written to a file.
+    pub fn to_file(&self, data: &GateDataMap, path: &str) -> Result<(), String> {
+        let mut text = self.str(data);
+        text.push('\n');
+        std::fs::write(path, text.as_bytes()).map_err(|_| format!("Failed to open '{path}'"))
+    }
+
+    pub fn approx_equals(&self, other: &Circuit, atol: f64) -> bool {
+        if self.operations.len() != other.operations.len() || self.blocks.len() != other.blocks.len() {
+            return false;
+        }
+        for k in 0..self.operations.len() {
+            let a = self.operations[k].view();
+            let b = other.operations[k].view();
+            if a.gate_type == GateType::REPEAT && b.gate_type == GateType::REPEAT {
+                if a.repeat_block_rep_count() != b.repeat_block_rep_count() {
+                    return false;
+                }
+                if !a.repeat_block_body(self).approx_equals(b.repeat_block_body(other), atol) {
+                    return false;
+                }
+            } else if !a.approx_equals(&b, atol) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The sum of `count` over every instruction as executed, without unrolling.
+    pub fn flat_count_operations<F: Fn(CircuitInstruction<'_>) -> u64>(&self, count: &F) -> u64 {
+        let mut n: u64 = 0;
+        for op in self.operations.iter() {
+            if op.gate_type == GateType::REPEAT {
+                let sub = op.view().repeat_block_body(self).flat_count_operations(count);
+                n = n.saturating_add(sub.saturating_mul(op.view().repeat_block_rep_count()));
+            } else {
+                n = n.saturating_add(count(op.view()));
+            }
+        }
+        n
+    }
+
+    pub fn count_measurements(&self, data: &GateDataMap) -> u64 {
+        self.compute_stats(data).num_measurements
+    }
+
+    pub fn count_detectors(&self, data: &GateDataMap) -> u64 {
+        self.compute_stats(data).num_detectors
+    }
+
+    pub fn count_observables(&self, data: &GateDataMap) -> u64 {
+        self.compute_stats(data).num_observables
+    }
+
+    pub fn count_ticks(&self, data: &GateDataMap) -> u64 {
+        self.compute_stats(data).num_ticks
+    }
+
+    pub fn count_sweep_bits(&self, data: &GateDataMap) -> usize {
+        self.compute_stats(data).num_sweep_bits as usize
+    }
+
+    pub fn max_lookback(&self, data: &GateDataMap) -> usize {
+        self.compute_stats(data).max_lookback as usize
+    }
+
+    /// Joins the instructions at `index` and `index + 1` if they can be one.
+    pub fn try_fuse_after(&mut self, data: &GateDataMap, index: usize) {
+        if index + 1 >= self.operations.len() {
+            return;
+        }
+        if self.operations[index].view().can_fuse(data, &self.operations[index + 1].view()) {
+            let mut next = self.operations.remove(index + 1);
+            self.operations[index].targets.append(&mut next.targets);
+        }
+    }
+
+    pub fn safe_insert(
+        &mut self,
+        data: &GateDataMap,
+        index: usize,
+        instruction: CircuitInstruction<'_>,
+    ) -> Result<(), String> {
+        if index > self.operations.len() {
+            return Err("index > operations.size()".to_string());
+        }
+        if data.get(instruction.gate_type).flags & GATE_IS_BLOCK != 0 {
+            return Err("Can't insert a block like a normal operation.".to_string());
+        }
+        instruction.validate(data)?;
+        self.operations.insert(index, Operation {
+            gate_type: instruction.gate_type,
+            args: instruction.args.to_vec(),
+            targets: instruction.targets.to_vec(),
+            tag: instruction.tag.to_string(),
+        });
+        // Fuse at boundaries.
+        self.try_fuse_after(data, index);
+        if index > 0 {
+            self.try_fuse_after(data, index - 1);
+        }
+        Ok(())
+    }
+
+    /// Stim's `safe_insert(index, circuit)`.
+    pub fn safe_insert_circuit(&mut self, data: &GateDataMap, index: usize, circuit: &Circuit) -> Result<(), String> {
+        if index > self.operations.len() {
+            return Err("index > operations.size()".to_string());
+        }
+        for (k, op) in circuit.operations.iter().enumerate() {
+            let mut copy = op.clone();
+            if copy.gate_type == GateType::REPEAT {
+                let body = op.view().repeat_block_body(circuit).clone();
+                copy.targets[0].data = self.blocks.len() as u32;
+                self.blocks.push(body);
+            }
+            self.operations.insert(index + k, copy);
+        }
+        // Fuse at boundaries.
+        if !circuit.operations.is_empty() {
+            self.try_fuse_after(data, index + circuit.operations.len() - 1);
+            if index > 0 {
+                self.try_fuse_after(data, index - 1);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn safe_insert_repeat_block(
+        &mut self,
+        index: usize,
+        repeat_count: u64,
+        block: &Circuit,
+        tag: &str,
+    ) -> Result<(), String> {
+        if repeat_count == 0 {
+            return Err("Can't repeat 0 times.".to_string());
+        }
+        if index > self.operations.len() {
+            return Err("index > operations.size()".to_string());
+        }
+        let targets = vec![
+            GateTarget { data: self.blocks.len() as u32 },
+            GateTarget { data: (repeat_count & 0xFFFF_FFFF) as u32 },
+            GateTarget { data: (repeat_count >> 32) as u32 },
+        ];
+        self.blocks.push(block.clone());
+        self.operations.insert(
+            index,
+            Operation { gate_type: GateType::REPEAT, args: Vec::new(), targets, tag: tag.to_string() },
+        );
+        Ok(())
+    }
+
+    /// `Circuit.pop` of Stim's Python: takes out the instruction at `index`, counted from the end if negative, and
+    /// gives it back as a circuit of that one instruction. Nothing is fused where it was.
+    pub fn pop(&mut self, index: i64) -> Result<Circuit, String> {
+        let n = self.operations.len() as i64;
+        if index < -n || index >= n {
+            return Err(format!("not -len(circuit) < index={index} < len(circuit)={n}"));
+        }
+        let at = if index < 0 { index + n } else { index };
+        let result = self.py_get_slice(at, 1, 1);
+        self.operations.remove(at as usize);
+        Ok(result)
+    }
+
+    /// The instructions `start`, `start + step`, ..., `slice_length` of them: Python's `circuit[a:b:c]` once the
+    /// bounds are resolved.
+    pub fn py_get_slice(&self, start: i64, step: i64, slice_length: i64) -> Circuit {
+        let mut result = Circuit::new();
+        for k in 0..slice_length {
+            let op = &self.operations[(start + step * k) as usize];
+            let mut copy = op.clone();
+            if copy.gate_type == GateType::REPEAT {
+                copy.targets[0].data = result.blocks.len() as u32;
+                result.blocks.push(op.view().repeat_block_body(self).clone());
+            }
+            result.operations.push(copy);
+        }
+        result
+    }
+
+    pub fn without_tags(&self, data: &GateDataMap) -> Result<Circuit, String> {
+        let mut result = Circuit::new();
+        for op in self.operations.iter() {
+            if op.gate_type == GateType::REPEAT {
+                let body = op.view().repeat_block_body(self).without_tags(data)?;
+                result.append_repeat_block(op.view().repeat_block_rep_count(), body, "")?;
+            } else {
+                result.safe_append(data, CircuitInstruction::new(op.gate_type, &op.args, &op.targets, ""))?;
+            }
+        }
+        Ok(result)
+    }
+
+    /// The circuit with every block unrolled and every `SHIFT_COORDS` added into the coordinates it moves.
+    pub fn flattened(&self, data: &GateDataMap) -> Result<Circuit, String> {
+        let mut result = Circuit::new();
+        let mut shift: Vec<f64> = Vec::new();
+        self.flattened_helper(data, &mut shift, &mut result)?;
+        Ok(result)
+    }
+
+    fn flattened_helper(&self, data: &GateDataMap, shift: &mut Vec<f64>, out: &mut Circuit) -> Result<(), String> {
+        for op in self.operations.iter() {
+            if op.gate_type == GateType::SHIFT_COORDS {
+                vec_pad_add_mul(shift, &op.args, 1);
+            } else if op.gate_type == GateType::REPEAT {
+                let block = op.view().repeat_block_body(self);
+                // A block of nothing adds nothing however often it runs.
+                if block.operations.is_empty() {
+                    continue;
+                }
+                for _k in 0..op.view().repeat_block_rep_count() {
+                    block.flattened_helper(data, shift, out)?;
+                }
+            } else {
+                let mut args = op.args.clone();
+                if op.gate_type == GateType::QUBIT_COORDS || op.gate_type == GateType::DETECTOR {
+                    for k in 0..args.len().min(shift.len()) {
+                        args[k] += shift[k];
+                    }
+                }
+                out.safe_append(data, CircuitInstruction::new(op.gate_type, &args, &op.targets, &op.tag))?;
+            }
+        }
+        Ok(())
+    }
+}

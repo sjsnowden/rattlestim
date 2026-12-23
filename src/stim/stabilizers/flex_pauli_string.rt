@@ -1,0 +1,382 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/flex_pauli_string.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `flex_pauli_string.{h,cc}`: a Pauli string that may also carry an imaginary phase. It backs Python's
+//! `stim.PauliString`, and the parsing of flows.
+//!
+//! Stim passes phases as `std::complex<float>` and throws on one outside {1, -1, i, -i}. Here they are `Phase`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::gate_target::{GateTarget, TARGET_PAULI_X_BIT, TARGET_PAULI_Z_BIT};
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::pauli_string_ref::pauli_char;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    One,
+    MinusOne,
+    I,
+    MinusI,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlexPauliString<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub value: PauliString<L>,
+    pub imag: bool,
+}
+
+impl<const L: usize> FlexPauliString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(num_qubits: usize) -> FlexPauliString<L> {
+        FlexPauliString { value: PauliString::new(num_qubits), imag: false }
+    }
+
+    pub fn from_string(value: PauliString<L>, imag: bool) -> FlexPauliString<L> {
+        FlexPauliString { value, imag }
+    }
+
+    /// `operator+=`: the tensor product.
+    pub fn concat_assign(&mut self, rhs: &FlexPauliString<L>) {
+        let n = self.value.num_qubits;
+        self.value.ensure_num_qubits(n + rhs.value.num_qubits, 1.1);
+        for k in 0..rhs.value.num_qubits {
+            self.value.xs.set(k + n, rhs.value.xs.get(k));
+            self.value.zs.set(k + n, rhs.value.zs.get(k));
+        }
+        self.scale_assign(rhs.get_phase());
+    }
+
+    /// `operator*=(size_t)`: the string repeated, with the phase raised to the power.
+    pub fn repeat_assign(&mut self, power: usize) {
+        match power & 3 {
+            0 => {
+                self.imag = false;
+                self.value.sign = false;
+            }
+            1 => {}
+            2 => {
+                self.value.sign = self.imag;
+                self.imag = false;
+            }
+            _ => self.value.sign ^= self.imag,
+        }
+
+        let n = self.value.num_qubits;
+        let mut result = PauliString::new(n * power);
+        result.sign = self.value.sign;
+        for k in 0..n * power {
+            result.xs.set(k, self.value.xs.get(k % n));
+            result.zs.set(k, self.value.zs.get(k % n));
+        }
+        self.value = result;
+    }
+
+    /// `operator*=(std::complex<float>)`.
+    pub fn scale_assign(&mut self, scale: Phase) {
+        match scale {
+            Phase::MinusOne => self.value.sign ^= true,
+            Phase::I => {
+                self.value.sign ^= self.imag;
+                self.imag ^= true;
+            }
+            Phase::MinusI => {
+                self.imag ^= true;
+                self.value.sign ^= self.imag;
+            }
+            Phase::One => {}
+        }
+    }
+
+    /// `operator/=`.
+    pub fn divide_assign(&mut self, divisor: Phase) {
+        match divisor {
+            Phase::One => {}
+            Phase::MinusOne => self.scale_assign(Phase::MinusOne),
+            Phase::I => self.scale_assign(Phase::MinusI),
+            Phase::MinusI => self.scale_assign(Phase::I),
+        }
+    }
+
+    pub fn get_phase(&self) -> Phase {
+        match (self.imag, self.value.sign) {
+            (false, false) => Phase::One,
+            (false, true) => Phase::MinusOne,
+            (true, false) => Phase::I,
+            (true, true) => Phase::MinusI,
+        }
+    }
+
+    pub fn equals(&self, other: &FlexPauliString<L>) -> bool {
+        self.value.equals(&other.value) && self.imag == other.imag
+    }
+
+    /// `operator*=`: the product of two strings, the shorter one padded with identities.
+    pub fn mul_assign(&mut self, rhs: &FlexPauliString<L>) {
+        self.value.ensure_num_qubits(rhs.value.num_qubits, 1.1);
+        if rhs.value.num_qubits < self.value.num_qubits {
+            let mut copy = rhs.clone();
+            copy.value.ensure_num_qubits(self.value.num_qubits, 1.0);
+            self.mul_assign(&copy);
+            return;
+        }
+
+        let log_i = self.value.ref_mut().inplace_right_mul_returning_log_i_scalar(rhs.value.view());
+        if log_i & 2 != 0 {
+            self.value.sign ^= true;
+        }
+        if log_i & 1 != 0 {
+            self.scale_assign(Phase::I);
+        }
+        if rhs.imag {
+            self.scale_assign(Phase::I);
+        }
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::new();
+        out.push(if self.value.sign { '-' } else { '+' });
+        if self.imag {
+            out.push('i');
+        }
+        for k in 0..self.value.num_qubits {
+            out.push(pauli_char(self.value.xs.get(k), self.value.zs.get(k)));
+        }
+        out
+    }
+
+    /// Reads a dense (`-iXYZ_`) or sparse (`X0*Z5`) Pauli string.
+    pub fn from_text(text: &str) -> Result<FlexPauliString<L>, String> {
+        let mut text = text.as_bytes();
+        let mut negated = false;
+        let mut imaginary = false;
+        if !text.is_empty() && text[0] == b'-' {
+            negated = true;
+            text = &text[1..];
+        } else if !text.is_empty() && text[0] == b'+' {
+            text = &text[1..];
+        }
+        if !text.is_empty() && text[0] == b'i' {
+            imaginary = true;
+            text = &text[1..];
+        }
+        let bad = || "Not a valid Pauli string shorthand".to_string();
+
+        let sparse_size = sparse_size_of(text)?;
+        let num_qubits = if sparse_size > 0 { sparse_size } else { text.len() };
+        let mut result = FlexPauliString::new(num_qubits);
+        result.imag = imaginary;
+        result.value.sign = negated;
+        if sparse_size > 0 {
+            parse_sparse_pauli_string(text, &mut result).map_err(|_| bad())?;
+        } else {
+            for k in 0..text.len() {
+                match text[k] {
+                    b'I' | b'_' => {}
+                    b'x' | b'X' => result.value.xs.set(k, true),
+                    b'y' | b'Y' => {
+                        result.value.xs.set(k, true);
+                        result.value.zs.set(k, true);
+                    }
+                    b'z' | b'Z' => result.value.zs.set(k, true),
+                    _ => return Err(bad()),
+                }
+            }
+        }
+
+        Ok(result)
+    }
+}
+
+/// The largest qubit index of a sparse shorthand plus one, or 0 for a dense string. Stim has no bound on the
+/// index; one past 2^24, the largest qubit of a circuit, is refused here, where Stim would try to allocate it.
+fn sparse_size_of(text: &[u8]) -> Result<usize, String> {
+    let mut cur_index = 0u64;
+    let mut num_qubits = 0u64;
+    let mut has_cur_index = false;
+    for k in 0..text.len() + 1 {
+        let c = if k < text.len() { text[k] } else { 0 };
+        if c.is_ascii_digit() {
+            has_cur_index = true;
+            cur_index = cur_index.saturating_mul(10).saturating_add((c - b'0') as u64);
+        } else if has_cur_index {
+            if cur_index >= 1 << 24 {
+                return Err("qubit index is too large".to_string());
+            }
+            num_qubits = num_qubits.max(cur_index + 1);
+            cur_index = 0;
+            has_cur_index = false;
+        }
+    }
+    Ok(num_qubits as usize)
+}
+
+fn parse_sparse_pauli_string<const L: usize>(text: &[u8], out: &mut FlexPauliString<L>) -> Result<(), ()>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut cur_index = 0u64;
+    let mut has_cur_index = false;
+    let mut cur_pauli = 0u8;
+    for k in 0..text.len() + 1 {
+        let c = if k < text.len() { text[k] } else { b'*' };
+        match c {
+            b'*' => {
+                if cur_pauli == 0 || !has_cur_index || cur_index > out.value.num_qubits as u64 {
+                    return Err(());
+                }
+                if cur_pauli != b'I' {
+                    let mut data = cur_index as u32;
+                    if cur_pauli == b'X' || cur_pauli == b'Y' {
+                        data |= TARGET_PAULI_X_BIT;
+                    }
+                    if cur_pauli == b'Z' || cur_pauli == b'Y' {
+                        data |= TARGET_PAULI_Z_BIT;
+                    }
+                    out.value.right_mul_pauli(GateTarget { data }, &mut out.imag).map_err(|_| ())?;
+                }
+                has_cur_index = false;
+                cur_pauli = 0;
+                cur_index = 0;
+            }
+            b'I' | b'x' | b'X' | b'y' | b'Y' | b'z' | b'Z' => {
+                if cur_pauli != 0 {
+                    return Err(());
+                }
+                cur_pauli = c.to_ascii_uppercase();
+            }
+            b'0'..=b'9' => {
+                if cur_pauli == 0 {
+                    return Err(());
+                }
+                has_cur_index = true;
+                cur_index = cur_index.saturating_mul(10).saturating_add((c - b'0') as u64);
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+/// The rest of what Stim's `stim.PauliString` offers.
+impl<const L: usize> FlexPauliString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    /// The deprecated `extended_product` of Stim's Python: the phase 1, and the product with its own phase.
+    pub fn extended_product(&self, other: &FlexPauliString<L>) -> (Phase, FlexPauliString<L>) {
+        let mut product = self.clone();
+        product.mul_assign(other);
+        (Phase::One, product)
+    }
+
+    /// The matrix of the string, rows of `(real, imaginary)`. With `little_endian` the first qubit is the least
+    /// significant bit of an index.
+    pub fn to_unitary_matrix(&self, little_endian: bool) -> Result<Vec<Vec<(f32, f32)>>, String> {
+        let n = self.value.num_qubits;
+        if n >= 32 {
+            return Err("Too many qubits.".to_string());
+        }
+        let bit = |q: usize| 1usize << if little_endian { q } else { n - 1 - q };
+        let mut out = vec![vec![(0.0f32, 0.0f32); 1 << n]; 1 << n];
+        for col in 0..(1usize << n) {
+            let mut row = col;
+            // Powers of i.
+            let mut turns: u32 = if self.value.sign { 2 } else { 0 };
+            turns += if self.imag { 1 } else { 0 };
+            for q in 0..n {
+                let (x, z) = (self.value.xs.get(q), self.value.zs.get(q));
+                let one = col & bit(q) != 0;
+                if x {
+                    row ^= bit(q);
+                }
+                // Z gives -1 on |1>; Y = iXZ.
+                if z && one {
+                    turns += 2;
+                }
+                if x && z {
+                    turns += 1;
+                }
+            }
+            out[row][col] = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][(turns % 4) as usize];
+        }
+        Ok(out)
+    }
+
+    /// The Pauli string with this matrix, as `flex_pauli_string_from_unitary_matrix` of `pauli_string.pybind.cc` has
+    /// it. The global phase is 1, -1, i or -i, or with `unsigned` any of modulus 1, and is then left out.
+    pub fn from_unitary_matrix(
+        matrix: &[Vec<(f32, f32)>],
+        little_endian: bool,
+        unsigned: bool,
+    ) -> Result<FlexPauliString<L>, String> {
+        let not = |why: &str| format!("The given unitary matrix isn't a Pauli string matrix. {why}");
+        let close = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1) < 1e-2;
+        let mut unphase: Option<(f32, f32)> = None;
+        let mut x = 0u64;
+        let mut n = 0usize;
+        let mut phases: Vec<u8> = Vec::new();
+        for row in matrix {
+            let mut entry: Option<(usize, u8)> = None;
+            for (k, &cell) in row.iter().enumerate() {
+                if cell.0.hypot(cell.1) < 1e-2 {
+                    continue;
+                }
+                let u = *unphase.get_or_insert(if unsigned { (cell.0, -cell.1) } else { (1.0, 0.0) });
+                let c = (cell.0 * u.0 - cell.1 * u.1, cell.0 * u.1 + cell.1 * u.0);
+                let phase = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+                    .iter()
+                    .position(|&v| close(c, v))
+                    .ok_or_else(|| not("It has values besides 0, 1, -1, 1j, and -1j."))?;
+                if entry.is_some() {
+                    return Err(not("It has two non-zero entries in the same row."));
+                }
+                entry = Some((k, phase as u8));
+            }
+            let (column, phase) = entry.ok_or_else(|| not("It has a row with no non-zero entries."))?;
+            let flipped = column as u64 ^ phases.len() as u64;
+            phases.push(phase);
+            if phases.len() == 1 {
+                x = flipped;
+                n = row.len();
+            } else if x != flipped {
+                return Err(not("Rows disagree about which qubits are flipped."));
+            } else if n != row.len() {
+                return Err(not("Rows have different lengths."));
+            }
+        }
+        if phases.len() != n {
+            return Err(not("It isn't square."));
+        }
+        if n == 0 || n & (n - 1) != 0 {
+            return Err(not("Its height isn't a power of 2."));
+        }
+        let q = n.trailing_zeros() as usize;
+        let mut z = 0u64;
+        let mut p = n >> 1;
+        while p > 0 {
+            z <<= 1;
+            z |= ((phases[p].wrapping_sub(phases[0]) & 2) != 0) as u64;
+            p >>= 1;
+        }
+        for k in 0..n {
+            let flip = if (k as u64 & z).count_ones() & 1 != 0 { 2 } else { 0 };
+            if (phases[0] + flip) & 3 != phases[k] {
+                return Err(not("It doesn't have consistent phase flips."));
+            }
+        }
+        let leftover = phases[0] as u32 + (x & z).count_ones();
+        let mut result = FlexPauliString { value: PauliString::new(q), imag: !unsigned && leftover & 1 != 0 };
+        result.value.sign = !unsigned && leftover & 2 != 0;
+        for k in 0..q {
+            let bit = if little_endian { k } else { q - 1 - k };
+            result.value.xs.set(k, x >> bit & 1 != 0);
+            result.value.zs.set(k, z >> bit & 1 != 0);
+        }
+        Ok(result)
+    }
+}

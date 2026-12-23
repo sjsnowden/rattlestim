@@ -1,0 +1,133 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod Flipping ⦃this_target : ThisTarget⦄ where
+
+-- The loops that flip the reference sample into each shot: `transposed_vs_ref` before, `write_table_data` after.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, [], bit_xor, drop, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+use Rattle.speedups.crate.needs as needs
+from Rattle.speedups.crate.proofs.Blocks use Wide
+from Rattle.speedups.crate.proofs.Facts use one_more
+from Rattle.speedups.crate.proofs.Shots use Flipped, flipped, lane_flipped
+from Rattle.speedups.crate.proofs.Transposed use each_wide
+from Rattle.speedups.crate.proofs.Turning use below_quotient, lane_digits
+from Rattle.speedups.specs use FlippedTurns, HasRow, Turns, Width, Word, cell, flip_reference, lane, row, steps, turned, with_row, xored
+from Rattle.speedups.types use memory-SimdBits, memory-SimdBitTable
+from native.List use length-append, length-drop, length-take
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Flipping : memory-SimdBits → (count : ℕ) → (initial now : memory-SimdBitTable) → Type 0
+Flipping reference count initial now =
+  (now ≡ steps (flip_reference reference) count initial)
+    × (0 < count → length reference.words ≤ initial.num_simd_words_minor)
+    × ((r : ℕ) → r < count → HasRow initial r)
+
+pub one_shot : (reference : memory-SimdBits) (count next : ℕ) (initial now after : memory-SimdBitTable) (old new : List Word)
+    → next ≡ count + 1 → Flipping reference count initial now → HasRow now count → old ≡ row now count
+    → after ≡ with_row now count new → length reference.words ≤ length old
+    → new ≡ xored (take (length reference.words) old) reference.words ++ drop (length reference.words) old
+    → Flipping reference next initial after
+one_shot reference count next initial now after old new next_is (is, fits, inside) here old_is after_is wide new_is =
+  subst (λ next. Flipping reference next initial after) (sym next_is)
+    ( after_is
+      ∙ ap (with_row now count) (new_is ∙ ap (λ old. xored (take (length reference.words) old) reference.words
+          ++ drop (length reference.words) old) old_is)
+      ∙ ap (flip_reference reference count) is
+      ∙ sym (one_more (flip_reference reference) count initial)
+    , (λ _. omega only (wide, long, so_far.minor))
+    , λ r below. go r (omega only below))
+  where
+    M : ℕ
+    M = now.num_simd_words_minor
+    so_far : Flipped reference.words count initial now
+    so_far = subst (Flipped reference.words count initial) (sym is) (flipped reference count initial fits inside)
+    long : length old ≤ now.num_simd_words_minor
+    long = 
+      let ahead : (count + 1) * M ≡ count * M + M = omega in
+      omega only (ap length old_is, ahead, length-drop (count * M) (take ((count + 1) * M) now.«data».words),
+        length-take ((count + 1) * M) now.«data».words)
+    go : (r : ℕ) → (r < count) ⊎ (r ≡ count) → HasRow initial r
+    go r (inl less) = inside r less
+    go r (inr same) = 
+      omega only
+        ( here
+        , ap (λ m. (count + 1) * m) so_far.minor
+        , ap (λ r. (r + 1) * initial.num_simd_words_minor) same
+        , so_far.size
+        )
+
+-- The row that the loop's body leaves, from what its borrows say.
+pub row_after : (n : ℕ) (reference old part part_old part_new new : List Word) → n ≡ length reference → n ≤ length old
+    → part ≡ reference → part_old ≡ take n old → new ≡ part_new ++ drop n old
+    → (length part_old ≤ length part → part_new ≡ xored part_old part)
+    → new ≡ xored (take (length reference) old) reference ++ drop (length reference) old
+row_after n reference old part part_old part_new new n_is fits part_is old_is new_is flips =
+  new_is
+  ∙ (λ t. (flips small ∙ (λ t. xored (old_is t) (part_is t))) t ++ drop n old)
+  ∙ ap (λ n. xored (take n old) reference ++ drop n old) n_is
+  where
+    small : length part_old ≤ length part
+    small = omega only (ap length old_is, length-take n old, ap length part_is, n_is, fits)
+
+-- What the loop leaves, from what was transposed.
+pub all_shots : (L count upto shots : ℕ) → Width L → (reference : memory-SimdBits) (table initial after : memory-SimdBitTable)
+    → Turns L count table initial → Flipping reference shots initial after
+    → Wide L initial.«data».words → Wide L reference.words
+    → upto ≤ count → upto ≤ table.num_simd_words_major * L
+    → FlippedTurns L upto shots reference table after
+all_shots L count upto shots width reference table initial after (_, minor, size, cells) (is, fits, inside)
+    wide_initial wide_reference few small =
+  (so_far.minor ∙ minor, here, lanes)
+  where
+    M : ℕ
+    M = table.num_simd_words_major
+    so_far : Flipped reference.words shots initial after
+    so_far = subst (Flipped reference.words shots initial) (sym is) (flipped reference shots initial fits inside)
+    here : (s : ℕ) → s < shots → HasRow after s
+    here s below = omega only (inside s below, ap (λ m. (s + 1) * m) so_far.minor, so_far.size)
+    lanes : (s u : ℕ) → s < shots → u < upto
+        → cell L M after.«data».words s u
+          ≡ bit_xor (turned L table.num_simd_words_minor table.«data».words s u) (lane L reference.words u)
+    lanes s u below in_u =
+      ap (λ m. cell L m after.«data».words s u) (sym minor)
+      ∙ lane_flipped L width reference shots initial after so_far wide_initial wide_reference s u below (inside s below)
+          (omega only (low, minor))
+      ∙ ap (λ m. bit_xor (cell L m initial.«data».words s u) (lane L reference.words u)) minor
+      ∙ ap (λ x. bit_xor x (lane L reference.words u)) (cells s u in_s (omega only (in_u, few)))
+      where
+        low : u / L < M
+        low = below_quotient (u / L) u L M (omega only (lane_digits L width u).0) (omega only (in_u, small))
+        in_s : s < table.num_simd_words_minor * (64 * L)
+        in_s =
+          let next : (s + 1) * M ≡ s * M + M = omega in
+          below_quotient s (s * M) M (table.num_simd_words_minor * (64 * L)) omega
+            (omega only (next, low, inside s below, ap (λ m. (s + 1) * m) minor, size))
+
+pub old-transposed_vs_ref-loop-s-preserved {𝓁} : needs.old-transposed_vs_ref-loop-s-preserved-goal {𝓁}
+old-transposed_vs_ref-loop-s-preserved generics known =
+  one_shot known.args.reference_sample.now known.loop-s.s _ known.transposed-result.result known.loop-s.result
+    known.borrow-row_mut.new known.row_mut.result.old known.row_mut.result.new
+    (mod-eq_of_lt (omega only (known.loop-s-test.is, known.ranges.num_samples_raw)))
+    known.loop-s.invariant known.row_mut.ensures.inside known.row_mut.ensures.row known.row_mut.ensures.rest
+    (omega only (known.num_simd_words.ensures.value, known.checked_subslice.ensures.fits))
+    (row_after known.num_simd_words.result known.args.reference_sample.now.words known.row_mut.result.old
+      known.deref.result.now known.checked_subslice.result.old known.borrow-2.new known.row_mut.result.new
+      known.num_simd_words.ensures.value known.checked_subslice.ensures.fits known.deref.ensures.value
+      known.checked_subslice.ensures.picks.0
+      (grind only (known.end-value-2, known.checked_subslice.ensures.picks.1, known.end-value))
+      known.xor_assign.ensures.value)
+
+pub old-transposed_vs_ref-returns {𝓁} : needs.old-transposed_vs_ref-returns-goal {𝓁}
+old-transposed_vs_ref-returns generics known width =
+  all_shots generics.L (known.args.table.now.num_simd_words_major * generics.L) _ known.args.num_samples_raw width
+    known.args.reference_sample.now known.args.table.now known.transposed-result.result known.loop-s.result
+    (known.transposed-result.ensures.value width)
+    (subst (λ count. Flipping known.args.reference_sample.now count known.transposed-result.result known.loop-s.result)
+      (omega only (known.loop-s.is-between, known.loop-s-test.is)) known.loop-s.invariant)
+    (each_wide _ known.transposed-result.range-data-words-facts.1)
+    (each_wide _ known.ranges.reference_sample-words-facts.1)
+    omega omega

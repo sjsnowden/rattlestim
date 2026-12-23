@@ -1,0 +1,43 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+-- Sizes and blank tables.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Shapes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, [], bit_and, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+use Rattle.speedups.crate.needs as needs
+from Rattle.speedups.specs use Width, words_for
+from native.Bits use bit_and-bit_not-two-pow-sub-one, bit_not
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+rounded_up : (w k size bits : ℕ) → size ≡ 2 ^ k → bits + (size - 1) < 2 ^ w
+    → bit_and (bits + (size - 1)) (2 ^ w - 1 - (size - 1)) ≡ (bits + (size - 1)) / size * size
+unfolding bit_not
+rounded_up w k size bits is fits =
+  subst (λ size. bits + (size - 1) < 2 ^ w
+      → bit_and (bits + (size - 1)) (2 ^ w - 1 - (size - 1)) ≡ (bits + (size - 1)) / size * size) (sym is)
+    (λ fits.
+      let small : (2 ^ k - 1) % 2 ^ w ≡ 2 ^ k - 1 = mod-eq_of_lt (omega only fits) in
+      ap (λ n. bit_and (bits + (2 ^ k - 1)) (2 ^ w - 1 - n)) (sym small)
+      ∙ bit_and-bit_not-two-pow-sub-one w k (bits + (2 ^ k - 1)) fits) fits
+
+pub memory-min_bits_to_num_bits_padded-returns {𝓁} : needs.memory-min_bits_to_num_bits_padded-returns-goal {𝓁}
+memory-min_bits_to_num_bits_padded-returns generics known width =
+  subst (λ space. bits + (size - 1) < space
+      → bit_and (bits + (size - 1)) (space - 1 - (size - 1)) ≡ (bits + (size - 1)) / size * size)
+    (sym known.wide_words.address_space)
+    (λ fits. elim width [
+      | inl is ↦ rounded_up 64 6 size bits (omega only is) fits
+      | inr (inl is) ↦ rounded_up 64 7 size bits (omega only is) fits
+      | inr (inr is) ↦ rounded_up 64 8 size bits (omega only is) fits
+    ])
+    known.add.passed
+  where
+    bits : ℕ
+    bits = known.args.min_bits
+    size : ℕ
+    size = 64 * generics.L

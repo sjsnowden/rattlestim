@@ -1,0 +1,66 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_bot/test_util.test.h, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! What the ported tests need from gtest and `test_util.test.h`: a count, the names, and random
+//! numbers that are the same on every run.
+
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+pub struct Runner {
+    pub count: usize,
+}
+
+impl Runner {
+    pub fn new() -> Runner {
+        Runner { count: 0 }
+    }
+
+    /// Printed before the test runs, so an abort names it.
+    pub fn start(&mut self, name: &str) {
+        self.count += 1;
+        println!("  {name}");
+    }
+
+    /// As `start`, for one of the widths of a test that Stim runs at each (`TEST_EACH_WORD_SIZE_W`).
+    pub fn start_at_width(&mut self, name: &str, w: usize) {
+        self.count += 1;
+        println!("  {name}<{w}>");
+    }
+}
+
+pub fn independent_test_rng() -> Mt19937_64 {
+    Mt19937_64::new(0x5EED_0001)
+}
+
+/// A number in `low..=high`, standing in for `std::uniform_int_distribution`.
+pub fn uniform(rng: &mut Mt19937_64, low: usize, high: usize) -> usize {
+    low + (rng.next_u64() % (high - low + 1) as u64) as usize
+}
+
+pub fn uniform_real(rng: &mut Mt19937_64) -> f64 {
+    (rng.next_u64() >> 11) as f64 / 9007199254740992.0
+}
+
+/// `RaiiTempNamedFile`: a file under `build/`, removed when dropped. The tests run one at a time, from the
+/// repository's folder, so the label is enough to keep names apart.
+pub struct TempFile {
+    pub path: String,
+}
+
+impl TempFile {
+    pub fn new(label: &str, contents: &[u8]) -> TempFile {
+        std::fs::create_dir_all("build/events-work").expect("can't make build/events-work");
+        let path = format!("build/events-work/test_{label}");
+        std::fs::write(path.as_str(), contents).expect("can't write a test file");
+        TempFile { path }
+    }
+
+    pub fn read(&self) -> Vec<u8> {
+        std::fs::read(self.path.as_str()).expect("can't read a test file")
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.path.as_str());
+    }
+}

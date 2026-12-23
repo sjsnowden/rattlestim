@@ -1,0 +1,25 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Runs the ported unit tests of the circuit conversions. A failed assertion aborts after the test's name was printed.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use stim::simulators;
+use stim::util_bot;
+use stim::util_bot::test_util::Runner;
+use stim::util_top;
+
+fn main() {
+    let mut t = Runner::new();
+    util_top::circuit_inverse_unitary_test::run(&mut t);
+    util_top::count_determined_measurements_test::run(&mut t);
+    simulators::graph_simulator_test::run(&mut t);
+    util_top::circuit_vs_tableau_test::run(&mut t);
+    util_top::stabilizers_to_tableau_test::run(&mut t);
+    util_bot::twiddle_test::run(&mut t);
+    util_top::circuit_vs_amplitudes_test::run(&mut t);
+    util_top::stabilizers_vs_amplitudes_test::run(&mut t);
+    util_top::simplified_circuit_test::run(&mut t);
+    util_top::mbqc_decomposition_test::run(&mut t);
+    println!("{} tests passed", t.count);
+}

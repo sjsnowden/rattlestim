@@ -1,0 +1,27 @@
+{
+  "distance": 3,
+  "generator": {
+    "call": "stim.Circuit.generated",
+    "code_task": "surface_code:unrotated_memory_x",
+    "distance": 3,
+    "noise": {
+      "after_reset_flip_probability": 0.01
+    },
+    "rounds": 5
+  },
+  "model_call": {
+    "allow_gauge_detectors": false,
+    "call": "stim.Circuit.detector_error_model",
+    "decompose_errors": false
+  },
+  "name": "surface_code-unrotated_memory_x-d3-r5-after_reset_flip_probability",
+  "noise": {
+    "after_reset_flip_probability": 0.01
+  },
+  "rounds": 5,
+  "sha256": {
+    "circuit.stim": "b10b60d64d45e8a8d79cbe61277d04fcb81063ebc76f15c20b3d316c13f3ad6f",
+    "model.dem": "49afc5080ec6c0ec176dc30e5537dbd10a26dff60220f568bdd643a6299b0d94"
+  },
+  "stim_version": "1.16.0"
+}

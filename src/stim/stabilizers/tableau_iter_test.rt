@@ -1,0 +1,183 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/tableau_iter.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `tableau_iter.test.cc`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau_iter::{CommutingPauliStringIterator, TableauIterator};
+use crate::util_bot::test_util::Runner;
+
+fn ps<const L: usize>(text: &str) -> PauliString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    PauliString::from_str(text).unwrap()
+}
+
+/// The next strings are these.
+fn yields<const L: usize>(iter: &mut CommutingPauliStringIterator<L>, want: &[&str])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for &w in want {
+        assert!(iter.iter_next().unwrap().equals(&ps(w)), "{w}");
+    }
+}
+
+// suite tableau_iter
+fn t_CommutingPauliStringIterator_1<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut iter = CommutingPauliStringIterator::<L>::new(1).unwrap();
+    yields(&mut iter, &["+X", "+Z", "+Y"]);
+    assert!(iter.iter_next().is_none());
+
+    iter.restart_iter(&[], &[]);
+    yields(&mut iter, &["+X", "+Z", "+Y"]);
+    assert!(iter.iter_next().is_none());
+
+    let r = vec![ps::<L>("X")];
+
+    iter.restart_iter(&r, &[]);
+    yields(&mut iter, &["+X"]);
+    assert!(iter.iter_next().is_none());
+
+    iter.restart_iter(&[], &r);
+    yields(&mut iter, &["+Z", "+Y"]);
+    assert!(iter.iter_next().is_none());
+}
+
+fn t_CommutingPauliStringIterator_2<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let refs = vec![ps::<L>("+Z_")];
+    let anti_refs = vec![ps::<L>("+XX")];
+    let mut iter = CommutingPauliStringIterator::<L>::new(2).unwrap();
+    iter.restart_iter(&refs, &anti_refs);
+    yields(&mut iter, &["+Z_", "+ZX", "+_Z", "+_Y"]);
+    assert!(iter.iter_next().is_none());
+}
+
+fn t_CommutingPauliStringIterator_4<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut iter = CommutingPauliStringIterator::<L>::new(4).unwrap();
+
+    iter.restart_iter(&[], &[]);
+    yields(&mut iter, &["+X___", "+_X__", "+XX__", "+__X_", "+X_X_", "+_XX_", "+XXX_", "+Z___", "+Y___", "+ZX__", "+YX__"]);
+
+    let refs = vec![ps::<L>("+Z___"), ps::<L>("+_Z__"), ps::<L>("+___Z")];
+    let anti_refs = vec![ps::<L>("+X___"), ps::<L>("+_X__"), ps::<L>("+___X")];
+
+    iter.restart_iter(&refs, &anti_refs);
+    yields(&mut iter, &["+ZZ_Z", "+ZZXZ", "+ZZZZ", "+ZZYZ"]);
+    assert!(iter.iter_next().is_none());
+
+    iter.restart_iter(&refs[..1], &refs[..1]);
+    assert!(iter.iter_next().is_none());
+}
+
+fn count<const L: usize>(num_qubits: usize, signs: bool) -> usize
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut iter = TableauIterator::<L>::new(num_qubits, signs).unwrap();
+    let mut n = 0;
+    while iter.iter_next() {
+        n += 1;
+    }
+    n
+}
+
+fn t_iter_tableau<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_eq!(count::<L>(1, false), 6);
+    assert_eq!(count::<L>(1, true), 24);
+    assert_eq!(count::<L>(2, false), 720);
+    // Three qubits are disabled in Stim too, for their time.
+}
+
+fn t_iter_tableau_distinct<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut seen: Vec<String> = Vec::new();
+    let mut iter2_signs = TableauIterator::<L>::new(2, true).unwrap();
+    while iter2_signs.iter_next() {
+        seen.push(iter2_signs.result.str());
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 11520);
+}
+
+fn t_iter_tableau_copy<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut iter2 = TableauIterator::<L>::new(2, true).unwrap();
+    assert_eq!(iter2.result.num_qubits, 2);
+    {
+        let iter1 = TableauIterator::<L>::new(3, false).unwrap();
+        iter2 = iter1.clone();
+    }
+    assert!(iter2.iter_next());
+
+    {
+        let mut iter1 = TableauIterator::<L>::new(3, false).unwrap();
+        for _k in 0..100 {
+            iter2 = iter1.clone();
+            assert_eq!(iter1.iter_next(), iter2.iter_next());
+            assert!(iter2.result.equals(&iter1.result));
+        }
+        for _k in 0..1000 {
+            assert_eq!(iter1.iter_next(), iter2.iter_next());
+            assert!(iter2.result.equals(&iter1.result));
+        }
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    t.start_at_width("tableau_iter.CommutingPauliStringIterator_1", 64);
+    t_CommutingPauliStringIterator_1::<1>();
+    t.start_at_width("tableau_iter.CommutingPauliStringIterator_1", 128);
+    t_CommutingPauliStringIterator_1::<2>();
+    t.start_at_width("tableau_iter.CommutingPauliStringIterator_1", 256);
+    t_CommutingPauliStringIterator_1::<4>();
+    t.start_at_width("tableau_iter.CommutingPauliStringIterator_2", 64);
+    t_CommutingPauliStringIterator_2::<1>();
+    t.start_at_width("tableau_iter.CommutingPauliStringIterator_2", 128);
+    t_CommutingPauliStringIterator_2::<2>();
+    t.start_at_width("tableau_iter.CommutingPauliStringIterator_2", 256);
+    t_CommutingPauliStringIterator_2::<4>();
+    t.start_at_width("tableau_iter.CommutingPauliStringIterator_4", 64);
+    t_CommutingPauliStringIterator_4::<1>();
+    t.start_at_width("tableau_iter.CommutingPauliStringIterator_4", 128);
+    t_CommutingPauliStringIterator_4::<2>();
+    t.start_at_width("tableau_iter.CommutingPauliStringIterator_4", 256);
+    t_CommutingPauliStringIterator_4::<4>();
+    t.start_at_width("tableau_iter.iter_tableau", 64);
+    t_iter_tableau::<1>();
+    t.start_at_width("tableau_iter.iter_tableau", 128);
+    t_iter_tableau::<2>();
+    t.start_at_width("tableau_iter.iter_tableau", 256);
+    t_iter_tableau::<4>();
+    t.start_at_width("tableau_iter.iter_tableau_distinct", 64);
+    t_iter_tableau_distinct::<1>();
+    t.start_at_width("tableau_iter.iter_tableau_distinct", 128);
+    t_iter_tableau_distinct::<2>();
+    t.start_at_width("tableau_iter.iter_tableau_distinct", 256);
+    t_iter_tableau_distinct::<4>();
+    t.start_at_width("tableau_iter.iter_tableau_copy", 64);
+    t_iter_tableau_copy::<1>();
+    t.start_at_width("tableau_iter.iter_tableau_copy", 128);
+    t_iter_tableau_copy::<2>();
+    t.start_at_width("tableau_iter.iter_tableau_copy", 256);
+    t_iter_tableau_copy::<4>();
+}

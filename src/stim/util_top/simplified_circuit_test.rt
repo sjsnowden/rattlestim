@@ -1,0 +1,122 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/simplified_circuit.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `simplified_circuit.test.cc`.
+
+#![dialect(Rust)]
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::{GateType, GATE_IS_RESET, GATE_PRODUCES_RESULTS, GATE_TARGETS_PAIRS};
+use crate::gates::gates::{Gate, GateDataMap, ARG_COUNT_SYGIL_ANY, ARG_COUNT_SYGIL_ZERO_OR_ONE};
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+use crate::util_top::simplified_circuit::simplified_circuit;
+
+/// Stim's `gate_decomposition_help_targets_for_gate_type`, from its `command_help.cc`.
+fn help_targets(data: &GateDataMap, g: GateType) -> Vec<GateTarget> {
+    let c = GateTarget::combiner();
+    match g {
+        GateType::MPP => vec![
+            GateTarget::x(0, false),
+            c,
+            GateTarget::y(1, false),
+            c,
+            GateTarget::z(2, false),
+            GateTarget::x(3, false),
+            c,
+            GateTarget::x(4, false),
+        ],
+        GateType::SPP | GateType::SPP_DAG => {
+            vec![GateTarget::x(0, false), c, GateTarget::y(1, false), c, GateTarget::z(2, false)]
+        }
+        GateType::DETECTOR | GateType::OBSERVABLE_INCLUDE => vec![GateTarget::rec(-1)],
+        GateType::TICK | GateType::SHIFT_COORDS => Vec::new(),
+        GateType::E | GateType::ELSE_CORRELATED_ERROR => vec![GateTarget::x(0, false)],
+        _ => {
+            if data.get(g).flags & GATE_TARGETS_PAIRS != 0 {
+                vec![GateTarget::qubit(0, false), GateTarget::qubit(1, false)]
+            } else {
+                vec![GateTarget::qubit(0, false)]
+            }
+        }
+    }
+}
+
+/// The stabilizers after the circuit, with random results biased each way.
+fn output_eq_val(data: &GateDataMap, circuit: &Circuit) -> Vec<PauliString<1>> {
+    let n = circuit.count_qubits();
+    let mut result = Vec::new();
+    for bias in [-1i8, 1i8] {
+        let mut sim: TableauSimulator<1> = TableauSimulator::new(data, independent_test_rng(), n, bias);
+        sim.safe_do_circuit(circuit, 1).unwrap();
+        result.extend(sim.canonical_stabilizers());
+    }
+    result
+}
+
+fn is_simplification_correct(data: &GateDataMap, gate: &Gate) -> bool {
+    let mut args: Vec<f64> = Vec::new();
+    while args.len() < gate.arg_count as usize
+        && gate.arg_count != ARG_COUNT_SYGIL_ANY
+        && gate.arg_count != ARG_COUNT_SYGIL_ZERO_OR_ONE
+    {
+        args.push(if args.is_empty() { 1.0 } else { 0.0 });
+    }
+
+    let mut original = Circuit::new();
+    let targets = help_targets(data, gate.id);
+    original.safe_append(data, CircuitInstruction::new(gate.id, &args, &targets, "")).unwrap();
+    let simplified = simplified_circuit(data, &original).unwrap();
+
+    if gate.h_s_cx_m_r_decomposition.is_none() {
+        return simplified.equals(&original);
+    }
+
+    let n = original.count_qubits() as u32;
+
+    let mut epr = Circuit::new();
+    for q in 0..n {
+        epr.safe_append_u(data, "H", &[q], &[]).unwrap();
+    }
+    for q in 0..n {
+        epr.safe_append_u(data, "CNOT", &[q, q + n], &[]).unwrap();
+    }
+
+    let mut circuit1 = epr.clone();
+    circuit1.append(data, &original);
+    let mut circuit2 = epr.clone();
+    circuit2.append(data, &simplified);
+
+    // Reset gates make the ancillary qubits irrelevant because the final value is unrelated to the initial value.
+    // So, for reset gates, discard the ancillary qubits.
+    if (gate.flags & GATE_IS_RESET != 0) && (gate.flags & GATE_PRODUCES_RESULTS == 0) {
+        for q in 0..n {
+            circuit1.safe_append_u(data, "R", &[q + n], &[]).unwrap();
+            circuit2.safe_append_u(data, "R", &[q + n], &[]).unwrap();
+        }
+    }
+
+    // Verify decomposed all the way to base gate set, if the gate has a decomposition.
+    for op in circuit2.operations.iter() {
+        if !matches!(op.gate_type, GateType::CX | GateType::H | GateType::S | GateType::M | GateType::R) {
+            return false;
+        }
+    }
+
+    let v1 = output_eq_val(data, &circuit1);
+    let v2 = output_eq_val(data, &circuit2);
+    v1.len() == v2.len() && v1.iter().zip(v2.iter()).all(|(a, b)| a.equals(b))
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+
+    t.start("gate_decomposition.simplifications_are_correct");
+    for g in data.items.iter() {
+        if g.id != GateType::NOT_A_GATE && g.id != GateType::REPEAT {
+            assert!(is_simplification_correct(&data, g), "{}", g.name);
+        }
+    }
+}

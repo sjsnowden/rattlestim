@@ -1,0 +1,120 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/graphlike/search_state.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/graphlike/search_state.test.cc`.
+
+use crate::util_bot::test_util::Runner;
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::search::graphlike::{edge::obs_equal, edge::ObsMask, node::NO_NODE_INDEX, search_state::search_state_hash, search_state::SearchState};
+
+fn om(v: u64) -> ObsMask {
+    let mut m = ObsMask::new(64);
+    for k in 0..64 {
+        if (v >> k) & 1 == 1 {
+            m.set(k, true);
+        }
+    }
+    m
+}
+
+fn dem(text: &str) -> DetectorErrorModel {
+    DetectorErrorModel::from_text(text).unwrap()
+}
+
+fn s(a: u64, b: u64, m: u64) -> SearchState {
+    SearchState::new(a, b, om(m))
+}
+
+fn is(x: &SearchState, a: u64, b: u64, m: u64) {
+    assert!(x.det_active == a && x.det_held == b && obs_equal(&x.obs_mask, &om(m)));
+}
+
+fn state_hash() {
+    assert!(search_state_hash(&s(1, 2, 3)) == search_state_hash(&s(2, 1, 3)));
+    assert!(search_state_hash(&s(1, 2, 3)) == search_state_hash(&s(1, 2, 3)));
+    assert!(search_state_hash(&s(1, 2, 3)) != search_state_hash(&s(2, 2, 3)));
+    assert!(search_state_hash(&s(1, 2, 3)) != search_state_hash(&s(1, 2, 4)));
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("search_graphlike.SearchStateHash_operator");
+    state_hash();
+    t.start("search_graphlike.DemAdjGraphSearchState_construct");
+    construct();
+    t.start("search_graphlike.DemAdjGraphSearchState_is_undetected");
+    is_undetected();
+    t.start("search_graphlike.DemAdjGraphSearchState_canonical");
+    canonical();
+    t.start("search_graphlike.DemAdjGraphSearchState_append_transition_as_error_instruction_to");
+    append();
+    t.start("search_graphlike.DemAdjGraphSearchState_canonical_equality");
+    canonical_equality();
+    t.start("search_graphlike.DemAdjGraphSearchState_canonical_ordering");
+    canonical_ordering();
+    t.start("search_graphlike.DemAdjGraphSearchState_str");
+    state_str();
+}
+
+fn construct() {
+    is(&SearchState::empty(64), NO_NODE_INDEX, NO_NODE_INDEX, 0);
+    is(&s(2, 1, 3), 2, 1, 3);
+}
+
+fn is_undetected() {
+    assert!(!s(1, 2, 3).is_undetected());
+    assert!(!s(1, 2, 2).is_undetected());
+    assert!(!s(1, 2, 0).is_undetected());
+    assert!(s(1, 1, 3).is_undetected());
+    assert!(s(NO_NODE_INDEX, NO_NODE_INDEX, 32).is_undetected());
+    assert!(s(NO_NODE_INDEX, NO_NODE_INDEX, 0).is_undetected());
+}
+
+fn canonical() {
+    is(&s(1, 2, 3).canonical(), 1, 2, 3);
+    is(&s(2, 1, 3).canonical(), 1, 2, 3);
+    is(&s(1, 1, 3).canonical(), NO_NODE_INDEX, NO_NODE_INDEX, 3);
+    is(&s(1, 1, 1).canonical(), NO_NODE_INDEX, NO_NODE_INDEX, 1);
+    is(&s(1, NO_NODE_INDEX, 1).canonical(), 1, NO_NODE_INDEX, 1);
+}
+
+fn append() {
+    let mut out = DetectorErrorModel::new();
+    s(1, 2, 9).append_transition_as_error_instruction_to(&s(1, 2, 16), &mut out);
+    assert!(out == dem("error(1) L0 L3 L4\n"));
+    s(1, 2, 9).append_transition_as_error_instruction_to(&s(3, 2, 9), &mut out);
+    assert!(out == dem("error(1) L0 L3 L4\nerror(1) D1 D3\n"));
+    s(1, 2, 9).append_transition_as_error_instruction_to(&s(1, NO_NODE_INDEX, 9), &mut out);
+    assert!(out == dem("error(1) L0 L3 L4\nerror(1) D1 D3\nerror(1) D2\n"));
+    s(NO_NODE_INDEX, NO_NODE_INDEX, 0).append_transition_as_error_instruction_to(&s(1, NO_NODE_INDEX, 9), &mut out);
+    assert!(out == dem("error(1) L0 L3 L4\nerror(1) D1 D3\nerror(1) D2\nerror(1) D1 L0 L3\n"));
+    s(1, 1, 0).append_transition_as_error_instruction_to(&s(2, 2, 4), &mut out);
+    assert!(out == dem("error(1) L0 L3 L4\nerror(1) D1 D3\nerror(1) D2\nerror(1) D1 L0 L3\nerror(1) L2\n"));
+}
+
+fn canonical_equality() {
+    let v1 = s(1, 2, 3);
+    let v2 = s(1, 4, 3);
+    assert!(v1 == v1);
+    assert!(v1 != v2);
+    assert!(v1 == s(2, 1, 3));
+    assert!(v1 != s(1, NO_NODE_INDEX, 3));
+    assert!(s(NO_NODE_INDEX, NO_NODE_INDEX, 0) == s(1, 1, 0));
+    assert!(s(3, 3, 0) == s(1, 1, 0));
+    assert!(s(3, 3, 1) != s(1, 1, 0));
+    assert!(s(3, 3, 1) == s(1, 1, 1));
+    assert!(s(2, NO_NODE_INDEX, 3) == s(NO_NODE_INDEX, 2, 3));
+}
+
+fn canonical_ordering() {
+    assert!((s(1, 999, 999) < s(101, 102, 103)));
+    assert!((s(999, 1, 999) < s(101, 102, 103)));
+    assert!((s(101, 1, 999) < s(101, 102, 103)));
+    assert!((s(102, 1, 999) < s(101, 102, 103)));
+    assert!((s(101, 102, 3) < s(101, 102, 103)));
+    assert!(!(s(101, 102, 103) < s(101, 102, 103)));
+    assert!(!(s(101, 104, 103) < s(101, 102, 103)));
+    assert!(!(s(101, 102, 104) < s(101, 102, 103)));
+}
+
+fn state_str() {
+    assert!(s(1, 2, 3).str() == "D1 D2 L0 L1 ");
+}

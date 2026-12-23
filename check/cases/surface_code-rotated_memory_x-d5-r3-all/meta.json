@@ -1,0 +1,33 @@
+{
+  "distance": 5,
+  "generator": {
+    "call": "stim.Circuit.generated",
+    "code_task": "surface_code:rotated_memory_x",
+    "distance": 5,
+    "noise": {
+      "after_clifford_depolarization": 0.01,
+      "after_reset_flip_probability": 0.01,
+      "before_measure_flip_probability": 0.01,
+      "before_round_data_depolarization": 0.01
+    },
+    "rounds": 3
+  },
+  "model_call": {
+    "allow_gauge_detectors": false,
+    "call": "stim.Circuit.detector_error_model",
+    "decompose_errors": false
+  },
+  "name": "surface_code-rotated_memory_x-d5-r3-all",
+  "noise": {
+    "after_clifford_depolarization": 0.01,
+    "after_reset_flip_probability": 0.01,
+    "before_measure_flip_probability": 0.01,
+    "before_round_data_depolarization": 0.01
+  },
+  "rounds": 3,
+  "sha256": {
+    "circuit.stim": "c1785f13efe8b56efdb5358af56fcd380a2a9cfacd19e5cdf359a1aedee3ef60",
+    "model.dem": "572c5d38a2e48b66e8bbd1b6f3c3eed76c07b13d3857a3ec447d4409b65a26ec"
+  },
+  "stim_version": "1.16.0"
+}

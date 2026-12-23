@@ -1,0 +1,1614 @@
+# Every difference between Stim 1.16.0 and RattleStim. Held against both programs by check_differences.py.
+# Fields of an entry: name, kind, stim, ours, why, input, docs, option, covered_by, and then the runs.
+# Kinds: stim-fault, departure, option, capability, speed, missing.
+# "upstream" was found by reading quantumlib/Stim's issues and pull requests. "none found" means a search
+# of titles and bodies found nothing, not that nobody has said it. The latest release was still 1.16.0.
+# Places in Stim are in its source tree at v1.16.0.
+
+# ───────────────────────────── faults of Stim 1.16.0 ─────────────────────────────
+
+[[entry]]
+name = "heralded-shots-1"
+kind = "stim-fault"
+stim = "`sample --shots 1` of a circuit with a heralded error writes too few bits."
+ours = "Writes one bit for every result, at any number of shots."
+why = "A heralded error records a result; a sample must hold all of them."
+input = "printf 'HERALDED_ERASE(1) 0\\n' | stim sample --shots 1"
+docs = "doc/gates.md, HERALDED_ERASE: every target records a bit."
+shown_wrong_by = "The same command with --shots 2 writes one bit a shot, and the documentation says a bit is recorded."
+upstream = "none found"
+option = "none"
+covered_by = "check_sample.sh (row for determined measurements); simulators/tableau_simulator.rt"
+  [[entry.run]]
+  side = "stim"
+  args = ["sample", "--shots", "1"]
+  stdin = "HERALDED_ERASE(1) 0\n"
+  out = "" # heralded-none-1
+  [[entry.run]]
+  side = "stim"
+  args = ["sample", "--shots", "2"]
+  stdin = "HERALDED_ERASE(1) 0\n"
+  out = "1\n1"
+  [[entry.run]]
+  side = "stim"
+  py = '''print(C("HERALDED_ERASE(1) 0").num_measurements)'''
+  out = "1"
+  [[entry.run]]
+  side = "ours"
+  args = ["sample", "--shots", "1"]
+  stdin = "HERALDED_ERASE(1) 0\n"
+  out = "1"  # heralded-ours
+
+[[entry]]
+name = "replay-hits-index"
+kind = "stim-fault"
+stim = "`sample_dem --replay_err_in` in the hits format does not check the error number; a large one crashes."
+ours = "Refuses the replay."
+why = "An error number past the last error names nothing; the file is wrong and is reported."
+input = "stim sample_dem --in m.dem --shots 1 --replay_err_in r.hits --replay_err_in_format hits, with m.dem of one error and r.hits holding 99999999"
+docs = "doc/usage_command_line.md, sample_dem, --replay_err_in."
+shown_wrong_by = "A file that names no error should be refused with a message."
+upstream = "none found"
+option = "none"
+covered_by = "check_events.sh row 6"
+  [[entry.run]]
+  side = "stim"
+  args = ["sample_dem", "--in", "m.dem", "--shots", "1", "--replay_err_in", "r.hits", "--replay_err_in_format", "hits"]
+  files = { "m.dem" = "error(0.1) D0\n", "r.hits" = "99999999\n" }
+  rc = -11
+  [[entry.run]]
+  side = "ours"
+  args = ["sample_dem", "--in", "m.dem", "--shots", "1", "--replay_err_in", "r.hits", "--replay_err_in_format", "hits"]
+  files = { "m.dem" = "error(0.1) D0\n", "r.hits" = "99999999\n" }
+  rc = 1
+
+[[entry]]
+name = "count-determined-repeated-qubit"
+kind = "stim-fault"
+stim = "count_determined_measurements counts `MPP X0*X0`, which always gives 0, as not determined."
+ours = "Multiplies the Paulis of a qubit named twice and counts 1."
+why = "The product of a Pauli with itself is the identity, so the result is fixed."
+input = "stim.Circuit('MPP X0*X0').count_determined_measurements()"
+docs = "doc/stim.pyi:665, count_determined_measurements."
+shown_wrong_by = "Stim's own sampler gives 0 in every shot."
+upstream = "none found"
+option = "none"
+covered_by = "check_circuits.sh"
+command = "count_determined"
+  [[entry.run]]
+  side = "stim"
+  py = '''c = C("MPP X0*X0"); print(c.count_determined_measurements(), c.compile_sampler().sample(1000).any())'''
+  out = "0 False"
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "count\t0\tMPP X0*X0\n"
+  out = "1"
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["count_determined"]
+  stdin = "MPP X0*X0\n"
+  out = "1"
+
+[[entry]]
+name = "decomposed-flip-probability"
+kind = "stim-fault"
+stim = "decomposed() turns `M(0.25) 0` into `M 0`."
+ours = "Keeps the flip probability."
+why = "The result is documented as an equivalent circuit, and noise is part of the circuit."
+input = "stim.Circuit('M(0.25) 0').decomposed()"
+docs = "doc/stim.pyi:762, decomposed: a functionally equivalent circuit."
+shown_wrong_by = "The original flips its result in a quarter of shots, the decomposed circuit never."
+upstream = "none found"
+option = "none"
+covered_by = "check_circuits.sh"
+command = "simplify"
+  [[entry.run]]
+  side = "stim"
+  py = '''print(C("M(0.25) 0").decomposed())'''
+  out = "M 0"
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "simp\tM(0.25) 0\n"
+  out = "M(0.25) 0"
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["simplify"]
+  stdin = "M(0.25) 0\n"
+  has = ["M(0.25) 0"]
+
+[[entry]]
+name = "decomposed-inverted-measurement"
+kind = "stim-fault"
+stim = "decomposed() raises on an inverted target of MX, MY, MR, MRX, MRY, MXX, MYY or MZZ."
+ours = "Decomposes it, keeping the `!` on the measurement."
+why = "`!` is valid on any measurement."
+input = "stim.Circuit('MX !0').decomposed()"
+docs = "doc/stim.pyi:762, decomposed."
+shown_wrong_by = "The input is a valid circuit and the method is documented for any circuit."
+upstream = "none found"
+option = "none"
+covered_by = "check_circuits.sh"
+command = "simplify"
+  [[entry.run]]
+  side = "stim"
+  py = '''C("MX !0").decomposed()'''
+  rc = 1
+  has = ["!0"]
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "simp\tMX !0\n"
+  has = ["M !0"]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["simplify"]
+  stdin = "MX !0\n"
+  has = ["M !0"]
+
+[[entry]]
+name = "decomposed-classical-cz"
+kind = "stim-fault"
+stim = "decomposed() writes `CZ 0 rec[-1]` as `CX 0 rec[-1]`, which is not a valid circuit."
+ours = "Turns the CZ round, so the record is the control."
+why = "A measurement record can only be a control."
+input = "stim.Circuit('M 0\\nCZ 0 rec[-1]').decomposed()"
+docs = "doc/stim.pyi:762; doc/gates.md, CZ and CX."
+shown_wrong_by = "Stim cannot read back what it printed."
+upstream = "none found"
+option = "none"
+covered_by = "check_circuits.sh"
+command = "simplify"
+  [[entry.run]]
+  side = "stim"
+  py = '''d = str(C("M 0\nCZ 0 rec[-1]").decomposed()); print(d); C(d).compile_sampler().sample(1)'''
+  rc = 1
+  has = ["CX 0 rec[-1]"]
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "simp\tM 0;CZ 0 rec[-1]\n"
+  lacks = ["CX 0 rec[-1]", "error"]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["simplify"]
+  stdin = "M 0\nCZ 1 rec[-1]\n"
+  has = ["H 1\nCX rec[-1] 1\nH 1"]
+
+[[entry]]
+name = "flows-mr-repeated-qubit"
+kind = "stim-fault"
+stim = "flow_generators (and solve_flow_measurements, missing_detectors) gives flows that do not hold for MR, MRX, MRY naming a qubit twice."
+ours = "Takes the targets one at a time from the last; every generator holds."
+why = "A generator that is not a flow of the circuit is a wrong answer."
+input = "c = stim.Circuit('MR 0 0'); [c.has_flow(f) for f in c.flow_generators()]"
+docs = "doc/stim.pyi:1298, flow_generators; doc/stim.pyi:1598, has_flow."
+shown_wrong_by = "Stim's has_flow denies them."
+upstream = "open: https://github.com/quantumlib/Stim/issues/1109"
+option = "none"
+covered_by = "check_flows.sh"
+command = "flows, missing_detectors"
+  [[entry.run]]
+  side = "stim"
+  py = '''c = C("MR 0 0"); print(all(c.has_flow(f) for f in c.flow_generators()))'''
+  out = "False"
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "selfflows\tMR 0 0\n"
+  lacks = ["not a flow", "error"]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["flows"]
+  stdin = "MR 0 0\n"
+  has = ["->"]
+
+[[entry]]
+name = "flows-mpad-order"
+kind = "stim-fault"
+stim = "The flow generators of a multi-target MPAD have the values in reverse order."
+ours = "Each value goes with its own result."
+why = "MPAD 1 0 records 1 and then 0."
+input = "stim.Circuit('MPAD 1 0').flow_generators()"
+docs = "doc/gates.md, MPAD; doc/stim.pyi:1298."
+shown_wrong_by = "Stim's has_flow denies both, and MPAD records its targets in order."
+upstream = "open: https://github.com/quantumlib/Stim/issues/1109"
+option = "none"
+covered_by = "check_flows.sh"
+command = "flows"
+  [[entry.run]]
+  side = "stim"
+  py = '''c = C("MPAD 1 0"); print([c.has_flow(f) for f in c.flow_generators()])'''
+  out = "[False, False]"
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "selfflows\tMPAD 1 0\n"
+  lacks = ["not a flow", "error"]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["flows"]
+  stdin = "MPAD 1 0\n"
+  has = ["->"]
+
+[[entry]]
+name = "solve-flow-measurements-row"
+kind = "stim-fault"
+stim = "solve_flow_measurements reads the wrong row when a flow has no solution: flows that can be solved come back as None."
+ours = "Each flow is answered for itself."
+why = "An answer must not depend on which other flows are asked in the same call."
+input = "stim.Circuit('M 0').solve_flow_measurements([stim.Flow('Y -> 1'), stim.Flow('Y -> 1'), stim.Flow('Z -> 1')])"
+docs = "doc/stim.pyi:2438, solve_flow_measurements."
+shown_wrong_by = "Asked alone, Z -> 1 is solved by [0]."
+upstream = "open: https://github.com/quantumlib/Stim/issues/1114"
+option = "none"
+covered_by = "util_bot/untested_test.rt"
+  [[entry.run]]
+  side = "stim"
+  py = '''c = C("M 0"); F = stim.Flow; print(c.solve_flow_measurements([F("Z -> 1")]), c.solve_flow_measurements([F("Y -> 1"), F("Y -> 1"), F("Z -> 1")]))'''
+  out = "[[0]] [None, None, None]"
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "solve\tM 0\tY -> 1;Y -> 1;Z -> 1\n"
+  out = "[None, None, [0]]"
+
+[[entry]]
+name = "time-reversal-repeated-reset"
+kind = "stim-fault"
+stim = "time_reversed_for_flows counts every target of a reset that names a qubit twice once for each part of it, and writes a detector that looks back before the first result."
+ours = "Handles each target once."
+why = "The reversed circuit must be a valid circuit."
+input = "stim.Circuit('R 0\\nR 0 0\\nM 0 0\\nDETECTOR rec[-1]').time_reversed_for_flows([])"
+docs = "doc/stim.pyi:2529, time_reversed_for_flows."
+shown_wrong_by = "The result has 4 measurements and a detector looking back 9."
+upstream = "fixed after 1.16.0, not released: https://github.com/quantumlib/Stim/pull/1131"
+option = "none"
+covered_by = "check_flows.sh"
+command = "time_reverse"
+  [[entry.run]]
+  side = "stim"
+  py = '''i, _ = C("R 0\nR 0 0\nM 0 0\nDETECTOR rec[-1]").time_reversed_for_flows([]); print(i.num_measurements, "rec[-9]" in str(i))'''
+  out = "4 True"
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "trev\t0\tR 0;R 0 0;M 0 0;DETECTOR rec[-1]\t\n"
+  has = ["DETECTOR"]
+  lacks = ["rec[-9]", "error"]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["time_reverse"]
+  stdin = "R 0 0\nM 0\nDETECTOR rec[-1]\n"
+  has = ["DETECTOR"]
+
+[[entry]]
+name = "time-reversal-shift-coords"
+kind = "stim-fault"
+stim = "time_reversed_for_flows applies a SHIFT_COORDS to detector coordinates declared before it."
+ours = "The reversed circuit's detectors keep their coordinates."
+why = "Reversing a circuit must not move its detectors."
+input = "stim.Circuit('R 0\\nM 0\\nDETECTOR(1) rec[-1]\\nSHIFT_COORDS(10)').time_reversed_for_flows([])"
+docs = "doc/gates.md, SHIFT_COORDS: it offsets the coordinates of later instructions."
+shown_wrong_by = "Stim's get_detector_coordinates gives 1 before and 11 after."
+upstream = "none found"
+option = "none"
+covered_by = "check_flows.sh"
+command = "time_reverse"
+  [[entry.run]]
+  side = "stim"
+  py = '''c = C("R 0\nM 0\nDETECTOR(1) rec[-1]\nSHIFT_COORDS(10)"); i, _ = c.time_reversed_for_flows([]); print(c.get_detector_coordinates(), i.get_detector_coordinates())'''
+  out = "{0: [1.0]} {0: [11.0]}"
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "trev\t0\tR 0;M 0;DETECTOR(1) rec[-1];SHIFT_COORDS(10)\t\n"
+  has = ["DETECTOR(1)"]
+  lacks = ["DETECTOR(11)"]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["time_reverse"]
+  stdin = "R 0\nM 0\nDETECTOR(1) rec[-1]\nSHIFT_COORDS(10)\n"
+  has = ["DETECTOR(1)"]
+  lacks = ["DETECTOR(11)"]
+
+[[entry]]
+name = "qasm-gate-definitions"
+kind = "stim-fault"
+stim = "to_qasm defines eight of its fifteen custom gates as some other gate, so different gates get one definition."
+ours = "Writes each gate's own angles."
+why = "The exported program must do what the circuit does."
+input = "stim.Circuit('C_ZYX 0\\nSQRT_Y_DAG 0').to_qasm(open_qasm_version=3)"
+docs = "doc/stim.pyi:2811, to_qasm."
+shown_wrong_by = "C_ZYX and SQRT_Y_DAG have different unitaries (gate_data(...).unitary_matrix) and the same U line; multiplied out, neither U line is its gate."
+upstream = "none found"
+option = "none"
+covered_by = "check_flows.sh"
+command = "export --to qasm"
+  [[entry.run]]
+  side = "stim"
+  py = '''import numpy as np
+q = C("C_ZYX 0\nSQRT_Y_DAG 0").to_qasm(open_qasm_version=3)
+d = [l.split("{")[1] for l in q.splitlines() if l.startswith("gate ")]
+print(len(d), d[0] == d[1], (stim.gate_data("C_ZYX").unitary_matrix == stim.gate_data("SQRT_Y_DAG").unitary_matrix).all())
+def u(t, p, l):
+    return np.array([[np.cos(t/2), -np.exp(1j*l)*np.sin(t/2)], [np.exp(1j*p)*np.sin(t/2), np.exp(1j*(p+l))*np.cos(t/2)]])
+def same(a, b):
+    return bool(abs(abs(np.trace(a.conj().T @ b)) - 2) < 1e-6)
+h = np.pi / 2
+print("to_qasm", [same(u(h, h, h), stim.gate_data(n).unitary_matrix) for n in ("C_ZYX", "SQRT_Y_DAG")])
+print("half-turn angles", [same(u(h, h, 2*h), stim.gate_data("C_ZYX").unitary_matrix), same(u(h, 2*h, 2*h), stim.gate_data("SQRT_Y_DAG").unitary_matrix)])'''
+  has = ["2 True False", "to_qasm [False, False]", "half-turn angles [True, True]"]
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "qasm\t3\t0\tC_ZYX 0;SQRT_Y_DAG 0\n"
+  has = ["gate czyx q0 { U(pi/2, pi/2, pi) q0; }", "gate sydg q0 { U(pi/2, pi, pi) q0; }"]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["export", "--to", "qasm", "--open_qasm_version", "3"]
+  stdin = "H_XY 0\n"
+  has = ["gate hxy"]
+
+[[entry]]
+name = "qasm-feedback-register"
+kind = "stim-fault"
+stim = "to_qasm writes classically controlled Paulis on a register `ms` that is never declared, with gates X, Y, Z that are not defined."
+ours = "Reads the declared record register and uses defined gates."
+why = "The program does not load."
+input = "stim.Circuit('M 0\\nCX rec[-1] 1').to_qasm(open_qasm_version=3)"
+docs = "doc/stim.pyi:2811."
+shown_wrong_by = "The text uses ms[0] and X and declares only qreg q and creg rec."
+upstream = "none found"
+option = "none"
+covered_by = "check_flows.sh"
+command = "export --to qasm"
+  [[entry.run]]
+  side = "stim"
+  py = '''print(C("M 0\nCX rec[-1] 1").to_qasm(open_qasm_version=3))'''
+  has = ["if (ms[0])", "X q[1]", "creg rec[1];"]
+  lacks = ["creg ms", "bit ms"]
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "qasm\t3\t0\tM 0;CX rec[-1] 1\n"
+  has = ["rec[0]"]
+  lacks = ["ms[", "error"]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["export", "--to", "qasm", "--open_qasm_version", "3"]
+  stdin = "M 0\nCX rec[-1] 1\n"
+  has = ["(rec["]
+  lacks = ["ms["]
+
+[[entry]]
+name = "qasm-lookback-crash"
+kind = "stim-fault"
+stim = "to_qasm crashes on a detector that looks back before the first measurement."
+ours = "Refuses the circuit."
+why = "A bad input gets an error, not a crash."
+input = "stim.Circuit('DETECTOR rec[-1]').to_qasm(open_qasm_version=3)"
+docs = "doc/stim.pyi:2811."
+shown_wrong_by = "The process is killed by signal 11."
+upstream = "none found"
+option = "none"
+covered_by = "check_flows.sh"
+command = "export --to qasm"
+  [[entry.run]]
+  side = "stim"
+  py = '''C("DETECTOR rec[-1]").to_qasm(open_qasm_version=3)'''
+  rc = -11
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "qasm\t3\t0\tDETECTOR rec[-1]\n"
+  out = "error"
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["export", "--to", "qasm", "--open_qasm_version", "3"]
+  stdin = "DETECTOR rec[-1]\n"
+  rc = 1
+
+[[entry]]
+name = "quirk-yy-zz"
+compare = [["xx", "differ", "zz"], ["xx", "differ", "yy"]]
+kind = "stim-fault"
+stim = "to_quirk_url draws MYY and MZZ as X parity measurements."
+ours = "Draws Y and Z parities."
+why = "The linked circuit must measure what the circuit measures."
+input = "stim.Circuit('MZZ 0 1').to_quirk_url()"
+docs = "doc/stim.pyi:2871, to_quirk_url."
+shown_wrong_by = "The link for MZZ is the link for MXX."
+upstream = "none found"
+option = "none"
+covered_by = "check_flows.sh"
+command = "export --to quirk"
+  [[entry.run]]
+  side = "stim"
+  py = '''print([C(x).to_quirk_url() == C("MXX 0 1").to_quirk_url() for x in ("MYY 0 1", "MZZ 0 1")])'''
+  out = "[True, True]"
+  [[entry.run]]
+  side = "ours"
+  as = "xx"
+  args = ["circuits"]
+  stdin = "quirk\tMXX 0 1\n"
+  [[entry.run]]
+  side = "ours"
+  as = "zz"
+  args = ["circuits"]
+  stdin = "quirk\tMZZ 0 1\n"
+  [[entry.run]]
+  side = "ours"
+  as = "yy"
+  args = ["circuits"]
+  stdin = "quirk\tMYY 0 1\n"
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["export", "--to", "quirk"]
+  stdin = "MZZ 0 1\n"
+  has = ["quirk"]
+
+[[entry]]
+name = "quirk-inverted-spp"
+compare = [["plain", "differ", "inverted"]]
+kind = "stim-fault"
+stim = "to_quirk_url drops the `!` of an SPP target."
+ours = "Keeps it."
+why = "SPP !X0 and SPP X0 are inverse gates."
+input = "stim.Circuit('SPP !X0').to_quirk_url()"
+docs = "doc/gates.md, SPP; doc/stim.pyi:2871."
+shown_wrong_by = "The two circuits get one link."
+upstream = "none found"
+option = "none"
+covered_by = "check_flows.sh"
+command = "export --to quirk"
+  [[entry.run]]
+  side = "stim"
+  py = '''print(C("SPP !X0").to_quirk_url() == C("SPP X0").to_quirk_url())'''
+  out = "True"
+  [[entry.run]]
+  side = "ours"
+  as = "plain"
+  args = ["circuits"]
+  stdin = "quirk\tSPP X0\n"
+  [[entry.run]]
+  side = "ours"
+  as = "inverted"
+  args = ["circuits"]
+  stdin = "quirk\tSPP !X0\n"
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["export", "--to", "quirk"]
+  stdin = "SPP !X0\n"
+  has = ["quirk"]
+
+[[entry]]
+name = "quirk-repeated-qubit"
+compare = [["one", "differ", "twice"]]
+kind = "stim-fault"
+stim = "to_quirk_url draws only the last factor of a qubit named twice in one product."
+ours = "Draws the product of the factors."
+why = "MPP X0*X0 measures the identity, not X0."
+input = "stim.Circuit('MPP X0*X0').to_quirk_url()"
+docs = "doc/gates.md, MPP; doc/stim.pyi:2871."
+shown_wrong_by = "The link for MPP X0*X0 is the link for MPP X0."
+upstream = "none found"
+option = "none"
+covered_by = "check_flows.sh"
+command = "export --to quirk"
+  [[entry.run]]
+  side = "stim"
+  py = '''print(C("MPP X0*X0").to_quirk_url() == C("MPP X0").to_quirk_url())'''
+  out = "True"
+  [[entry.run]]
+  side = "ours"
+  as = "one"
+  args = ["circuits"]
+  stdin = "quirk\tMPP X0\n"
+  [[entry.run]]
+  side = "ours"
+  as = "twice"
+  args = ["circuits"]
+  stdin = "quirk\tMPP X0*X0\n"
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["export", "--to", "quirk"]
+  stdin = "MPP X0*Z0*X0\n"
+  has = ["quirk"]
+
+[[entry]]
+name = "graphlike-repeated-detector"
+kind = "stim-fault"
+stim = "The graphlike search counts a detector named twice in one error as two symptoms and misses a one-error logical fault."
+ours = "The two cancel, and the error is found."
+why = "D0 D0 flips nothing, so this error flips the observable and no detector."
+input = "stim.DetectorErrorModel('error(0.1) D0 D0 L0').shortest_graphlike_error(ignore_ungraphlike_errors=False)"
+docs = "doc/stim.pyi:6659, shortest_graphlike_error."
+shown_wrong_by = "Arithmetic: D0 xor D0 is nothing, and L0 is flipped."
+upstream = "none found"
+option = "none"
+covered_by = "check_search.sh"
+command = "shortest_error --dem"
+  [[entry.run]]
+  side = "stim"
+  py = '''M("error(0.1) D0 D0 L0").shortest_graphlike_error(ignore_ungraphlike_errors=False)'''
+  rc = 1
+  has = ["Failed to find"]
+  [[entry.run]]
+  side = "ours"
+  args = ["search"]
+  stdin = "shortg\t0\terror(0.1) D0 D0 L0\n"
+  out = "error(1) L0"
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["shortest_error", "--dem", "--ignore_ungraphlike_errors", "false"]
+  stdin = "error(0.1) D0 D0 L0\n"
+  out = "error(1) L0"
+
+[[entry]]
+name = "sat-certain-error"
+kind = "stim-fault"
+stim = "likeliest_error_sat_problem gives an error of probability 1 the weight 9223372036854775808, larger than the hard clause weight."
+ours = "The clause gets the hard weight, so an error that is certain has to happen."
+why = "In WDIMACS a clause whose weight reaches the top weight is hard; this file is not a valid problem."
+input = "stim.Circuit('X_ERROR(1) 0\\nM 0\\nOBSERVABLE_INCLUDE(0) rec[-1]').likeliest_error_sat_problem(quantization=10)"
+docs = "doc/stim.pyi:1818, likeliest_error_sat_problem."
+shown_wrong_by = "The header gives 21 as the top weight and a soft clause has 9223372036854775808."
+upstream = "none found"
+option = "none"
+covered_by = "check_search.sh"
+command = "sat_problem --likeliest"
+  [[entry.run]]
+  side = "stim"
+  py = '''print(C("X_ERROR(1) 0\nM 0\nOBSERVABLE_INCLUDE(0) rec[-1]").likeliest_error_sat_problem(quantization=10))'''
+  has = ["p wcnf 1 2 21", "9223372036854775808 1 0"]
+  [[entry.run]]
+  side = "ours"
+  args = ["search"]
+  stdin = "csatl\t10\tX_ERROR(1) 0;M 0;OBSERVABLE_INCLUDE(0) rec[-1]\n"
+  out = "p wcnf 1 2 21;21 1 0;21 1 0;"
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["sat_problem", "--likeliest"]
+  stdin = "R 0\nX_ERROR(1) 0\nM 0\nOBSERVABLE_INCLUDE(0) rec[-1]\n"
+  lacks = ["9223372036854775808"]
+
+[[entry]]
+name = "sat-unflippable-observable"
+kind = "stim-fault"
+stim = "The SAT problem of a model with an observable that no error flips has a clause naming variable 18446744073709551615."
+ours = "Writes no such literal."
+why = "The header counts the variables; a literal outside them makes the file invalid."
+input = "stim.DetectorErrorModel('error(0.1) D0\\nlogical_observable L0').shortest_error_sat_problem()"
+docs = "doc/stim.pyi:2301, shortest_error_sat_problem."
+shown_wrong_by = "The WDIMACS format allows variables 1 to the header's count."
+upstream = "none found"
+option = "none"
+covered_by = "check_search.sh"
+command = "sat_problem"
+  [[entry.run]]
+  side = "stim"
+  py = '''c = C("X_ERROR(0.1) 0\nM 0\nDETECTOR rec[-1]\nM 1\nOBSERVABLE_INCLUDE(0) rec[-1]"); print(c.shortest_error_sat_problem())'''
+  has = ["18446744073709551615"]
+  [[entry.run]]
+  side = "ours"
+  args = ["search"]
+  stdin = "csats\tX_ERROR(0.1) 0;M 0;DETECTOR rec[-1];M 1;OBSERVABLE_INCLUDE(0) rec[-1]\n"
+  has = ["p wcnf"]
+  lacks = ["18446744073709551615"]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["sat_problem"]
+  stdin = "R 0 1\nX_ERROR(0.1) 0\nM 0 1\nOBSERVABLE_INCLUDE(0) rec[-2]\nOBSERVABLE_INCLUDE(1) rec[-1]\n"
+  lacks = ["18446744073709551615"]
+
+[[entry]]
+name = "sat-header-count"
+kind = "stim-fault"
+stim = "The header of likeliest_error_sat_problem counts soft clauses whose weight rounds to zero, which are not written."
+ours = "The header counts the clauses written."
+why = "A reader of the format expects as many clauses as the header says."
+input = "a circuit with X_ERROR(0.499) and X_ERROR(0.001), quantization 10"
+docs = "doc/stim.pyi:1818."
+shown_wrong_by = "The header says 5 clauses and 4 follow."
+upstream = "none found"
+option = "none"
+covered_by = "check_search.sh"
+command = "sat_problem --likeliest"
+  [[entry.run]]
+  side = "stim"
+  py = '''s = C("X_ERROR(0.499) 0\nX_ERROR(0.001) 1\nM 0 1\nDETECTOR rec[-2]\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]").likeliest_error_sat_problem(quantization=10).strip().split("\n"); print(s[0].split()[3], len(s) - 1)'''
+  out = "5 4"
+  [[entry.run]]
+  side = "ours"
+  args = ["search"]
+  stdin = "csatl\t10\tX_ERROR(0.499) 0;X_ERROR(0.001) 1;M 0 1;DETECTOR rec[-2];DETECTOR rec[-1];OBSERVABLE_INCLUDE(0) rec[-1]\n"
+  has = ["p wcnf 2 4 "]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["sat_problem", "--likeliest", "--quantization", "10"]
+  stdin = "X_ERROR(0.499) 0\nX_ERROR(0.001) 1\nM 0 1\nDETECTOR rec[-2]\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]\n"
+  has = ["p wcnf 2 4 "]
+
+[[entry]]
+name = "explain-noisy-mpad"
+kind = "stim-fault"
+stim = "explain_errors passes over a noisy MPAD, and then blames the next noise channel for the MPAD's detector."
+ours = "Explains it as a flipped measurement."
+why = "The explanation must be an error that flips the detectors it is given for."
+input = "stim explain_errors on 'X_ERROR(0.1) 1\\nMPAD(0.2) 0\\nDETECTOR rec[-1]\\nM 1\\nDETECTOR rec[-1]'"
+docs = "doc/stim.pyi:1179, explain_detector_error_model_errors."
+shown_wrong_by = "An X on qubit 1 flips the result of M 1, which is D1; it cannot flip the MPAD, which is D0."
+upstream = "none found"
+option = "none"
+covered_by = "check_gen.sh rows 4 and 7"
+command = "explain_errors, shortest_error, undetectable_errors"
+  [[entry.run]]
+  side = "stim"
+  py = '''c = C("X_ERROR(0.1) 1\nMPAD(0.2) 0\nDETECTOR rec[-1]\nM 1\nDETECTOR rec[-1]")
+for e in c.explain_detector_error_model_errors():
+    print([str(t.dem_target) for t in e.dem_error_terms], [l.stack_frames[-1].instruction_offset for l in e.circuit_error_locations])'''
+  has = ["['D0'] [0]"]
+  [[entry.run]]
+  side = "ours"
+  args = ["explain_errors"]
+  stdin = "X_ERROR(0.1) 1\nMPAD(0.2) 0\nDETECTOR rec[-1]\nM 1\nDETECTOR rec[-1]\n"
+  has = ["MPAD"]
+
+[[entry]]
+name = "explain-gauge-detector"
+kind = "stim-fault"
+compare = [["stim0", "differ", "ours1"]]
+stim = "explain_errors leaves a gauge detector's 50/50 mechanism over, and gives its detector to the explanation of the noise before it."
+ours = "Gauge mechanisms are not recorded; the noise is explained for the detector it flips."
+why = "The explanation must be an error that flips the detectors it is given for."
+input = "stim explain_errors on 'X_ERROR(0.1) 1\\nRX 0\\nM 0\\nDETECTOR rec[-1]\\nM 1\\nDETECTOR rec[-1]'"
+docs = "doc/stim.pyi:1179, explain_detector_error_model_errors."
+shown_wrong_by = "Stim gives D0 for an X on qubit 1; that X flips the result of M 1, which is D1."
+upstream = "none found"
+option = "none"
+covered_by = "check_gen.sh rows 4 and 7"
+command = "explain_errors, shortest_error, undetectable_errors"
+  [[entry.run]]
+  side = "stim"
+  args = ["explain_errors"]
+  stdin = "X_ERROR(0.1) 1\nRX 0\nM 0\nDETECTOR rec[-1]\nM 1\nDETECTOR rec[-1]\n"
+  has = ["dem_error_terms: D0", "flipped_pauli_product: X1"]
+  [[entry.run]]
+  side = "ours"
+  args = ["explain_errors"]
+  stdin = "X_ERROR(0.1) 1\nRX 0\nM 0\nDETECTOR rec[-1]\nM 1\nDETECTOR rec[-1]\n"
+  has = ["dem_error_terms: D1", "flipped_pauli_product: X1"]
+
+[[entry]]
+name = "final-coords-repeated-qubit"
+kind = "stim-fault"
+stim = "get_final_qubit_coordinates appends when a qubit is given coordinates twice."
+ours = "The last coordinates replace the earlier ones."
+why = "The method is documented to give the final coordinates."
+input = "stim.Circuit('QUBIT_COORDS(1) 0\\nQUBIT_COORDS(2,3) 0').get_final_qubit_coordinates()"
+docs = "doc/stim.pyi:1522, get_final_qubit_coordinates."
+shown_wrong_by = "The final coordinates are (2, 3); Stim returns [1, 2, 3]."
+upstream = "none found"
+option = "none"
+covered_by = "check_differences.py only"
+command = "coordinates"
+  [[entry.run]]
+  side = "stim"
+  py = '''print(C("QUBIT_COORDS(1) 0\nQUBIT_COORDS(2,3) 0").get_final_qubit_coordinates())'''
+  out = "{0: [1.0, 2.0, 3.0]}"
+  [[entry.run]]
+  side = "ours"
+  args = ["explain_errors"]
+  stdin = "QUBIT_COORDS(1) 0\nQUBIT_COORDS(2,3) 0\nX_ERROR(0.1) 0\nM 0\nDETECTOR rec[-1]\n"
+  has = ["coords 2,3"]
+  lacks = ["1,2,3"]
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["coordinates"]
+  stdin = "QUBIT_COORDS(1) 0\nQUBIT_COORDS(2,3) 0\n"
+  out = "qubit 0: 2,3"
+
+[[entry]]
+name = "crumble-marks-in-repeat"
+kind = "stim-fault"
+stim = "to_crumble_url matches a marked error against the innermost REPEAT frame first, so marks in loops are lost or misplaced."
+ours = "Matches the outermost frame first."
+why = "A mark should stand where the error is."
+input = "a marked error inside REPEAT 3, to_crumble_url(mark={0: errors})"
+docs = "doc/stim.pyi:2732, to_crumble_url."
+shown_wrong_by = "The error marked is the one that flips D2, in the third iteration; the mark is put before the first."
+upstream = "none found"
+option = "none"
+covered_by = "check_gen.sh (crumble-mark-in-repeat)"
+command = "export --to crumble --mark"
+  [[entry.run]]
+  side = "stim"
+  py = '''c = C("REPEAT 3 {\n    X_ERROR(0.1) 0\n    MR 0\n    DETECTOR rec[-1]\n    TICK\n}")
+es = c.explain_detector_error_model_errors(dem_filter=M("error(1) D2"))
+print(c.to_crumble_url(mark={0: es}))'''
+  out = "https://algassert.com/crumble#circuit=;TICK;MARKX(0)0;TICK;X_ERROR(0.1)0;MR_0;DT_rec[-1];TICKX_ERROR(0.1)0;MR_0;DT_rec[-1];TICKX_ERROR(0.1)0;MR_0;DT_rec[-1];TICK_"
+  [[entry.run]]
+  side = "ours"
+  args = ["gencases"]
+  stdin = "crumble\t0\t0|0|+error(1) D2\tREPEAT 3 {\u0001    X_ERROR(0.1) 0\u0001    MR 0\u0001    DETECTOR rec[-1]\u0001    TICK\u0001}\n"
+  out = "https://algassert.com/crumble#circuit=X_ERROR(0.1)0;MR_0;DT_rec[-1];TICK;X_ERROR(0.1)0;MR_0;DT_rec[-1];TICK;;TICK;MARKX(0)0;TICK;X_ERROR(0.1)0;MR_0;DT_rec[-1];TICK_"
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["export", "--to", "crumble", "--mark", "0=m.dem"]
+  files = { "m.dem" = "error(1) D2\n" }
+  stdin = "REPEAT 3 {\n    X_ERROR(0.1) 0\n    MR 0\n    DETECTOR rec[-1]\n    TICK\n}\n"
+  has = ["TICK;;TICK;MARKX(0)0"]
+
+[[entry]]
+name = "crumble-iterations-run-together"
+kind = "stim-fault"
+stim = "In a marked link the unrolled iterations of a REPEAT are joined without `;`."
+ours = "They are separated."
+why = "Without the separator the link's circuit is not the circuit."
+input = "the same link as crumble-marks-in-repeat"
+docs = "doc/stim.pyi:2732."
+shown_wrong_by = "The last operation of one iteration and the first of the next are written as one word."
+upstream = "none found"
+option = "none"
+covered_by = "check_gen.sh"
+command = "export --to crumble --mark"
+  [[entry.run]]
+  side = "stim"
+  py = '''c = C("REPEAT 2 {\n    X_ERROR(0.1) 0\n    MR 0\n    DETECTOR rec[-1]\n}")
+print(c.to_crumble_url(mark={0: c.explain_detector_error_model_errors()}))'''
+  out = "https://algassert.com/crumble#circuit=;TICK;MARKX(0)0;MARKX(0)0;TICK;X_ERROR(0.1)0;MR_0;DT_rec[-1]X_ERROR(0.1)0;MR_0;DT_rec[-1]_"
+  [[entry.run]]
+  side = "ours"
+  args = ["gencases"]
+  stdin = "crumble\t0\t0|0|-\tREPEAT 2 {\u0001    X_ERROR(0.1) 0\u0001    MR 0\u0001    DETECTOR rec[-1]\u0001}\n"
+  out = "https://algassert.com/crumble#circuit=;TICK;MARKX(0)0;TICK;X_ERROR(0.1)0;MR_0;DT_rec[-1];;TICK;MARKX(0)0;TICK;X_ERROR(0.1)0;MR_0;DT_rec[-1]_"
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["export", "--to", "crumble", "--mark", "0=m.dem"]
+  files = { "m.dem" = "error(1) D2\n" }
+  stdin = "REPEAT 3 {\n    X_ERROR(0.1) 0\n    MR 0\n    DETECTOR rec[-1]\n    TICK\n}\n"
+  lacks = ["TICKX_ERROR"]
+
+[[entry]]
+name = "append-circuit-to-itself"
+kind = "stim-fault"
+stim = "`c += c` writes a fused target twice when the last instruction can fuse with the first."
+ours = "The result is the circuit followed by itself."
+why = "c += c must equal c + c."
+input = "c = stim.Circuit('X 0\\nH 1\\nX 2'); c += c"
+docs = "doc/stim.pyi:126, __iadd__."
+shown_wrong_by = "Stim's c + c (on a copy) differs from its c += c."
+upstream = "none found"
+option = "none"
+covered_by = "check_cli.sh row 7 (c_append_self)"
+  [[entry.run]]
+  side = "stim"
+  py = '''c = C("X 0\nH 1\nX 2"); d = c.copy() + c.copy(); c += c; print(c == d); print(str(c).count("X 2 0"))'''
+  out = "False\n2"
+  [[entry.run]]
+  side = "ours"
+  args = ["leftcases"]
+  stdin = "c_append_self\tX 0\u0001H 1\u0001X 2\n"
+  out = "X 0\u0001H 1\u0001X 2 0\u0001H 1\u0001X 2"
+
+[[entry]]
+name = "insert-keeps-tag-reference"
+kind = "stim-fault"
+stim = "After c.insert(i, other), the tag of a REPEAT block taken from `other` still points into `other`; once `other` is gone the tag reads freed memory."
+ours = "Every instruction owns its data."
+why = "A circuit must not change when another object is freed."
+input = "a = stim.Circuit('REPEAT[abc...] 2 {\\n H 0\\n}'); b = stim.Circuit(); b.insert(0, a); del a; print(b)"
+docs = "doc/stim.pyi:1718, insert."
+shown_wrong_by = "The printed tag is bytes of a circuit made afterwards."
+upstream = "fixed after 1.16.0, not released: https://github.com/quantumlib/Stim/pull/1131"
+option = "none"
+covered_by = "check_cli.sh row 7 (c_insert_circuit)"
+  [[entry.run]]
+  side = "stim"
+  py = '''a = C("REPEAT[abcdefghijklmnopqrstuvwxyz] 2 {\n    H 0\n}"); b = C(); b.insert(0, a); del a
+junk = [C("H[%s] 0" % ("Z" * 26)) for _ in range(200)]
+print("abcdefghijklmnopqrstuvwxyz" in str(b))'''
+  out = "False"
+  [[entry.run]]
+  side = "ours"
+  args = ["leftcases"]
+  stdin = "c_insert_circuit\t\t0\tREPEAT[abcdefghijklmnopqrstuvwxyz] 2 {\u0001    H 0\u0001}\n"
+  has = ["REPEAT[abcdefghijklmnopqrstuvwxyz] 2"]
+
+[[entry]]
+name = "feedback-record-second"
+kind = "stim-fault"
+stim = "Inlining feedback refuses a controlled gate written with the record second, XCZ 1 rec[-1] or YCZ 1 rec[-1], though it accepts the same feedback as CX rec[-1] 1 or CY rec[-1] 1."
+ours = "Accepts both forms."
+why = "They are the same instruction written two ways, and every other part of Stim accepts both."
+input = "C('M 0\\nXCZ 1 rec[-1]\\nM 1\\nDETECTOR rec[-1]').with_inlined_feedback()"
+docs = "doc/gates.md, XCZ: the Z control may be a measurement record."
+shown_wrong_by = "The same circuit with CX rec[-1] 1 is accepted, and Stim samples both circuits."
+upstream = "fixed after 1.16.0, not released: seen on Stim's main"
+option = "none"
+covered_by = "check_events.sh rows 2 and 5"
+command = "inline_feedback"
+  [[entry.run]]
+  side = "stim"
+  py = '''print(C("M 0\nCX rec[-1] 1\nM 1\nDETECTOR rec[-1]").with_inlined_feedback())
+C("M 0\nXCZ 1 rec[-1]\nM 1\nDETECTOR rec[-1]").with_inlined_feedback()'''
+  rc = 1
+  has = ["DETECTOR rec[-2] rec[-1]", "Unknown feedback gate"]
+  [[entry.run]]
+  side = "ours"
+  args = ["m2d", "--circuit", "/dev/stdin", "--in", "/dev/null", "--in_format", "01", "--ran_without_feedback"]
+  stdin = "M 0\nXCZ 1 rec[-1]\nM 1\nDETECTOR rec[-1]\n"
+  rc = 0
+  [[entry.run]]
+  side = "ours"
+  as = "cmd"
+  args = ["inline_feedback"]
+  stdin = "M 0\nXCZ 1 rec[-1]\nM 1\nDETECTOR rec[-1]\n"
+  has = ["DETECTOR rec[-2] rec[-1]"]
+
+[[entry]]
+name = "simplest-location-as-stim"
+kind = "departure"
+stim = "When reducing an explained error to one representative location, 1.16.0 compares one location's size with itself, so the first found is kept. Changed after 1.16.0."
+ours = "The same as 1.16.0, so the same location is shown."
+why = "Stim documents the representative as arbitrary: every one offered explains the error. Kept so that output equals 1.16.0's. Listed because a later Stim may show another."
+input = "explain_errors --single on a circuit where a measurement flip and a Pauli error explain the same detector"
+docs = "doc/stim.pyi:1179, reduce_to_one_representative_error."
+option = "none"
+covered_by = "check_gen.sh row 4"
+not_run = "Not a difference from 1.16.0; row 4 of check_gen.sh holds the two equal."
+
+
+[[entry]]
+name = "broadcast-p-zero"
+kind = "stim-fault"
+stim = "FlipSimulator.broadcast_pauli_errors with p=0 applies the Pauli everywhere the mask says."
+ours = "p=0 does nothing."
+why = "p is the probability of the error."
+input = "s = stim.FlipSimulator(batch_size=64, num_qubits=1, disable_stabilizer_randomization=True); s.broadcast_pauli_errors(pauli='X', mask=np.ones((1, 64), bool), p=0)"
+docs = "doc/stim.pyi:7085, broadcast_pauli_errors."
+shown_wrong_by = "The documentation calls p the probability of applying the error."
+upstream = "fixed after 1.16.0, not released: https://github.com/quantumlib/Stim/pull/1131"
+option = "none"
+covered_by = "check_cli.sh row 7 (frame)"
+  [[entry.run]]
+  side = "stim"
+  py = '''import numpy as np
+s = stim.FlipSimulator(batch_size=64, num_qubits=1, disable_stabilizer_randomization=True)
+s.broadcast_pauli_errors(pauli="X", mask=np.ones((1, 64), dtype=np.bool_), p=0)
+print(sum(str(f) == "+X" for f in s.peek_pauli_flips()))'''
+  out = "64"
+  [[entry.run]]
+  side = "ours"
+  args = ["leftcases"]
+  stdin = "frame\t0\t64\tbcast:1:1:0\n"
+  has = ["0 +____"]
+
+[[entry]]
+name = "broadcast-tail-shots"
+kind = "stim-fault"
+stim = "With 0 < p < 1 and a batch size that is not a multiple of 64, broadcast_pauli_errors makes no random bits for the last shots."
+ours = "Draws for every shot."
+why = "Every shot has the same probability."
+input = "batch_size=100, p=0.999999: count the flipped shots from 64 on"
+docs = "doc/stim.pyi:7085."
+shown_wrong_by = "Shots 64 to 99 are never flipped at p near 1."
+upstream = "fixed after 1.16.0, not released: https://github.com/quantumlib/Stim/pull/1131"
+option = "none"
+covered_by = "check_differences.py only"
+  [[entry.run]]
+  side = "stim"
+  py = '''import numpy as np
+s = stim.FlipSimulator(batch_size=100, num_qubits=1, disable_stabilizer_randomization=True)
+s.broadcast_pauli_errors(pauli="X", mask=np.ones((1, 100), dtype=np.bool_), p=0.999999)
+f = [str(x) == "+X" for x in s.peek_pauli_flips()]; print(sum(f[:64]), sum(f[64:]))'''
+  out = "64 0"
+  [[entry.run]]
+  side = "ours"
+  args = ["leftcases"]
+  stdin = "frame\t64 99\t100\tbcast:1:1:0.999999\n"
+  has = ["64 +X", "99 +X"]
+
+[[entry]]
+name = "decompose-over-32-detectors"
+kind = "stim-fault"
+stim = "Error decomposition loses a detector from a component with more than 32 symptoms (a 32 bit shift)."
+ours = "Keeps every detector (64 bit shift)."
+why = "An error that flips 33 detectors must be written with 33."
+input = "analyze_errors --decompose_errors on 'R 0\\nX_ERROR(0.25) 0\\n' followed by 33 times 'M(0.125) 0\\nDETECTOR rec[-1]\\n'"
+docs = "doc/stim.pyi:955, detector_error_model(decompose_errors=True)."
+shown_wrong_by = "With 32 results the X error lists 32 detectors; with 33 it still lists 32."
+upstream = "fixed after 1.16.0, not released: https://github.com/quantumlib/Stim/pull/1123"
+option = "none"
+covered_by = "check_differences.py only"
+  [[entry.run]]
+  side = "stim"
+  args = ["analyze_errors", "--decompose_errors"]
+  stdin_py = '"R 0\nX_ERROR(0.25) 0\n" + "M(0.125) 0\nDETECTOR rec[-1]\n" * 33'
+  has = ["error(0.25) D0 "]
+  lacks = ["^ D32"]
+  [[entry.run]]
+  side = "ours"
+  args = ["analyze_errors", "--decompose_errors"]
+  stdin_py = '"R 0\nX_ERROR(0.25) 0\n" + "M(0.125) 0\nDETECTOR rec[-1]\n" * 33'
+  has = ["^ D32"]
+
+# ───────────────────────────── departures: we differ by choice ─────────────────────────────
+
+[[entry]]
+name = "seed-noisy-sample-detect"
+compare = [["stim-sample", "differ", "our-sample"], ["stim-detect", "differ", "our-detect"]]
+kind = "departure"
+stim = "`sample` and `detect` with a seed give bytes that depend on the vector width of the build."
+ours = "The same circuit, seed and shots give the same bytes at every width, and for noisy circuits they are not Stim's."
+why = "Reproducible results across builds. Stim documents that its seeds do not carry across machines or versions."
+input = "printf 'X_ERROR(0.3) 0 1 2\\nM 0 1 2\\nDETECTOR rec[-1]\\n' | stim detect --shots 1000 --seed 5"
+docs = "doc/stim.pyi:508-520, the cautions on seed."
+option = "none"
+covered_by = "check_bytes.sh; check.sh row 10"
+  [[entry.run]]
+  side = "stim"
+  as = "stim-sample"
+  args = ["sample", "--shots", "1000", "--seed", "5"]
+  stdin = "X_ERROR(0.3) 0 1 2\nM(0.1) 0 1 2\n"
+  [[entry.run]]
+  side = "ours"
+  as = "our-sample"
+  args = ["sample", "--shots", "1000", "--seed", "5"]
+  stdin = "X_ERROR(0.3) 0 1 2\nM(0.1) 0 1 2\n"
+  [[entry.run]]
+  side = "stim"
+  as = "stim-detect"
+  args = ["detect", "--shots", "1000", "--seed", "5"]
+  stdin = "X_ERROR(0.3) 0\nM 0\nDETECTOR rec[-1]\n"
+  [[entry.run]]
+  side = "ours"
+  as = "our-detect"
+  args = ["detect", "--shots", "1000", "--seed", "5"]
+  stdin = "X_ERROR(0.3) 0\nM 0\nDETECTOR rec[-1]\n"
+
+[[entry]]
+name = "seed-bytes-shared-with-stim"
+compare = [["a", "same", "b"], ["c", "same", "d"]]
+kind = "departure"
+stim = "sample_dem with a seed."
+ours = "Gives Stim's bytes, on the inputs tried, at any number of shots, by default. sample of a noiseless circuit with random results does so for one shot, and for other numbers only sometimes."
+why = "The release says for which commands a seed gives Stim's bytes."
+input = "sample_dem --shots 1500 --seed 5; sample --shots 1 --seed 5 on 'H 0 1 2\\nM 0 1 2'"
+docs = "doc/stim.pyi:614-626."
+option = "d1-dem-draw"
+covered_by = "check_events.sh; check_sample.sh row 4"
+  [[entry.run]]
+  side = "stim"
+  as = "a"
+  args = ["sample_dem", "--in", "m.dem", "--shots", "1500", "--seed", "5"]
+  files = { "m.dem" = "error(0.1) D0\nerror(0.2) D1 L0\n" }
+  [[entry.run]]
+  side = "ours"
+  as = "b"
+  args = ["sample_dem", "--in", "m.dem", "--shots", "1500", "--seed", "5"]
+  files = { "m.dem" = "error(0.1) D0\nerror(0.2) D1 L0\n" }
+  [[entry.run]]
+  side = "stim"
+  as = "c"
+  args = ["sample", "--shots", "1", "--seed", "5"]
+  stdin = "H 0 1 2\nM 0 1 2\n"
+  [[entry.run]]
+  side = "ours"
+  as = "d"
+  args = ["sample", "--shots", "1", "--seed", "5"]
+  stdin = "H 0 1 2\nM 0 1 2\n"
+
+[[entry]]
+name = "no-seed-clock"
+kind = "departure"
+stim = "Without --seed, seeds from the operating system's randomness."
+ours = "Without --seed, seeds from the clock."
+why = "Rattle's library offers no operating-system randomness to the port. Two runs started at the same instant could draw alike."
+input = "any sampling command without --seed"
+docs = "doc/usage_command_line.md, --seed."
+option = "--seed"
+covered_by = "none"
+not_run = "Which source seeded a run cannot be seen from its output. Read in cmd/command_sample.rt."
+
+[[entry]]
+name = "lookback-refused-in-sample"
+kind = "departure"
+stim = "`sample` ignores a DETECTOR or OBSERVABLE_INCLUDE that looks back before the first result."
+ours = "Refuses the circuit."
+why = "The circuit is not valid; saying so is better than dropping the line."
+input = "printf 'M 0\\nDETECTOR rec[-2]\\n' | stim sample --shots 1"
+docs = "doc/gates.md, DETECTOR."
+option = "none"
+covered_by = "ours.nothing_runs_after_a_refusal"
+  [[entry.run]]
+  side = "stim"
+  args = ["sample", "--shots", "1"]
+  stdin = "M 0\nDETECTOR rec[-2]\n"
+  out = "0"
+  [[entry.run]]
+  side = "ours"
+  args = ["sample", "--shots", "1"]
+  stdin = "M 0\nDETECTOR rec[-2]\n"
+  rc = 1
+
+[[entry]]
+name = "shots-1-reads-whole-circuit"
+kind = "departure"
+stim = "`sample --shots 1` writes results as it reads, so a bad line late in the file leaves partial output."
+ours = "The default build does as Stim does. The fast build (stim/fast_draw) reads the whole circuit first and writes nothing."
+why = "No output that looks like a result and is not one."
+input = "printf 'M 0\\nTICK\\nNOT_A_GATE\\n' | stim sample --shots 1"
+docs = "doc/usage_command_line.md, sample."
+option = "build: stim/fast_draw"
+covered_by = "check_sample.sh"
+  [[entry.run]]
+  side = "stim"
+  args = ["sample", "--shots", "1"]
+  stdin = "M 0\nTICK\nNOT_A_GATE\n"
+  rc = 1
+  has = ["0", "NOT_A_GATE"]
+  [[entry.run]]
+  side = "ours"
+  args = ["sample", "--shots", "1"]
+  stdin = "M 0\nTICK\nNOT_A_GATE\n"
+  rc = 1
+  out = "0"
+  [[entry.run]]
+  side = "ours"
+  build = "fast"
+  args = ["sample", "--shots", "1"]
+  stdin = "M 0\nTICK\nNOT_A_GATE\n"
+  rc = 1
+  out = ""
+
+[[entry]]
+name = "nesting-limit"
+kind = "departure"
+stim = "Reads REPEAT blocks nested to any depth, by recursion."
+ours = "Refuses more than 1000 nested blocks, in circuits and in error models."
+why = "A deeply nested file must not exhaust the stack."
+input = "1001 nested 'REPEAT 1 {'"
+docs = "doc/file_format_stim_circuit.md, blocks."
+option = "none"
+covered_by = "the readers' tests"
+  [[entry.run]]
+  side = "stim"
+  py = '''print(C("REPEAT 1 {\n" * 1001 + "M 0\n" + "}\n" * 1001).num_measurements)'''
+  out = "1"
+  [[entry.run]]
+  side = "ours"
+  args = ["sample", "--shots", "1"]
+  stdin_py = '"REPEAT 1 {\n" * 1001 + "M 0\n" + "}\n" * 1001'
+  rc = 1
+
+[[entry]]
+name = "size-limits"
+kind = "departure"
+stim = "Tries to allocate whatever size is asked for."
+ours = "Refuses: a sparse Pauli string naming qubit 2^24 or more; over 2^34 bits to a record in convert or a model's buffers in sample_dem; over 2^24 measurements or detectors to a shot in m2d; in detect over 2^24 qubits, lookback and observables; the library's generators, a repetition code distance over 2^22 or a surface or colour code distance over 2047 (the command gen takes up to 2047, as Stim's)."
+why = "A mistaken number gets a message instead of an out-of-memory crash."
+input = "rattlestim gen --code repetition_code --task memory --rounds 1 --distance 4200000"
+docs = "doc/usage_command_line.md, gen."
+option = "none"
+covered_by = "check_events.sh; check_gen.sh"
+  [[entry.run]]
+  side = "ours"
+  args = ["gen", "--code", "repetition_code", "--task", "memory", "--rounds", "1", "--distance", "4200000"]
+  rc = 1
+  [[entry.run]]
+  side = "stim"
+  args = ["gen", "--code", "repetition_code", "--task", "memory", "--rounds", "1", "--distance", "5"]
+  has = ["M "]
+
+[[entry]]
+name = "refusal-messages"
+kind = "departure"
+stim = "Its own error messages; from Python, exceptions."
+ours = "Refusals match Stim's, but not every message is the same text; a library error is returned, not thrown."
+why = "Rattle has no exceptions. Where Stim's C++ throws something other than invalid_argument, ours prints what stim.main in Python shows."
+input = "any bad input"
+docs = "none"
+option = "none"
+covered_by = "check_cli.sh rows 3 and 4 (command lines)"
+not_run = "Not one behaviour: the command line's messages are compared by check_cli.sh; library messages were not compared."
+
+[[entry]]
+name = "library-random-objects"
+kind = "departure"
+stim = "Random tableaus, Pauli strings and Clifford strings from its own generator and distributions."
+ours = "From our mt19937 and our own uniform draw; not compared with Stim's."
+why = "The draw is implementation-defined in C++ and was not ported."
+input = "stim.Tableau.random(3)"
+docs = "doc/stim.pyi:11213, Tableau.random."
+option = "none"
+covered_by = "check_stab.sh (properties only)"
+not_run = "Stim's Python call takes no seed, so there is nothing to compare byte for byte."
+
+[[entry]]
+name = "broadcast-own-draw"
+kind = "departure"
+stim = "broadcast_pauli_errors with 0 < p < 1 draws with its batch generator."
+ours = "Draws its own way, so a seed does not give Stim's bits."
+why = "Stim's way leaves shots unmade (see broadcast-tail-shots)."
+input = "broadcast_pauli_errors(p=0.5)"
+docs = "doc/stim.pyi:7085."
+option = "none"
+covered_by = "check_cli.sh row 7"
+not_run = "Stim's FlipSimulator bits for a seed depend on its vector width, so differing bits show nothing."
+
+[[entry]]
+name = "case-commands"
+kind = "departure"
+stim = "No such commands."
+ours = "`stab`, `circuits`, `gencases`, `search` and `leftcases` read test cases from standard input, for the checks. They run only when the first argument is their name."
+why = "The checks compare library functions that have no command of Stim's. They are not a user interface."
+input = "printf 'simp\\tM 0\\n' | rattlestim circuits"
+docs = "none"
+option = "none"
+covered_by = "check_stab.sh, check_circuits.sh, check_gen.sh, check_search.sh, check_cli.sh"
+commands = ["stab", "circuits", "gencases", "search", "leftcases"]
+  [[entry.run]]
+  side = "ours"
+  args = ["circuits"]
+  stdin = "simp\tM 0\n"
+  out = "M 0"
+
+# ───────────────────────────── options ─────────────────────────────
+
+[[entry]]
+name = "fast-draw"
+compare = [["plain", "differ", "fast"]]
+kind = "option"
+stim = "One method of drawing noise."
+ours = "Build option stim/fast_draw: places grouped by rate, gaps with rejection, a stream of its own for each batch of 1024. Default off (Stim's method). Choose it for rare noise (large gain in sample_dem); do not at rates of several percent, where it is slower. Same statistics, not Stim's bytes."
+why = "Faster drawing for rare faults, any rate per place (rule D2 of docs/DESIGN.md)."
+input = "a build with --feature stim/fast_draw"
+docs = "none: not in Stim."
+option = "build: stim/fast_draw"
+features = ["stim/fast_draw"]
+covered_by = "check_fast.sh"
+  [[entry.run]]
+  side = "ours"
+  as = "plain"
+  args = ["sample_dem", "--in", "m.dem", "--shots", "1500", "--seed", "5"]
+  files = { "m.dem" = "error(0.1) D0\nerror(0.2) D1 L0\n" }
+  [[entry.run]]
+  side = "ours"
+  as = "fast"
+  build = "fast"
+  args = ["sample_dem", "--in", "m.dem", "--shots", "1500", "--seed", "5"]
+  files = { "m.dem" = "error(0.1) D0\nerror(0.2) D1 L0\n" }
+
+[[entry]]
+name = "d1-dem-draw"
+compare = [["plain", "differ", "d1"]]
+kind = "option"
+stim = "sample_dem draws whole batches of 1024 and writes the shots asked for."
+ours = "By default the same. Build option stim/d1_dem_draw draws only the shots asked for, as sample and detect do; then a short last batch gives other bytes than Stim's."
+why = "The choice between Stim's bytes and drawing nothing past the last shot."
+input = "sample_dem --shots 100 --seed 5"
+docs = "none"
+option = "build: stim/d1_dem_draw"
+features = ["stim/d1_dem_draw"]
+covered_by = "check_events.sh rows 1, 10, 11"
+  [[entry.run]]
+  side = "ours"
+  as = "plain"
+  args = ["sample_dem", "--in", "m.dem", "--shots", "100", "--seed", "5"]
+  files = { "m.dem" = "error(0.1) D0\nerror(0.2) D1 L0\n" }
+  [[entry.run]]
+  side = "ours"
+  as = "d1"
+  build = "d1"
+  args = ["sample_dem", "--in", "m.dem", "--shots", "100", "--seed", "5"]
+  files = { "m.dem" = "error(0.1) D0\nerror(0.2) D1 L0\n" }
+
+[[entry]]
+name = "graphlike-ignore-rule"
+kind = "option"
+stim = "With ignore_ungraphlike_errors, drops every error written with `^`, although its documentation says a decomposed error counts as graphlike."
+ours = "By default does as Stim's code and tests do. Build option stim/graphlike_ignore_as_documented does as the documentation says."
+why = "Stim's documentation and its unit test disagree; the user chooses."
+input = "search_for shortest graphlike error of 'error(0.1) D0 L0 ^ D1\\nerror(0.1) D0\\nerror(0.1) D1' with ignoring on"
+docs = "doc/stim.pyi:2391, ignore_ungraphlike_errors."
+option = "build: stim/graphlike_ignore_as_documented"
+features = ["stim/graphlike_ignore_as_documented"]
+covered_by = "check_search.sh row 8"
+  [[entry.run]]
+  side = "stim"
+  py = '''M("error(0.1) D0 L0 ^ D1\nerror(0.1) D0\nerror(0.1) D1").shortest_graphlike_error(ignore_ungraphlike_errors=True)'''
+  rc = 1
+  has = ["Failed to find"]
+  [[entry.run]]
+  side = "ours"
+  as = "plain"
+  args = ["search"]
+  stdin = "shortg\t1\terror(0.1) D0 L0 ^ D1;error(0.1) D0;error(0.1) D1\n"
+  out = "error"
+  [[entry.run]]
+  side = "ours"
+  as = "documented"
+  build = "documented"
+  args = ["search"]
+  stdin = "shortg\t1\terror(0.1) D0 L0 ^ D1;error(0.1) D0;error(0.1) D1\n"
+  has = ["L0"]
+
+[[entry]]
+name = "word-width"
+kind = "option"
+stim = "Picks a build for the machine at run time; seeded results differ between widths. The 1.16.0 Python package has its AVX2 build switched off (quantumlib/Stim issue 432), so it runs SSE2 on AVX2 machines."
+ours = "The width (64, 128 or 256 bits) is chosen when building, 256 by default; `rattlestim width` prints it. The same bytes at each."
+why = "Narrower words for comparison or small circuits; the results do not depend on it."
+input = "rattlestim width"
+docs = "doc/stim.pyi:513-516."
+option = "build: rattlestim_w64/w64, rattlestim_w128/w128"
+features = ["w64", "w128"]
+commands = ["width"]
+covered_by = "check.sh row 10; check_cli.sh row 8"
+  [[entry.run]]
+  side = "ours"
+  args = ["width"]
+  out = "256"
+  [[entry.run]]
+  side = "ours"
+  build = "w64"
+  args = ["width"]
+  out = "64"
+  [[entry.run]]
+  side = "ours"
+  build = "w128"
+  args = ["width"]
+  out = "128"
+
+[[entry]]
+name = "noise-data-qubits"
+kind = "option"
+stim = "gen knows its own data qubits."
+ours = "`noise --data_qubits rule|idle|LIST` says how start-of-round noise finds them; rule (default) takes the qubits never measured or reset inside the repeated block and prints the list; idle uses no roles; `--ticks_per_round` says how long a round is without a repeated block."
+why = "A finished circuit does not say which qubits hold data."
+input = "rattlestim noise --data_qubits 0 --before_round_data_depolarization 0.01 --ticks_per_round 1"
+docs = "none"
+option = "--data_qubits, --ticks_per_round"
+flags = ["--data_qubits", "--ticks_per_round"]
+covered_by = "check_fast.sh row 5"
+  [[entry.run]]
+  side = "ours"
+  args = ["noise", "--data_qubits", "0", "--before_round_data_depolarization", "0.01", "--ticks_per_round", "1"]
+  stdin = "R 0 1\nTICK\nM 1\nTICK\nM 1\n"
+  has = ["DEPOLARIZE1(0.01) 0"]
+
+# ───────────────────────────── capabilities Stim does not have ─────────────────────────────
+
+[[entry]]
+name = "same-bytes-every-width"
+compare = [["w256", "same", "w64"], ["w256", "same", "w128"]]
+kind = "capability"
+stim = "A seed gives different results on machines with different vector widths."
+ours = "The same circuit, seed and shots give the same bytes at 64, 128 and 256 bits."
+why = "Results can be reproduced on another machine."
+input = "rattlestim sample --shots 1000 --seed 5, three builds"
+docs = "doc/stim.pyi:513-516."
+option = "none"
+covered_by = "check.sh row 10; check_bytes.sh"
+  [[entry.run]]
+  side = "ours"
+  as = "w256"
+  args = ["sample", "--shots", "1000", "--seed", "5"]
+  stdin = "X_ERROR(0.3) 0 1 2\nM(0.1) 0 1 2\n"
+  [[entry.run]]
+  side = "ours"
+  as = "w64"
+  build = "w64"
+  args = ["sample", "--shots", "1000", "--seed", "5"]
+  stdin = "X_ERROR(0.3) 0 1 2\nM(0.1) 0 1 2\n"
+  [[entry.run]]
+  side = "ours"
+  as = "w128"
+  build = "w128"
+  args = ["sample", "--shots", "1000", "--seed", "5"]
+  stdin = "X_ERROR(0.3) 0 1 2\nM(0.1) 0 1 2\n"
+
+[[entry]]
+name = "noise-command"
+kind = "capability"
+stim = "Noise is put into generated circuits by gen's four flags; there is no command for a circuit of your own."
+ours = "`rattlestim noise --in C` puts noise into a noiseless circuit and writes a circuit in Stim's format: flat or spread (`low:high`, seeded by --spread_seed) rates after gates and resets, before measurements and rounds, and on idle qubits."
+why = "Noise as a function of place, for first tests and for devices (rule D2 of docs/DESIGN.md)."
+input = "printf 'R 0\\nM 0\\n' | rattlestim noise --after_reset_flip_probability 0.01"
+docs = "none"
+option = "rate flags"
+commands = ["noise"]
+flags = ["--in", "--after_clifford_depolarization", "--after_reset_flip_probability", "--before_measure_flip_probability", "--before_round_data_depolarization", "--idle_depolarization", "--idle_x", "--idle_z", "--spread_seed", "--out"]
+covered_by = "check_fast.sh row 5"
+  [[entry.run]]
+  side = "ours"
+  args = ["noise", "--after_reset_flip_probability", "0.01"]
+  stdin = "R 0\nM 0\n"
+  has = ["X_ERROR(0.01) 0"]
+  [[entry.run]]
+  side = "stim"
+  args = ["noise"]
+  rc = 1
+
+[[entry]]
+name = "noise-table"
+kind = "capability"
+stim = "Nothing like it."
+ours = "`noise --table FILE` reads a device's rates from CSV (kind,qubits,round,rate); `--times FILE` gives how long operations take, for idle noise. A function written in Rattle against NoiseFunction can be used instead."
+why = "Real devices differ qubit by qubit and round by round."
+input = "rattlestim noise --table t.csv with a line 'after_reset,0,,0.02'"
+docs = "none"
+option = "--table, --times"
+flags = ["--table", "--times"]
+covered_by = "check_fast.sh row 5"
+  [[entry.run]]
+  side = "ours"
+  args = ["noise", "--table", "t.csv"]
+  files = { "t.csv" = "kind,qubits,round,rate\nafter_reset,0,,0.02\nbefore_measure,0,,0.03\n" }
+  stdin = "R 0\nM 0\n"
+  has = ["X_ERROR(0.02) 0", "X_ERROR(0.03) 0"]
+
+[[entry]]
+name = "reference-sample-command"
+kind = "capability"
+stim = "The reference sample is a method of the Python library only."
+ours = "`rattlestim reference_sample` prints it."
+why = "Used by the checks, and useful with m2d."
+input = "printf 'X 0\\nM 0\\n' | rattlestim reference_sample"
+docs = "doc/stim.pyi, reference_sample."
+option = "none"
+commands = ["reference_sample"]
+covered_by = "check_sample.sh row 3"
+  [[entry.run]]
+  side = "ours"
+  args = ["reference_sample"]
+  stdin = "X 0\nM 0\n"
+  out = "1"
+  [[entry.run]]
+  side = "stim"
+  args = ["reference_sample"]
+  rc = 1
+
+[[entry]]
+name = "dem-command"
+kind = "capability"
+stim = "No command that only reads and writes a detector error model."
+ours = "`rattlestim dem [--in FILE]` reads a model and writes it back."
+why = "Checks the model reader and writer."
+input = "printf 'error(0.1) D0\\n' | rattlestim dem"
+docs = "none"
+option = "none"
+commands = ["dem"]
+covered_by = "check.sh row 7"
+  [[entry.run]]
+  side = "ours"
+  args = ["dem"]
+  stdin = "error(0.1) D0\n"
+  out = "error(0.1000000000000000056) D0"
+  [[entry.run]]
+  side = "stim"
+  args = ["dem"]
+  rc = 1
+
+[[entry]]
+name = "commands-change-circuit"
+kind = "capability"
+stim = "Rewriting circuits (decomposed, inverse, without_noise, with_inlined_feedback, flattened, without_tags, time_reversed_for_flows) are methods of the Python package only."
+ours = "Commands: simplify, inverse, remove_noise, inline_feedback, flatten, remove_tags, time_reverse."
+why = "Someone with the program alone, without Python, can use them."
+input = "printf 'H 0\\nX_ERROR(0.1) 0\\nM 0\\n' | rattlestim remove_noise"
+docs = "doc/stim.pyi; docs/COMMANDS.md."
+option = "none"
+commands = ["simplify", "inverse", "remove_noise", "inline_feedback", "flatten", "remove_tags", "time_reverse"]
+flags = ["--dem", "--flow", "--flow_file", "--flows_out", "--dont_turn_measurements_into_resets"]
+covered_by = "check_commands.sh"
+  [[entry.run]]
+  side = "ours"
+  args = ["remove_noise"]
+  stdin = "H 0\nX_ERROR(0.1) 0\nM 0\n"
+  out = "H 0\nM 0"
+  [[entry.run]]
+  side = "stim"
+  args = ["remove_noise"]
+  rc = 1
+
+[[entry]]
+name = "commands-understand-circuit"
+kind = "capability"
+stim = "Questions about a circuit (counts, flow_generators, has_flow, missing_detectors, detecting_regions, count_determined_measurements, coordinates) are methods of the Python package only."
+ours = "Commands: stats, flows, has_flow, missing_detectors, detecting_regions, count_determined, coordinates."
+why = "Someone with the program alone, without Python, can use them."
+input = "printf 'H 0\\n' | rattlestim flows"
+docs = "doc/stim.pyi; docs/COMMANDS.md."
+option = "none"
+commands = ["stats", "flows", "has_flow", "missing_detectors", "detecting_regions", "count_determined", "coordinates"]
+flags = ["--unsigned", "--unknown_input", "--targets", "--ticks", "--ignore_anticommutation_errors", "--only"]
+covered_by = "check_commands.sh"
+  [[entry.run]]
+  side = "ours"
+  args = ["flows"]
+  stdin = "H 0\n"
+  out = "X -> Z\nZ -> X"
+  [[entry.run]]
+  side = "stim"
+  args = ["flows"]
+  rc = 1
+
+[[entry]]
+name = "commands-weak-spots"
+kind = "capability"
+stim = "The searches for logical errors and their MaxSAT problems are methods of the Python package only."
+ours = "Commands: shortest_error, undetectable_errors, sat_problem."
+why = "Someone with the program alone, without Python, can use them."
+input = "printf 'R 0\\nX_ERROR(0.1) 0\\nM 0\\nOBSERVABLE_INCLUDE(0) rec[-1]\\n' | rattlestim sat_problem"
+docs = "doc/stim.pyi; docs/COMMANDS.md."
+option = "none"
+commands = ["shortest_error", "undetectable_errors", "sat_problem"]
+flags = ["--ignore_ungraphlike_errors", "--canonicalize_circuit_errors", "--dont_explore_detection_event_sets_with_size_above", "--dont_explore_edges_with_degree_above", "--dont_explore_edges_increasing_symptom_degree", "--likeliest", "--quantization", "--format"]
+covered_by = "check_commands.sh"
+  [[entry.run]]
+  side = "ours"
+  args = ["sat_problem"]
+  stdin = "R 0\nX_ERROR(0.1) 0\nM 0\nOBSERVABLE_INCLUDE(0) rec[-1]\n"
+  out = "p wcnf 1 2 3\n1 -1 0\n3 1 0"
+  [[entry.run]]
+  side = "stim"
+  args = ["sat_problem"]
+  rc = 1
+
+[[entry]]
+name = "commands-export-convert"
+kind = "capability"
+stim = "Exports and conversions (to_qasm, to_quirk_url, to_crumble_url, tableaus, state vectors, Pauli propagation) are methods of the Python package only."
+ours = "Commands: export, tableau, stabilizers, state_vector, propagate."
+why = "Someone with the program alone, without Python, can use them."
+input = "printf 'H 0\\n' | rattlestim tableau"
+docs = "doc/stim.pyi; docs/COMMANDS.md."
+option = "none"
+commands = ["export", "tableau", "stabilizers", "state_vector", "propagate"]
+flags = ["--to", "--open_qasm_version", "--skip_dets_and_obs", "--skip_detectors", "--mark", "--from", "--method", "--endian", "--ignore_noise", "--ignore_measurement", "--ignore_reset", "--allow_redundant", "--allow_underconstrained", "--canonicalize", "--pauli", "--before"]
+covered_by = "check_commands.sh"
+  [[entry.run]]
+  side = "ours"
+  args = ["tableau"]
+  stdin = "H 0\n"
+  out = "+-xz-\n| ++\n| ZX"
+  [[entry.run]]
+  side = "stim"
+  args = ["tableau"]
+  rc = 1
+
+[[entry]]
+name = "flags-as-stim"
+kind = "capability"
+stim = "These flags."
+ours = "The same flags, taken as Stim takes them. Listed here so that the list accounts for every flag in the source; this entry is no difference."
+why = "Stim's command line is ported whole but for diagram."
+input = "rattlestim help"
+docs = "doc/usage_command_line.md."
+option = "none"
+covered_by = "check_cli.sh rows 2 to 5"
+flags = ["--allow_gauge_detectors", "--analyze_errors", "--append_observables", "--approximate_disjoint_errors", "--bits_per_shot", "--block_decompose_from_introducing_remnant_edges", "--circuit", "--code", "--convert", "--decompose_errors", "--dem", "--dem_filter", "--detect", "--detector_hypergraph", "--distance", "--err_out", "--err_out_format", "--explain_errors", "--filter_coords", "--fold_loops", "--frame0", "--gen", "--help", "--ignore_decomposition_failures", "--in_format", "--m2d", "--num_detectors", "--num_measurements", "--num_observables", "--obs_out", "--obs_out_format", "--out_format", "--prepend_observables", "--ran_without_feedback", "--remove_noise", "--repl", "--replay_err_in", "--replay_err_in_format", "--rounds", "--sample", "--seed", "--shots", "--single", "--skip_loop_folding", "--skip_reference_sample", "--sweep", "--sweep_format", "--task", "--tick", "--type", "--types"]
+not_run = "No difference to show; check_cli.sh compares these command lines."
+
+# ───────────────────────────── speed (nothing timed again here) ─────────────────────────────
+
+[[entry]]
+name = "speed-port-hot-spots"
+kind = "speed"
+stim = "std::mt19937_64 refill; `/` and `%` to split a noise hit."
+ours = "The generator refills in three loops without remainders; a hit is split with one division; three small functions are inlined. Same output."
+why = "Noise drawing is most of sampling time."
+input = "sample on three of the circuits of check/cases"
+docs = "doc/usage_command_line.md, sample."
+option = "none"
+covered_by = "check_bytes.sh"
+not_run = "Speed. Measured against the port before the change."
+
+[[entry]]
+name = "speed-lane-swap"
+kind = "speed"
+stim = "A transpose step written with vector instructions."
+ours = "The port's lane swap was rewritten to avoid writing lanes one at a time and reading them back."
+why = "That made the processor wait."
+input = "sample / detect on small circuits"
+docs = "proofs/speedups/REPORT.md, speedup 1."
+option = "none"
+covered_by = "proofs/speedups (proved to give the same results); check_bytes.sh"
+not_run = "Speed. No separate timing is recorded."
+
+[[entry]]
+name = "speed-bit-index"
+kind = "speed"
+stim = "Flips a noise bit through its table types."
+ours = "Indexes the bit directly."
+why = "One step per hit."
+input = "noisy sampling"
+docs = "proofs/speedups/REPORT.md, speedup 2."
+option = "none"
+covered_by = "proofs/speedups (proved to give the same results)"
+not_run = "Speed. No separate timing is recorded."
+
+[[entry]]
+name = "speed-rows-in-use"
+kind = "speed"
+stim = "Transposes the whole result table."
+ours = "Transposes only the rows that hold results."
+why = "Tables are padded to the word width; a few rows became hundreds."
+input = "sample with few measurements"
+docs = "proofs/speedups/REPORT.md, speedup 3 (the bytes written are proved equal if both versions return)."
+option = "none"
+covered_by = "proofs/speedups; check_bytes.sh"
+not_run = "Speed. No separate timing is recorded."
+
+[[entry]]
+name = "speed-fast-draw"
+kind = "speed"
+stim = "Stim's method."
+ours = "With stim/fast_draw, on the d5 and d9 surface codes: sample_dem is over 7 times as fast as the default build at 0.01% noise and about 1.3 to 1.5 times at 1%; detect about 2 times at 1%, and a little slower at 0.01%. At 10% noise on d5, sample_dem takes 2.8 times as long."
+why = "Rare faults can be drawn by gaps."
+input = "see the option fast-draw"
+docs = "docs/DESIGN.md, D2."
+option = "build: stim/fast_draw"
+covered_by = "check_fast.sh row 6"
+not_run = "Speed. Measured against our default build, pinned to one core, medians of 7, on an Intel Core Ultra 9 285."
+
+# ───────────────────────────── missing ─────────────────────────────
+
+[[entry]]
+name = "diagram"
+kind = "missing"
+stim = "`stim diagram` draws circuits, models and match graphs."
+ours = "Refused: diagrams are coming."
+why = "Not ported yet."
+input = "rattlestim diagram"
+docs = "doc/usage_command_line.md, diagram."
+option = "none"
+covered_by = "check_cli.sh row 4"
+  [[entry.run]]
+  side = "stim"
+  args = ["diagram", "--type", "timeline-text"]
+  stdin = "H 0\n"
+  has = ["H"]
+  [[entry.run]]
+  side = "ours"
+  args = ["diagram", "--type", "timeline-text"]
+  stdin = "H 0\n"
+  rc = 1
+  has = ["not ported"]
+
+[[entry]]
+name = "python-package"
+kind = "missing"
+stim = "A Python package (and the Cirq glue and sinter), and a C++ library."
+ours = "A command line program and Rattle crates. No Python package. Most of the Python-only features are commands here, but not all."
+why = "Out of scope of the port."
+input = "import stim"
+docs = "doc/stim.pyi."
+option = "none"
+covered_by = "none"
+not_run = "There is nothing of ours to run."

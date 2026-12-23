@@ -1,0 +1,98 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_vs_amplitudes.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `circuit_vs_amplitudes.test.cc`. The random scale factors are our generator's.
+
+#![dialect(Rust)]
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::stabilizers::tableau::Tableau;
+use crate::util_bot::test_util::{independent_test_rng, uniform_real, Runner};
+use crate::util_top::circuit_vs_amplitudes::{circuit_to_output_state_vector, stabilizer_state_vector_to_circuit};
+
+fn parse(data: &GateDataMap, text: &str) -> Circuit {
+    Circuit::from_text(data, text).unwrap()
+}
+
+fn same(a: &[(f32, f32)], b: &[(f32, f32)]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.0 == y.0 && x.1 == y.1)
+}
+
+fn expect(data: &GateDataMap, vector: &[(f32, f32)], little_endian: bool, text: &str) {
+    let circuit = stabilizer_state_vector_to_circuit(data, vector, little_endian).unwrap();
+    assert!(circuit.equals(&parse(data, text)));
+}
+
+/// The state vector of a random stabilizer state on `n` qubits.
+fn random_vector(data: &GateDataMap, rng: &mut crate::util_bot::mt19937_64::Mt19937_64, n: usize, little_endian: bool) -> Vec<(f32, f32)> {
+    let mut sim: TableauSimulator<1> = TableauSimulator::new(data, independent_test_rng(), n, 0);
+    sim.inv_state = Tableau::<1>::random(n, rng);
+    sim.to_state_vector(little_endian)
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    let h = 0.5f32.sqrt();
+    let o: (f32, f32) = (0.0, 0.0);
+    let one: (f32, f32) = (1.0, 0.0);
+
+    t.start("conversions.stabilizer_state_vector_to_circuit_basic");
+    assert!(stabilizer_state_vector_to_circuit(&data, &[], false).is_err());
+    assert!(stabilizer_state_vector_to_circuit(&data, &[o], false).is_err());
+    expect(&data, &[one], false, "");
+    expect(&data, &[(-1.0, 0.0)], false, "");
+    expect(&data, &[(0.0, 1.0), o], false, "I 0");
+    expect(&data, &[o, one], false, "X 0");
+    expect(&data, &[(h, 0.0), (h, 0.0)], false, "H 0");
+    expect(&data, &[o, one, o, o], false, "X 1");
+    expect(&data, &[o, o, one, o], false, "X 0\nI 1");
+    expect(&data, &[o, one, o, o], true, "X 0\nI 1");
+    expect(&data, &[o, o, one, o], true, "X 1");
+    expect(&data, &[(h, 0.0), (0.0, h)], true, "H 0\nS 0");
+    expect(&data, &[(h, 0.0), (0.0, -h)], true, "H 0\nS_DAG 0");
+    expect(&data, &[(h, 0.0), (-h, 0.0)], true, "H 0\nZ 0");
+
+    t.start("conversions.stabilizer_state_vector_to_circuit_fuzz_round_trip");
+    {
+        let mut rng = independent_test_rng();
+        for little_endian in [false, true] {
+            for n in 0..5 {
+                let desired = random_vector(&data, &mut rng, n, little_endian);
+                let circuit = stabilizer_state_vector_to_circuit(&data, &desired, little_endian).unwrap();
+                let actual = circuit_to_output_state_vector(&data, &circuit, little_endian).unwrap();
+                assert!(same(&actual, &desired));
+            }
+        }
+    }
+
+    t.start("conversions.stabilizer_state_vector_to_circuit_unnormalized_fuzz_round_trip");
+    {
+        let mut rng = independent_test_rng();
+        for i in 0..100 {
+            let n = i % 5;
+            let desired = random_vector(&data, &mut rng, n, true);
+
+            // Unnormalize by multiplying by a random non-zero factor.
+            let mut scale = (0.0f32, 0.0f32);
+            while scale.0 * scale.0 + scale.1 * scale.1 < 0.01 {
+                scale = ((uniform_real(&mut rng) * 2000.0 - 1000.0) as f32, (uniform_real(&mut rng) * 2000.0 - 1000.0) as f32);
+            }
+            let scaled: Vec<(f32, f32)> =
+                desired.iter().map(|c| (c.0 * scale.0 - c.1 * scale.1, c.0 * scale.1 + c.1 * scale.0)).collect();
+
+            let circuit = stabilizer_state_vector_to_circuit(&data, &scaled, true).unwrap();
+            let actual = circuit_to_output_state_vector(&data, &circuit, true).unwrap();
+            assert!(same(&actual, &desired));
+        }
+    }
+
+    t.start("conversions.circuit_to_output_state_vector");
+    let vector = |text: &str, little_endian: bool| {
+        circuit_to_output_state_vector(&data, &parse(&data, text), little_endian).unwrap()
+    };
+    assert!(same(&vector("", false), &[one]));
+    assert!(same(&vector("H 0 1", false), &[(0.5, 0.0), (0.5, 0.0), (0.5, 0.0), (0.5, 0.0)]));
+    assert!(same(&vector("X 1", false), &[o, one, o, o]));
+    assert!(same(&vector("X 1", true), &[o, o, one, o]));
+}

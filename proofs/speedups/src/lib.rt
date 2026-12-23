@@ -1,0 +1,11 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Copies of the code before and after each speedup, with contracts. `tie.py` checks that they are copies.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod memory;
+pub mod new;
+pub mod old;
+pub mod same;
+pub mod writer;

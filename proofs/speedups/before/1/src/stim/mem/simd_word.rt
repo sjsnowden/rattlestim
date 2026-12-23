@@ -1,0 +1,162 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_word.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
+
+pub type SimdWord<const L: usize> = Simd<u64, L>;
+
+pub fn min_bits_to_num_bits_padded<const L: usize>(min_bits: usize) -> usize {
+    (min_bits + (64 * L - 1)) & !(64 * L - 1)
+}
+
+pub fn min_bits_to_num_simd_words<const L: usize>(min_bits: usize) -> usize {
+    min_bits_to_num_bits_padded::<L>(min_bits) / (64 * L)
+}
+
+pub fn zero<const L: usize>() -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    Simd::splat(0)
+}
+
+pub fn popcount<const L: usize>(word: SimdWord<L>) -> u32
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let a = word.to_array();
+    let mut n = 0;
+    for k in 0..L {
+        n += a[k].count_ones();
+    }
+    n
+}
+
+pub fn not_zero<const L: usize>(word: SimdWord<L>) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let a = word.to_array();
+    let mut acc = 0;
+    for k in 0..L {
+        acc |= a[k];
+    }
+    acc != 0
+}
+
+pub fn shifted<const L: usize>(word: SimdWord<L>, offset: i32) -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut w = word.to_array();
+    let mut offset = offset;
+    while offset <= -64 {
+        for k in 0..L {
+            w[k] = if k + 1 < L { w[k + 1] } else { 0 };
+        }
+        offset += 64;
+    }
+    while offset >= 64 {
+        let mut k = L;
+        while k > 0 {
+            k -= 1;
+            w[k] = if k > 0 { w[k - 1] } else { 0 };
+        }
+        offset -= 64;
+    }
+    if offset < 0 {
+        let s = (-offset) as u32;
+        for k in 0..L {
+            let above = if k + 1 < L { w[k + 1] << (64 - s) } else { 0 };
+            w[k] = (w[k] >> s) | above;
+        }
+    } else if offset > 0 {
+        let s = offset as u32;
+        let mut k = L;
+        while k > 0 {
+            k -= 1;
+            let below = if k > 0 { w[k - 1] >> (64 - s) } else { 0 };
+            w[k] = (w[k] << s) | below;
+        }
+    }
+    Simd::from_array(w)
+}
+
+pub fn shl<const L: usize>(word: SimdWord<L>, offset: u64) -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    shifted(word, offset as i32)
+}
+
+pub fn shr<const L: usize>(word: SimdWord<L>, offset: u64) -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    shifted(word, -(offset as i32))
+}
+
+pub fn less_than<const L: usize>(a: SimdWord<L>, b: SimdWord<L>) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let x = a.to_array();
+    let y = b.to_array();
+    let mut k = L;
+    while k > 0 {
+        k -= 1;
+        if x[k] != y[k] {
+            return x[k] < y[k];
+        }
+    }
+    false
+}
+
+pub fn inplace_transpose_square<const L: usize>(data: &mut [SimdWord<L>], start: usize, stride: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    transpose_pass(data, start, stride, 1, 0x5555555555555555);
+    transpose_pass(data, start, stride, 2, 0x3333333333333333);
+    transpose_pass(data, start, stride, 4, 0x0F0F0F0F0F0F0F0F);
+    transpose_pass(data, start, stride, 8, 0x00FF00FF00FF00FF);
+    transpose_pass(data, start, stride, 16, 0x0000FFFF0000FFFF);
+    transpose_pass(data, start, stride, 32, 0x00000000FFFFFFFF);
+    let mut b = 1;
+    while b < L {
+        for k in 0..64 * L {
+            if k & (64 * b) == 0 {
+                let i = start + k * stride;
+                let j = start + (k + 64 * b) * stride;
+                let mut x = data[i].to_array();
+                let mut y = data[j].to_array();
+                for lane in 0..L {
+                    if lane & b != 0 {
+                        core::mem::swap(&mut x[lane], &mut y[lane ^ b]);
+                    }
+                }
+                data[i] = Simd::from_array(x);
+                data[j] = Simd::from_array(y);
+            }
+        }
+        b <<= 1;
+    }
+}
+
+fn transpose_pass<const L: usize>(data: &mut [SimdWord<L>], start: usize, stride: usize, shift: usize, mask: u64)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let m: SimdWord<L> = Simd::splat(mask);
+    let not_m: SimdWord<L> = Simd::splat(!mask);
+    let s: SimdWord<L> = Simd::splat(shift as u64);
+    for k in 0..64 * L {
+        if k & shift == 0 {
+            let i = start + k * stride;
+            let j = start + (k + shift) * stride;
+            let x = data[i];
+            let y = data[j];
+            data[i] = (x & m) | ((y & m) << s);
+            data[j] = ((x & not_m) >> s) | (y & not_m);
+        }
+    }
+}

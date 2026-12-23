@@ -1,0 +1,22 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Runs the ported unit tests of the stabilizers folder. A failed assertion aborts after the test's name was
+//! printed.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use stim::stabilizers;
+use stim::util_bot::test_util::Runner;
+
+fn main() {
+    let mut t = Runner::new();
+    stabilizers::pauli_string_test::run(&mut t);
+    stabilizers::pauli_string_ref_test::run(&mut t);
+    stabilizers::flex_pauli_string_test::run(&mut t);
+    stabilizers::pauli_string_iter_test::run(&mut t);
+    stabilizers::tableau_test::run(&mut t);
+    stabilizers::tableau_iter_test::run(&mut t);
+    stabilizers::flow_test::run(&mut t);
+    stabilizers::clifford_string_test::run(&mut t);
+    println!("{} tests passed", t.count);
+}

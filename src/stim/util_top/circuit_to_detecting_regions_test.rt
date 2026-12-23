@@ -1,0 +1,29 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_to_detecting_regions.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `circuit_to_detecting_regions.test.cc`.
+
+#![dialect(Rust)]
+
+use std::collections::BTreeSet;
+
+use crate::circuit::circuit::Circuit;
+use crate::dem::dem_instruction::DemTarget;
+use crate::gates::gates::GateDataMap;
+use crate::util_bot::test_util::Runner;
+use crate::util_top::circuit_to_detecting_regions::circuit_to_detecting_regions;
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+
+    t.start("circuit_to_detecting_regions.simple");
+    let circuit = Circuit::from_text(&data, "H 0\nTICK\nCX 0 1\nTICK\nMXX 0 1\nDETECTOR rec[-1]").unwrap();
+    let targets = BTreeSet::from([DemTarget::relative_detector_id(0)]);
+    let ticks = BTreeSet::from([0u64, 1]);
+    let actual = circuit_to_detecting_regions::<4>(&data, &circuit, &targets, &ticks, false).unwrap();
+    // Stim's test writes these down and does not compare them. We do.
+    assert!(actual.len() == 1);
+    let by_tick = &actual[&DemTarget::relative_detector_id(0)];
+    assert!(by_tick.len() == 2);
+    assert!(by_tick[&0].str() == "+X_");
+    assert!(by_tick[&1].str() == "+XX");
+}

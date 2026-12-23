@@ -1,0 +1,23 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod Writing ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    List, Some, None, [], inl, inr, length, refl, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌, ◌+◌
+use Rattle.speedups.crate.needs as needs
+from Rattle.speedups.specs use Word, xored
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub memory-xor_assign-returns {𝓁} : needs.memory-xor_assign-returns-goal {𝓁}
+memory-xor_assign-returns generics known fits =
+  known.end-a
+  ∙ sym (ap (λ rest. rest.new) lent)
+  ∙ known.loop-x.invariant.1 (grind only (known.next.ensures.value, known.in-None.is, enough))
+  ∙ (λ t. xored (lent t).old (other t))
+  where
+    lent : known.into_iter.result.left.rest ≡ record { old = known.args.a.old; new = known.borrow-iter_mut.new }
+    lent = cc only (known.into_iter.ensures.value, known.zip.ensures.left, known.iter_mut.ensures.value.0)
+    other : known.into_iter.result.right ≡ known.args.b.now
+    other = cc only (known.into_iter.ensures.value, known.zip.ensures.right, known.iter.ensures.value)
+    enough : length known.loop-x.x-iterator.left.rest.old ≤ length known.loop-x.x-iterator.right
+    enough = known.loop-x.invariant.0 (omega only (fits, ap (λ rest. length rest.old) lent, ap length other))

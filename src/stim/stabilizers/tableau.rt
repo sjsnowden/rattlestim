@@ -1,0 +1,1215 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/tableau.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `tableau.{h,inl}`: a stabilizer tableau, and what each X and Z observable is turned into by the
+//! Clifford operation it stands for.
+//!
+//! Stim's `tableau.xs[q]` is a reference that may be held beside another into the same half. Here `xs.row(q)`
+//! reads and `xs.row_mut(q)` writes one row, and `xs.with_two_rows(a, b, ..)` writes two different rows at once.
+//!
+//! `do_tableau` of a Pauli string and `Gate::tableau` are here too, so that the Pauli string and the gates do
+//! not depend on the tableau.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::gates::gate_type::GATE_IS_UNITARY;
+use crate::gates::gates::{Gate, GateDataMap};
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as range;
+use crate::mem::simd_word::min_bits_to_num_simd_words;
+use crate::simulators::vector_simulator::VectorSimulator;
+use crate::stabilizers::pauli_string::{pauli_xz_to_xyz, PauliString};
+use crate::stabilizers::pauli_string_ref::{PauliStringRef, PauliStringView, SignRef};
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// The images of the X observables, or of the Z observables.
+#[derive(Clone, Debug)]
+pub struct TableauHalf<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_qubits: usize,
+    pub xt: SimdBitTable<L>,
+    pub zt: SimdBitTable<L>,
+    pub signs: SimdBits<L>,
+}
+
+impl<const L: usize> TableauHalf<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(num_qubits: usize) -> TableauHalf<L> {
+        TableauHalf {
+            num_qubits,
+            xt: SimdBitTable::new(num_qubits, num_qubits),
+            zt: SimdBitTable::new(num_qubits, num_qubits),
+            signs: SimdBits::new(num_qubits),
+        }
+    }
+
+    /// The words that the qubits in use reach into.
+    pub fn num_words(&self) -> usize {
+        min_bits_to_num_simd_words::<L>(self.num_qubits)
+    }
+
+    pub fn row(&self, q: usize) -> PauliStringView<'_, L> {
+        let nw = self.num_words();
+        PauliStringView {
+            num_qubits: self.num_qubits,
+            sign: self.signs.get(q),
+            xs: &self.xt.row(q)[..nw],
+            zs: &self.zt.row(q)[..nw],
+        }
+    }
+
+    pub fn row_mut(&mut self, q: usize) -> PauliStringRef<'_, L> {
+        let nw = self.num_words();
+        PauliStringRef {
+            num_qubits: self.num_qubits,
+            sign: SignRef::Bit(self.signs.bit(q)),
+            xs: &mut self.xt.row_mut(q)[..nw],
+            zs: &mut self.zt.row_mut(q)[..nw],
+        }
+    }
+
+    /// Stim's `half[a]` and `half[b]` held at once, for `a != b`. The two signs may be bits of one word, which
+    /// only one reference can borrow, so `body` is given a `bool` for each and they are written back after it.
+    pub fn with_two_rows<F>(&mut self, a: usize, b: usize, body: F)
+    where
+        F: FnOnce(&mut PauliStringRef<'_, L>, &mut PauliStringRef<'_, L>),
+    {
+        let nw = self.num_words();
+        let num_qubits = self.num_qubits;
+        let mut sign_a = self.signs.get(a);
+        let mut sign_b = self.signs.get(b);
+        {
+            let (xa, xb) = self.xt.two_rows_mut(a, b);
+            let (za, zb) = self.zt.two_rows_mut(a, b);
+            let mut row_a =
+                PauliStringRef { num_qubits, sign: SignRef::Owned(&mut sign_a), xs: &mut xa[..nw], zs: &mut za[..nw] };
+            let mut row_b =
+                PauliStringRef { num_qubits, sign: SignRef::Owned(&mut sign_b), xs: &mut xb[..nw], zs: &mut zb[..nw] };
+            body(&mut row_a, &mut row_b);
+        }
+        self.signs.set(a, sign_a);
+        self.signs.set(b, sign_b);
+    }
+
+    pub fn set_row(&mut self, q: usize, value: &PauliString<L>) {
+        self.row_mut(q).assign(value.view());
+    }
+}
+
+/// Which half a row is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Half {
+    Xs,
+    Zs,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tableau<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_qubits: usize,
+    pub xs: TableauHalf<L>,
+    pub zs: TableauHalf<L>,
+}
+
+/// `std::uniform_real_distribution<double>(0, 1)`, to the precision that matters here: the random tableaus
+/// are not held against Stim's bytes.
+fn uniform_01(rng: &mut Mt19937_64) -> f64 {
+    (rng.next_u64() >> 11) as f64 / 9007199254740992.0
+}
+
+/// Samples a vector of bits and a permutation from a skewed distribution.
+///
+/// Reference: Sergey Bravyi and Dmitri Maslov, "Hadamard-free circuits expose the structure of the Clifford
+/// group", https://arxiv.org/abs/2003.09412
+fn sample_qmallows(n: usize, rng: &mut Mt19937_64) -> (Vec<bool>, Vec<usize>) {
+    let mut hada: Vec<bool> = Vec::new();
+    let mut permutation: Vec<usize> = Vec::new();
+    let mut remaining_indices: Vec<usize> = Vec::new();
+    for k in 0..n {
+        remaining_indices.push(k);
+    }
+    for _i in 0..n {
+        let m = remaining_indices.len();
+        let u = uniform_01(rng);
+        let mut eps = 1.0f64;
+        for _j in 0..m {
+            eps *= 0.25;
+        }
+        let mut k = (-(u + (1.0 - u) * eps).log2().ceil()) as usize;
+        hada.push(k < m);
+        if k >= m {
+            k = (2 * m).saturating_sub(k + 1);
+        }
+        permutation.push(remaining_indices[k]);
+        remaining_indices.remove(k);
+    }
+    (hada, permutation)
+}
+
+/// Samples a random valid stabilizer tableau.
+///
+/// Reference: Sergey Bravyi and Dmitri Maslov, as above.
+fn random_stabilizer_tableau_raw<const L: usize>(n: usize, rng: &mut Mt19937_64) -> SimdBitTable<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let (hada, perm) = sample_qmallows(n, rng);
+
+    let mut symmetric = SimdBitTable::<L>::new(n, n);
+    for row in 0..n {
+        range::randomize(symmetric.row_mut(row), row + 1, rng);
+        for col in 0..row {
+            let b = symmetric.get(row, col);
+            symmetric.set(col, row, b);
+        }
+    }
+
+    let mut symmetric_m = SimdBitTable::<L>::new(n, n);
+    for row in 0..n {
+        range::randomize(symmetric_m.row_mut(row), row + 1, rng);
+        let diagonal = symmetric_m.get(row, row) && hada[row];
+        symmetric_m.set(row, row, diagonal);
+        for col in 0..row {
+            let mut b = hada[row] && hada[col];
+            b |= hada[row] && !hada[col] && perm[row] < perm[col];
+            b |= !hada[row] && hada[col] && perm[row] > perm[col];
+            let v = symmetric_m.get(row, col) && b;
+            symmetric_m.set(row, col, v);
+            symmetric_m.set(col, row, v);
+        }
+    }
+
+    let mut lower = SimdBitTable::<L>::identity(n);
+    for row in 0..n {
+        range::randomize(lower.row_mut(row), row, rng);
+    }
+
+    let mut lower_m = SimdBitTable::<L>::identity(n);
+    for row in 0..n {
+        range::randomize(lower_m.row_mut(row), row, rng);
+        for col in 0..row {
+            let mut b = !hada[row] && hada[col];
+            b |= hada[row] && hada[col] && perm[row] > perm[col];
+            b |= !hada[row] && !hada[col] && perm[row] < perm[col];
+            let v = lower_m.get(row, col) && b;
+            lower_m.set(row, col, v);
+        }
+    }
+
+    let prod = symmetric.square_mat_mul(&lower, n);
+    let prod_m = symmetric_m.square_mat_mul(&lower_m, n);
+
+    let mut inv = lower.inverse_assuming_lower_triangular(n);
+    let mut inv_m = lower_m.inverse_assuming_lower_triangular(n);
+    inv.do_square_transpose();
+    inv_m.do_square_transpose();
+
+    let zero = SimdBitTable::<L>::new(n, n);
+    let fused = SimdBitTable::from_quadrants(n, &lower, &zero, &prod, &inv);
+    let fused_m = SimdBitTable::from_quadrants(n, &lower_m, &zero, &prod_m, &inv_m);
+
+    let mut u = SimdBitTable::<L>::new(2 * n, 2 * n);
+
+    // Apply permutation.
+    for row in 0..n {
+        for col in 0..2 * n {
+            u.set(row, col, fused.get(perm[row], col));
+            u.set(row + n, col, fused.get(perm[row] + n, col));
+        }
+    }
+    // Apply Hadamards.
+    for row in 0..n {
+        if hada[row] {
+            for col in 0..2 * n {
+                let a = u.get(row, col);
+                let b = u.get(row + n, col);
+                u.set(row, col, b);
+                u.set(row + n, col, a);
+            }
+        }
+    }
+
+    fused_m.square_mat_mul(&u, 2 * n)
+}
+
+impl<const L: usize> Tableau<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    /// The identity operation.
+    pub fn new(num_qubits: usize) -> Tableau<L> {
+        let mut result = Tableau {
+            num_qubits,
+            xs: TableauHalf::new(num_qubits),
+            zs: TableauHalf::new(num_qubits),
+        };
+        for q in 0..num_qubits {
+            result.xs.xt.set(q, q, true);
+            result.zs.zt.set(q, q, true);
+        }
+        result
+    }
+
+    pub fn identity(num_qubits: usize) -> Tableau<L> {
+        Tableau::new(num_qubits)
+    }
+
+    pub fn half(&self, half: Half) -> &TableauHalf<L> {
+        match half {
+            Half::Xs => &self.xs,
+            Half::Zs => &self.zs,
+        }
+    }
+
+    pub fn half_mut(&mut self, half: Half) -> &mut TableauHalf<L> {
+        match half {
+            Half::Xs => &mut self.xs,
+            Half::Zs => &mut self.zs,
+        }
+    }
+
+    pub fn eval_y_obs(&self, qubit: usize) -> PauliString<L> {
+        let mut result = self.xs.row(qubit).to_owned_string();
+        let mut log_i = result.ref_mut().inplace_right_mul_returning_log_i_scalar(self.zs.row(qubit));
+        log_i = log_i.wrapping_add(1);
+        assert!(log_i & 1 == 0);
+        if log_i & 2 != 0 {
+            result.sign ^= true;
+        }
+        result
+    }
+
+    pub fn y_output(&self, input_index: usize) -> PauliString<L> {
+        self.eval_y_obs(input_index)
+    }
+
+    /// Stim's `operator<<`.
+    pub fn str(&self) -> String {
+        let mut out = String::from("+-");
+        for _k in 0..self.num_qubits {
+            out.push_str("xz-");
+        }
+        out.push_str("\n|");
+        for k in 0..self.num_qubits {
+            out.push(' ');
+            out.push(if self.xs.signs.get(k) { '-' } else { '+' });
+            out.push(if self.zs.signs.get(k) { '-' } else { '+' });
+        }
+        for q in 0..self.num_qubits {
+            out.push_str("\n|");
+            for k in 0..self.num_qubits {
+                out.push(' ');
+                out.push(table_char(self.xs.xt.get(k, q), self.xs.zt.get(k, q)));
+                out.push(table_char(self.zs.xt.get(k, q), self.zs.zt.get(k, q)));
+            }
+        }
+        out
+    }
+
+    /// Grows the tableau, or leaves it the same, with identity along the diagonal of what is new.
+    pub fn expand(&mut self, new_num_qubits: usize, resize_pad_factor: f64) {
+        assert!(new_num_qubits >= self.num_qubits);
+        assert!(resize_pad_factor >= 1.0);
+        let old_num_qubits = self.num_qubits;
+
+        // If the new qubits fit inside the padding, just extend into it.
+        if new_num_qubits <= self.xs.xt.num_major_bits_padded() {
+            self.num_qubits = new_num_qubits;
+            self.xs.num_qubits = new_num_qubits;
+            self.zs.num_qubits = new_num_qubits;
+            for k in old_num_qubits..new_num_qubits {
+                self.xs.xt.set(k, k, true);
+                self.zs.zt.set(k, k, true);
+            }
+            return;
+        }
+
+        let old_num_words = self.xs.xt.num_simd_words_major;
+        let mut grown = Tableau::<L>::new((new_num_qubits as f64 * resize_pad_factor) as usize);
+        grown.num_qubits = new_num_qubits;
+        grown.xs.num_qubits = new_num_qubits;
+        grown.zs.num_qubits = new_num_qubits;
+        grown.xs.signs.word_range_mut(0, old_num_words).copy_from_slice(self.xs.signs.word_range_ref(0, old_num_words));
+        grown.zs.signs.word_range_mut(0, old_num_words).copy_from_slice(self.zs.signs.word_range_ref(0, old_num_words));
+        for k in 0..old_num_qubits {
+            grown.xs.xt.row_mut(k)[..old_num_words].copy_from_slice(&self.xs.xt.row(k)[..old_num_words]);
+            grown.xs.zt.row_mut(k)[..old_num_words].copy_from_slice(&self.xs.zt.row(k)[..old_num_words]);
+            grown.zs.xt.row_mut(k)[..old_num_words].copy_from_slice(&self.zs.xt.row(k)[..old_num_words]);
+            grown.zs.zt.row_mut(k)[..old_num_words].copy_from_slice(&self.zs.zt.row(k)[..old_num_words]);
+        }
+        *self = grown;
+    }
+
+    pub fn from_pauli_string(pauli_string: &PauliString<L>) -> Tableau<L> {
+        let mut tableau = Tableau::identity(pauli_string.num_qubits);
+        tableau.xs.signs = pauli_string.zs.clone();
+        tableau.zs.signs = pauli_string.xs.clone();
+        tableau
+    }
+
+    /// A single qubit operation from the images of X and Z, such as `"-X"` or `"+Y"`.
+    pub fn gate1(x: &str, z: &str) -> Tableau<L> {
+        let mut result = Tableau::new(1);
+        result.xs.set_row(0, &PauliString::from_str(x).unwrap());
+        result.zs.set_row(0, &PauliString::from_str(z).unwrap());
+        result
+    }
+
+    /// A two qubit operation from the images of XI, ZI, IX and IZ.
+    pub fn gate2(x1: &str, z1: &str, x2: &str, z2: &str) -> Tableau<L> {
+        let mut result = Tableau::new(2);
+        result.xs.set_row(0, &PauliString::from_str(x1).unwrap());
+        result.zs.set_row(0, &PauliString::from_str(z1).unwrap());
+        result.xs.set_row(1, &PauliString::from_str(x2).unwrap());
+        result.zs.set_row(1, &PauliString::from_str(z2).unwrap());
+        result
+    }
+
+    /// Stim's `operator==`: the words that the qubits in use reach into.
+    pub fn equals(&self, other: &Tableau<L>) -> bool {
+        if self.num_qubits != other.num_qubits {
+            return false;
+        }
+        let nw = min_bits_to_num_simd_words::<L>(self.num_qubits);
+        for k in 0..self.num_qubits {
+            if !range::equals(&self.xs.xt.row(k)[..nw], &other.xs.xt.row(k)[..nw])
+                || !range::equals(&self.xs.zt.row(k)[..nw], &other.xs.zt.row(k)[..nw])
+                || !range::equals(&self.zs.xt.row(k)[..nw], &other.zs.xt.row(k)[..nw])
+                || !range::equals(&self.zs.zt.row(k)[..nw], &other.zs.zt.row(k)[..nw])
+            {
+                return false;
+            }
+        }
+        range::equals(self.xs.signs.word_range_ref(0, nw), other.xs.signs.word_range_ref(0, nw))
+            && range::equals(self.zs.signs.word_range_ref(0, nw), other.zs.signs.word_range_ref(0, nw))
+    }
+
+    /// Returns the result of applying the tableau to `gathered_input` scattered to `scattered_indices`.
+    pub fn scatter_eval(&self, gathered_input: PauliStringView<'_, L>, scattered_indices: &[usize]) -> PauliString<L> {
+        assert!(gathered_input.num_qubits == scattered_indices.len());
+        let mut result = PauliString::<L>::new(self.num_qubits);
+        result.sign = gathered_input.sign;
+        for k_gathered in 0..gathered_input.num_qubits {
+            let k_scattered = scattered_indices[k_gathered];
+            let x = gathered_input.x(k_gathered);
+            let z = gathered_input.z(k_gathered);
+            if x {
+                if z {
+                    // Multiply by Y using Y = i*X*Z.
+                    let mut log_i = 1u8;
+                    log_i = log_i.wrapping_add(
+                        result.ref_mut().inplace_right_mul_returning_log_i_scalar(self.xs.row(k_scattered)),
+                    );
+                    log_i = log_i.wrapping_add(
+                        result.ref_mut().inplace_right_mul_returning_log_i_scalar(self.zs.row(k_scattered)),
+                    );
+                    assert!(log_i & 1 == 0);
+                    result.sign ^= log_i & 2 != 0;
+                } else {
+                    result.ref_mut().mul_assign(self.xs.row(k_scattered));
+                }
+            } else if z {
+                result.ref_mut().mul_assign(self.zs.row(k_scattered));
+            }
+        }
+        result
+    }
+
+    /// Stim's `operator()`: the image of a Pauli string as long as the tableau.
+    pub fn eval(&self, p: PauliStringView<'_, L>) -> Result<PauliString<L>, String> {
+        if p.num_qubits != self.num_qubits {
+            return Err("pauli_string.num_qubits != tableau.num_qubits".to_string());
+        }
+        let mut indices = Vec::new();
+        for k in 0..p.num_qubits {
+            indices.push(k);
+        }
+        Ok(self.scatter_eval(p, &indices))
+    }
+
+    /// Applies the tableau in place to some of the qubits of a Pauli string.
+    pub fn apply_within(&self, target: &mut PauliStringRef<'_, L>, target_qubits: &[usize]) {
+        assert!(self.num_qubits == target_qubits.len());
+        let mut inp = PauliString::<L>::new(self.num_qubits);
+        target.view().gather_into(&mut inp.ref_mut(), target_qubits);
+        let out = self.eval(inp.view()).unwrap();
+        out.view().scatter_into(target, target_qubits);
+    }
+
+    /// Appends a smaller operation to this one.
+    pub fn inplace_scatter_append(&mut self, operation: &Tableau<L>, target_qubits: &[usize]) {
+        assert!(operation.num_qubits == target_qubits.len());
+        for q in 0..self.num_qubits {
+            operation.apply_within(&mut self.xs.row_mut(q), target_qubits);
+            operation.apply_within(&mut self.zs.row_mut(q), target_qubits);
+        }
+    }
+
+    /// Prepends a smaller operation to this one.
+    pub fn inplace_scatter_prepend(&mut self, operation: &Tableau<L>, target_qubits: &[usize]) {
+        assert!(operation.num_qubits == target_qubits.len());
+        let mut new_x: Vec<PauliString<L>> = Vec::new();
+        let mut new_z: Vec<PauliString<L>> = Vec::new();
+        for q in 0..operation.num_qubits {
+            new_x.push(self.scatter_eval(operation.xs.row(q), target_qubits));
+            new_z.push(self.scatter_eval(operation.zs.row(q), target_qubits));
+        }
+        for q in 0..operation.num_qubits {
+            self.xs.set_row(target_qubits[q], &new_x[q]);
+            self.zs.set_row(target_qubits[q], &new_z[q]);
+        }
+    }
+
+    /// The composition of two tableaus of the same size.
+    pub fn then(&self, second: &Tableau<L>) -> Tableau<L> {
+        assert!(self.num_qubits == second.num_qubits);
+        let mut result = Tableau::new(self.num_qubits);
+        for q in 0..self.num_qubits {
+            result.xs.set_row(q, &second.eval(self.xs.row(q)).unwrap());
+            result.zs.set_row(q, &second.eval(self.zs.row(q)).unwrap());
+        }
+        result
+    }
+
+    /// The tableau raised to an integer power, by repeated squaring.
+    pub fn raised_to(&self, exponent: i64) -> Tableau<L> {
+        let mut result = Tableau::new(self.num_qubits);
+        if exponent != 0 {
+            let mut square = if exponent < 0 { self.inverse(false) } else { self.clone() };
+            let mut left = exponent.unsigned_abs();
+            loop {
+                if left & 1 != 0 {
+                    result = result.then(&square);
+                }
+                left >>= 1;
+                if left == 0 {
+                    break;
+                }
+                square = square.then(&square);
+            }
+        }
+        result
+    }
+
+    /// The direct sum, in place.
+    pub fn add_assign(&mut self, second: &Tableau<L>) {
+        let n = self.num_qubits;
+        self.expand(n + second.num_qubits, 1.1);
+        for i in 0..second.num_qubits {
+            self.xs.signs.set(n + i, second.xs.signs.get(i));
+            self.zs.signs.set(n + i, second.zs.signs.get(i));
+            for j in 0..second.num_qubits {
+                self.xs.xt.set(n + i, n + j, second.xs.xt.get(i, j));
+                self.xs.zt.set(n + i, n + j, second.xs.zt.get(i, j));
+                self.zs.xt.set(n + i, n + j, second.zs.xt.get(i, j));
+                self.zs.zt.set(n + i, n + j, second.zs.zt.get(i, j));
+            }
+        }
+    }
+
+    /// The direct sum.
+    pub fn add(&self, second: &Tableau<L>) -> Tableau<L> {
+        let mut copy = self.clone();
+        copy.add_assign(second);
+        copy
+    }
+
+    pub fn random(num_qubits: usize, rng: &mut Mt19937_64) -> Tableau<L> {
+        let raw = random_stabilizer_tableau_raw::<L>(num_qubits, rng);
+        let mut result = Tableau::new(num_qubits);
+        for row in 0..num_qubits {
+            for col in 0..num_qubits {
+                result.xs.xt.set(row, col, raw.get(row, col));
+                result.xs.zt.set(row, col, raw.get(row, col + num_qubits));
+                result.zs.xt.set(row, col, raw.get(row + num_qubits, col));
+                result.zs.zt.set(row, col, raw.get(row + num_qubits, col + num_qubits));
+            }
+        }
+        result.xs.signs.randomize(num_qubits, rng);
+        result.zs.signs.randomize(num_qubits, rng);
+        result
+    }
+
+    pub fn satisfies_invariants(&self) -> bool {
+        for q1 in 0..self.num_qubits {
+            let x1 = self.xs.row(q1);
+            let z1 = self.zs.row(q1);
+            if x1.commutes(z1) {
+                return false;
+            }
+            for q2 in q1 + 1..self.num_qubits {
+                let x2 = self.xs.row(q2);
+                let z2 = self.zs.row(q2);
+                if !x1.commutes(x2) || !x1.commutes(z2) || !z1.commutes(x2) || !z1.commutes(z2) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether the tableau fixes each Pauli up to sign, so that it is conjugation by a Pauli string.
+    pub fn is_pauli_product(&self) -> bool {
+        let pop_count = self.xs.xt.data.popcnt()
+            + self.xs.zt.data.popcnt()
+            + self.zs.xt.data.popcnt()
+            + self.zs.zt.data.popcnt();
+        if pop_count != 2 * self.num_qubits {
+            return false;
+        }
+        for q in 0..self.num_qubits {
+            if !self.xs.xt.get(q, q) || !self.zs.zt.get(q, q) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn to_pauli_string(&self) -> Result<PauliString<L>, String> {
+        if !self.is_pauli_product() {
+            return Err("The Tableau isn't equivalent to a Pauli product.".to_string());
+        }
+        let mut pauli_string = PauliString::<L>::new(self.num_qubits);
+        pauli_string.xs = self.zs.signs.clone();
+        pauli_string.zs = self.xs.signs.clone();
+        Ok(pauli_string)
+    }
+
+    /// The inverse. With `skip_signs`, every sign is left positive.
+    pub fn inverse(&self, skip_signs: bool) -> Tableau<L> {
+        // Transpose data with xx zz swap tweak.
+        let padded = self.xs.xt.num_major_bits_padded();
+        let mut result = Tableau {
+            num_qubits: self.num_qubits,
+            xs: TableauHalf {
+                num_qubits: self.num_qubits,
+                xt: self.zs.zt.clone(),
+                zt: self.xs.zt.clone(),
+                signs: SimdBits::new(padded),
+            },
+            zs: TableauHalf {
+                num_qubits: self.num_qubits,
+                xt: self.zs.xt.clone(),
+                zt: self.xs.xt.clone(),
+                signs: SimdBits::new(padded),
+            },
+        };
+        result.do_transpose_quadrants();
+
+        // Fix signs by checking for consistent round trips.
+        if !skip_signs {
+            let mut singleton = PauliString::<L>::new(self.num_qubits);
+            for k in 0..self.num_qubits {
+                singleton.xs.set(k, true);
+                let x_round_trip_sign = self.eval(result.eval(singleton.view()).unwrap().view()).unwrap().sign;
+                singleton.xs.set(k, false);
+                singleton.zs.set(k, true);
+                let z_round_trip_sign = self.eval(result.eval(singleton.view()).unwrap().view()).unwrap().sign;
+                singleton.zs.set(k, false);
+
+                let x = result.xs.signs.get(k) ^ x_round_trip_sign;
+                result.xs.signs.set(k, x);
+                let z = result.zs.signs.get(k) ^ z_round_trip_sign;
+                result.zs.signs.set(k, z);
+            }
+        }
+
+        result
+    }
+
+    /// Transposes the X2X, X2Z, Z2X and Z2Z bit tables.
+    pub fn do_transpose_quadrants(&mut self) {
+        self.xs.xt.do_square_transpose();
+        self.xs.zt.do_square_transpose();
+        self.zs.xt.do_square_transpose();
+        self.zs.zt.do_square_transpose();
+    }
+
+    fn check_indices(&self, input_index: usize, output_index: usize) -> Result<(), String> {
+        if input_index >= self.num_qubits {
+            return Err("input_index >= len(tableau)".to_string());
+        }
+        if output_index >= self.num_qubits {
+            return Err("output_index >= len(tableau)".to_string());
+        }
+        Ok(())
+    }
+
+    /// `xs[input_index][output_index]`, as 0 to 3 for I, X, Y, Z.
+    pub fn x_output_pauli_xyz(&self, input_index: usize, output_index: usize) -> Result<u8, String> {
+        self.check_indices(input_index, output_index)?;
+        let x = self.xs.row(input_index);
+        Ok(pauli_xz_to_xyz(x.x(output_index), x.z(output_index)))
+    }
+
+    pub fn y_output_pauli_xyz(&self, input_index: usize, output_index: usize) -> Result<u8, String> {
+        self.check_indices(input_index, output_index)?;
+        let x = self.xs.row(input_index);
+        let z = self.zs.row(input_index);
+        Ok(pauli_xz_to_xyz(x.x(output_index) ^ z.x(output_index), x.z(output_index) ^ z.z(output_index)))
+    }
+
+    pub fn z_output_pauli_xyz(&self, input_index: usize, output_index: usize) -> Result<u8, String> {
+        self.check_indices(input_index, output_index)?;
+        let z = self.zs.row(input_index);
+        Ok(pauli_xz_to_xyz(z.x(output_index), z.z(output_index)))
+    }
+
+    /// `inverse().xs[input_index][output_index]`, without building the inverse.
+    pub fn inverse_x_output_pauli_xyz(&self, input_index: usize, output_index: usize) -> Result<u8, String> {
+        self.check_indices(input_index, output_index)?;
+        Ok(pauli_xz_to_xyz(
+            self.zs.row(output_index).z(input_index),
+            self.xs.row(output_index).z(input_index),
+        ))
+    }
+
+    pub fn inverse_y_output_pauli_xyz(&self, input_index: usize, output_index: usize) -> Result<u8, String> {
+        self.check_indices(input_index, output_index)?;
+        let x = self.xs.row(output_index);
+        let z = self.zs.row(output_index);
+        Ok(pauli_xz_to_xyz(z.z(input_index) ^ z.x(input_index), x.z(input_index) ^ x.x(input_index)))
+    }
+
+    pub fn inverse_z_output_pauli_xyz(&self, input_index: usize, output_index: usize) -> Result<u8, String> {
+        self.check_indices(input_index, output_index)?;
+        Ok(pauli_xz_to_xyz(
+            self.zs.row(output_index).x(input_index),
+            self.xs.row(output_index).x(input_index),
+        ))
+    }
+
+    /// `inverse().xs[input_index]`, without building the inverse.
+    pub fn inverse_x_output(&self, input_index: usize, skip_sign: bool) -> Result<PauliString<L>, String> {
+        self.check_indices(input_index, 0)?;
+        let mut result = PauliString::<L>::new(self.num_qubits);
+        for k in 0..self.num_qubits {
+            result.xs.set(k, self.zs.row(k).z(input_index));
+            result.zs.set(k, self.xs.row(k).z(input_index));
+        }
+        if !skip_sign {
+            result.sign = self.eval(result.view())?.sign;
+        }
+        Ok(result)
+    }
+
+    pub fn inverse_y_output(&self, input_index: usize, skip_sign: bool) -> Result<PauliString<L>, String> {
+        self.check_indices(input_index, 0)?;
+        let mut result = PauliString::<L>::new(self.num_qubits);
+        for k in 0..self.num_qubits {
+            result.xs.set(k, self.zs.row(k).z(input_index) ^ self.zs.row(k).x(input_index));
+            result.zs.set(k, self.xs.row(k).z(input_index) ^ self.xs.row(k).x(input_index));
+        }
+        if !skip_sign {
+            result.sign = self.eval(result.view())?.sign;
+        }
+        Ok(result)
+    }
+
+    pub fn inverse_z_output(&self, input_index: usize, skip_sign: bool) -> Result<PauliString<L>, String> {
+        self.check_indices(input_index, 0)?;
+        let mut result = PauliString::<L>::new(self.num_qubits);
+        for k in 0..self.num_qubits {
+            result.xs.set(k, self.zs.row(k).x(input_index));
+            result.zs.set(k, self.xs.row(k).x(input_index));
+        }
+        if !skip_sign {
+            result.sign = self.eval(result.view())?.sign;
+        }
+        Ok(result)
+    }
+
+    /// The unitary matrix, a row after a row. `data` gives the matrices of the gates used to build the state.
+    pub fn to_flat_unitary_matrix(&self, data: &GateDataMap, little_endian: bool) -> Vec<(f32, f32)> {
+        let n = self.num_qubits;
+        let mut pauli_strings: Vec<PauliString<L>> = Vec::new();
+
+        // The X transformation stabilizers, then the Z transformation stabilizers.
+        for is_z in [false, true] {
+            let half = if is_z { &self.zs } else { &self.xs };
+            for k in 0..n {
+                let row = half.row(k);
+                let mut p = PauliString::<L>::new(n * 2);
+                for q in 0..n {
+                    p.xs.set(q, row.x(q));
+                    p.zs.set(q, row.z(q));
+                }
+                p.sign = row.sign;
+                if is_z {
+                    p.zs.set(n + k, !p.zs.get(n + k));
+                } else {
+                    p.xs.set(n + k, !p.xs.get(n + k));
+                }
+                pauli_strings.push(p);
+            }
+        }
+
+        for p in pauli_strings.iter_mut() {
+            let mut q = 0;
+            while q + q + 1 < n {
+                let q2 = n - q - 1;
+                if !little_endian {
+                    swap_qubits(p, q, q2);
+                    swap_qubits(p, q + n, q2 + n);
+                }
+                q += 1;
+            }
+            for q in 0..n {
+                swap_qubits(p, q, q + n);
+            }
+        }
+
+        VectorSimulator::state_vector_from_stabilizers(data, &pauli_strings, (1usize << n) as f32)
+    }
+
+    /// The stabilizers of the state the operation makes from all zeros; with `canonical`, in Stim's form.
+    pub fn stabilizers(&self, canonical: bool) -> Vec<PauliString<L>> {
+        let num_qubits = self.num_qubits;
+        let mut stabilizers: Vec<PauliString<L>> = Vec::new();
+        for k in 0..num_qubits {
+            stabilizers.push(self.zs.row(k).to_owned_string());
+        }
+
+        if canonical {
+            let mut min_pivot = 0;
+            for q in 0..num_qubits {
+                for b in 0..2 {
+                    let has = |s: &PauliString<L>| if b == 1 { s.zs.get(q) } else { s.xs.get(q) };
+                    let mut pivot = min_pivot;
+                    while pivot < num_qubits && !has(&stabilizers[pivot]) {
+                        pivot += 1;
+                    }
+                    if pivot == num_qubits {
+                        continue;
+                    }
+                    let pivot_row = stabilizers[pivot].clone();
+                    for s in 0..num_qubits {
+                        if s != pivot && has(&stabilizers[s]) {
+                            stabilizers[s].ref_mut().mul_assign(pivot_row.view());
+                        }
+                    }
+                    if min_pivot != pivot {
+                        stabilizers.swap(min_pivot, pivot);
+                    }
+                    min_pivot += 1;
+                }
+            }
+        }
+
+        stabilizers
+    }
+
+    // The prepend operations of `tableau_specialized_prepend.inl`.
+
+    /// Calls `body` with row `a` of the half `lhs` to write and row `b` of the half `rhs` to read. They are
+    /// borrowed in place, except where they are one row, which is then read from a copy, as Stim's aliased
+    /// references would read it.
+    fn on_two_rows<F>(&mut self, lhs: Half, a: usize, rhs: Half, b: usize, body: F)
+    where
+        F: FnOnce(&mut PauliStringRef<'_, L>, PauliStringView<'_, L>),
+    {
+        match (lhs, rhs) {
+            (Half::Xs, Half::Zs) => body(&mut self.xs.row_mut(a), self.zs.row(b)),
+            (Half::Zs, Half::Xs) => body(&mut self.zs.row_mut(a), self.xs.row(b)),
+            _ => {
+                let half = self.half_mut(lhs);
+                if a == b {
+                    let source = half.row(b).to_owned_string();
+                    body(&mut half.row_mut(a), source.view());
+                } else {
+                    half.with_two_rows(a, b, |target, source| body(target, source.view()));
+                }
+            }
+        }
+    }
+
+    /// `lhs *= rhs` for two rows that commute.
+    fn mul_rows(&mut self, lhs: Half, a: usize, rhs: Half, b: usize) {
+        self.on_two_rows(lhs, a, rhs, b, |target, source| target.mul_assign(source));
+    }
+
+    /// `lhs *= IgnoreAntiCommute(rhs)`: the sign that an odd power of i would carry is dropped.
+    fn mul_rows_ignoring_anticommute(&mut self, lhs: Half, a: usize, rhs: Half, b: usize) {
+        self.on_two_rows(lhs, a, rhs, b, |target, source| {
+            let log_i = target.inplace_right_mul_returning_log_i_scalar(source);
+            target.sign.xor_assign(log_i & 2 != 0);
+        });
+    }
+
+    fn swap_rows(&mut self, first: Half, a: usize, second: Half, b: usize) {
+        match (first, second) {
+            (Half::Xs, Half::Zs) => self.xs.row_mut(a).swap_with(&mut self.zs.row_mut(b)),
+            (Half::Zs, Half::Xs) => self.zs.row_mut(a).swap_with(&mut self.xs.row_mut(b)),
+            _ => {
+                if a != b {
+                    self.half_mut(first).with_two_rows(a, b, |x, y| x.swap_with(y));
+                }
+            }
+        }
+    }
+
+    fn flip_sign(&mut self, half: Half, q: usize) {
+        let signs = &mut self.half_mut(half).signs;
+        let v = !signs.get(q);
+        signs.set(q, v);
+    }
+
+    pub fn prepend_X(&mut self, q: usize) {
+        self.flip_sign(Half::Zs, q);
+    }
+
+    pub fn prepend_Y(&mut self, q: usize) {
+        self.flip_sign(Half::Xs, q);
+        self.flip_sign(Half::Zs, q);
+    }
+
+    pub fn prepend_Z(&mut self, q: usize) {
+        self.flip_sign(Half::Xs, q);
+    }
+
+    pub fn prepend_pauli_product(&mut self, op: PauliStringView<'_, L>) {
+        assert!(op.num_qubits == self.num_qubits);
+        let nw = min_bits_to_num_simd_words::<L>(self.num_qubits);
+        range::xor_assign(self.zs.signs.word_range_mut(0, nw), &op.xs[..nw]);
+        range::xor_assign(self.xs.signs.word_range_mut(0, nw), &op.zs[..nw]);
+    }
+
+    pub fn prepend_H_XZ(&mut self, q: usize) {
+        self.swap_rows(Half::Xs, q, Half::Zs, q);
+    }
+
+    pub fn prepend_H_YZ(&mut self, q: usize) {
+        self.mul_rows_ignoring_anticommute(Half::Zs, q, Half::Xs, q);
+        self.prepend_Z(q);
+    }
+
+    pub fn prepend_H_XY(&mut self, q: usize) {
+        self.mul_rows_ignoring_anticommute(Half::Xs, q, Half::Zs, q);
+        self.prepend_Y(q);
+    }
+
+    pub fn prepend_H_NXY(&mut self, q: usize) {
+        self.mul_rows_ignoring_anticommute(Half::Xs, q, Half::Zs, q);
+        self.prepend_X(q);
+    }
+
+    pub fn prepend_H_NXZ(&mut self, q: usize) {
+        self.swap_rows(Half::Xs, q, Half::Zs, q);
+        self.prepend_Y(q);
+    }
+
+    pub fn prepend_H_NYZ(&mut self, q: usize) {
+        self.mul_rows_ignoring_anticommute(Half::Zs, q, Half::Xs, q);
+        self.prepend_Y(q);
+    }
+
+    /// `z *= x` then swap, the start of the period three gates of one handedness.
+    fn mul_then_swap(&mut self, q: usize) {
+        self.mul_rows_ignoring_anticommute(Half::Zs, q, Half::Xs, q);
+        self.swap_rows(Half::Xs, q, Half::Zs, q);
+    }
+
+    /// Swap then `z *= x`, the start of those of the other.
+    fn swap_then_mul(&mut self, q: usize) {
+        self.swap_rows(Half::Xs, q, Half::Zs, q);
+        self.mul_rows_ignoring_anticommute(Half::Zs, q, Half::Xs, q);
+    }
+
+    pub fn prepend_C_XYZ(&mut self, q: usize) {
+        self.mul_then_swap(q);
+    }
+
+    pub fn prepend_C_NXYZ(&mut self, q: usize) {
+        self.mul_then_swap(q);
+        self.prepend_Y(q);
+    }
+
+    pub fn prepend_C_XNYZ(&mut self, q: usize) {
+        self.mul_then_swap(q);
+        self.prepend_Z(q);
+    }
+
+    pub fn prepend_C_XYNZ(&mut self, q: usize) {
+        self.mul_then_swap(q);
+        self.prepend_X(q);
+    }
+
+    pub fn prepend_C_ZYX(&mut self, q: usize) {
+        self.swap_then_mul(q);
+        self.prepend_X(q);
+    }
+
+    pub fn prepend_C_ZYNX(&mut self, q: usize) {
+        self.swap_then_mul(q);
+        self.prepend_Y(q);
+    }
+
+    pub fn prepend_C_ZNYX(&mut self, q: usize) {
+        self.swap_then_mul(q);
+    }
+
+    pub fn prepend_C_NZYX(&mut self, q: usize) {
+        self.swap_then_mul(q);
+        self.prepend_Z(q);
+    }
+
+    pub fn prepend_SQRT_X(&mut self, q: usize) {
+        self.prepend_SQRT_X_DAG(q);
+        self.prepend_X(q);
+    }
+
+    pub fn prepend_SQRT_X_DAG(&mut self, q: usize) {
+        self.mul_rows_ignoring_anticommute(Half::Zs, q, Half::Xs, q);
+    }
+
+    pub fn prepend_SQRT_Y(&mut self, q: usize) {
+        self.flip_sign(Half::Zs, q);
+        self.swap_rows(Half::Xs, q, Half::Zs, q);
+    }
+
+    pub fn prepend_SQRT_Y_DAG(&mut self, q: usize) {
+        self.swap_rows(Half::Xs, q, Half::Zs, q);
+        self.flip_sign(Half::Zs, q);
+    }
+
+    pub fn prepend_SQRT_Z(&mut self, q: usize) {
+        self.prepend_SQRT_Z_DAG(q);
+        self.prepend_Z(q);
+    }
+
+    pub fn prepend_SQRT_Z_DAG(&mut self, q: usize) {
+        self.mul_rows_ignoring_anticommute(Half::Xs, q, Half::Zs, q);
+    }
+
+    pub fn prepend_SWAP(&mut self, q1: usize, q2: usize) {
+        self.swap_rows(Half::Zs, q1, Half::Zs, q2);
+        self.swap_rows(Half::Xs, q1, Half::Xs, q2);
+    }
+
+    pub fn prepend_ISWAP(&mut self, q1: usize, q2: usize) {
+        self.prepend_SWAP(q1, q2);
+        self.prepend_ZCZ(q1, q2);
+        self.prepend_SQRT_Z(q1);
+        self.prepend_SQRT_Z(q2);
+    }
+
+    pub fn prepend_ISWAP_DAG(&mut self, q1: usize, q2: usize) {
+        self.prepend_SWAP(q1, q2);
+        self.prepend_ZCZ(q1, q2);
+        self.prepend_SQRT_Z_DAG(q1);
+        self.prepend_SQRT_Z_DAG(q2);
+    }
+
+    pub fn prepend_ZCX(&mut self, control: usize, target: usize) {
+        self.mul_rows(Half::Zs, target, Half::Zs, control);
+        self.mul_rows(Half::Xs, control, Half::Xs, target);
+    }
+
+    pub fn prepend_ZCY(&mut self, control: usize, target: usize) {
+        self.prepend_H_YZ(target);
+        self.prepend_ZCZ(control, target);
+        self.prepend_H_YZ(target);
+    }
+
+    pub fn prepend_ZCZ(&mut self, control: usize, target: usize) {
+        self.mul_rows(Half::Xs, target, Half::Zs, control);
+        self.mul_rows(Half::Xs, control, Half::Zs, target);
+    }
+
+    pub fn prepend_XCX(&mut self, control: usize, target: usize) {
+        self.mul_rows(Half::Zs, target, Half::Xs, control);
+        self.mul_rows(Half::Zs, control, Half::Xs, target);
+    }
+
+    pub fn prepend_SQRT_XX(&mut self, q1: usize, q2: usize) {
+        self.prepend_SQRT_XX_DAG(q1, q2);
+        self.prepend_X(q1);
+        self.prepend_X(q2);
+    }
+
+    pub fn prepend_SQRT_XX_DAG(&mut self, q1: usize, q2: usize) {
+        self.mul_rows_ignoring_anticommute(Half::Zs, q1, Half::Xs, q1);
+        self.mul_rows_ignoring_anticommute(Half::Zs, q1, Half::Xs, q2);
+        self.mul_rows_ignoring_anticommute(Half::Zs, q2, Half::Xs, q1);
+        self.mul_rows_ignoring_anticommute(Half::Zs, q2, Half::Xs, q2);
+    }
+
+    pub fn prepend_SQRT_YY(&mut self, q1: usize, q2: usize) {
+        self.prepend_SQRT_YY_DAG(q1, q2);
+        self.prepend_Y(q1);
+        self.prepend_Y(q2);
+    }
+
+    pub fn prepend_SQRT_YY_DAG(&mut self, q1: usize, q2: usize) {
+        self.mul_rows_ignoring_anticommute(Half::Xs, q1, Half::Zs, q1);
+        self.mul_rows_ignoring_anticommute(Half::Zs, q1, Half::Zs, q2);
+        self.mul_rows_ignoring_anticommute(Half::Zs, q1, Half::Xs, q2);
+        self.mul_rows_ignoring_anticommute(Half::Xs, q2, Half::Xs, q1);
+        self.mul_rows_ignoring_anticommute(Half::Zs, q2, Half::Xs, q1);
+        self.mul_rows_ignoring_anticommute(Half::Xs, q1, Half::Zs, q1);
+        self.swap_rows(Half::Xs, q1, Half::Zs, q1);
+        self.swap_rows(Half::Xs, q2, Half::Zs, q2);
+
+        self.prepend_Z(q2);
+    }
+
+    pub fn prepend_SQRT_ZZ(&mut self, q1: usize, q2: usize) {
+        self.prepend_SQRT_ZZ_DAG(q1, q2);
+        self.prepend_Z(q1);
+        self.prepend_Z(q2);
+    }
+
+    pub fn prepend_SQRT_ZZ_DAG(&mut self, q1: usize, q2: usize) {
+        self.mul_rows_ignoring_anticommute(Half::Xs, q1, Half::Zs, q1);
+        self.mul_rows_ignoring_anticommute(Half::Xs, q1, Half::Zs, q2);
+        self.mul_rows_ignoring_anticommute(Half::Xs, q2, Half::Zs, q1);
+        self.mul_rows_ignoring_anticommute(Half::Xs, q2, Half::Zs, q2);
+    }
+
+    pub fn prepend_XCY(&mut self, control: usize, target: usize) {
+        self.prepend_H_XY(target);
+        self.prepend_XCX(control, target);
+        self.prepend_H_XY(target);
+    }
+
+    pub fn prepend_XCZ(&mut self, control: usize, target: usize) {
+        self.prepend_ZCX(target, control);
+    }
+
+    pub fn prepend_YCX(&mut self, control: usize, target: usize) {
+        self.prepend_XCY(target, control);
+    }
+
+    pub fn prepend_YCY(&mut self, control: usize, target: usize) {
+        self.prepend_H_YZ(control);
+        self.prepend_H_YZ(target);
+        self.prepend_ZCZ(control, target);
+        self.prepend_H_YZ(target);
+        self.prepend_H_YZ(control);
+    }
+
+    pub fn prepend_YCZ(&mut self, control: usize, target: usize) {
+        self.prepend_ZCY(target, control);
+    }
+}
+
+fn table_char(x: bool, z: bool) -> char {
+    match (x, z) {
+        (false, false) => '_',
+        (true, false) => 'X',
+        (false, true) => 'Z',
+        (true, true) => 'Y',
+    }
+}
+
+fn swap_qubits<const L: usize>(p: &mut PauliString<L>, a: usize, b: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let (xa, za, xb, zb) = (p.xs.get(a), p.zs.get(a), p.xs.get(b), p.zs.get(b));
+    p.xs.set(a, xb);
+    p.zs.set(a, zb);
+    p.xs.set(b, xa);
+    p.zs.set(b, za);
+}
+
+/// Stim's `Gate::tableau`.
+pub fn gate_tableau<const L: usize>(gate: &Gate) -> Result<Tableau<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if gate.flags & GATE_IS_UNITARY == 0 {
+        return Err(format!("{} isn't unitary so it doesn't have a tableau.", gate.name));
+    }
+    let d = gate.flow_data;
+    if d.len() == 2 {
+        return Ok(Tableau::gate1(d[0], d[1]));
+    }
+    if d.len() == 4 {
+        return Ok(Tableau::gate2(d[0], d[1], d[2], d[3]));
+    }
+    Err(format!("{} doesn't have 1q or 2q tableau data.", gate.name))
+}
+
+impl<'a, const L: usize> PauliStringRef<'a, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    /// Applies the tableau to each group of `indices` in turn, or its inverse in the reverse order.
+    pub fn do_tableau(&mut self, tableau: &Tableau<L>, indices: &[usize], inverse: bool) -> Result<(), String> {
+        let n = tableau.num_qubits;
+        if n == 0 || indices.len() % n != 0 {
+            return Err("len(tableau) == 0 or len(indices) % len(tableau) != 0".to_string());
+        }
+        for &e in indices {
+            if e >= self.num_qubits {
+                return Err("Attempted to apply a tableau past the end of the pauli string.".to_string());
+            }
+        }
+        if inverse {
+            let inverse_tableau = tableau.inverse(false);
+            let mut k = indices.len();
+            while k > 0 {
+                k -= n;
+                inverse_tableau.apply_within(self, &indices[k..k + n]);
+            }
+        } else {
+            let mut k = 0;
+            while k < indices.len() {
+                tableau.apply_within(self, &indices[k..k + n]);
+                k += n;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a, const L: usize> PauliStringView<'a, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn after_tableau(&self, tableau: &Tableau<L>, indices: &[usize]) -> Result<PauliString<L>, String> {
+        let mut result = self.to_owned_string();
+        result.ref_mut().do_tableau(tableau, indices, false)?;
+        Ok(result)
+    }
+
+    pub fn before_tableau(&self, tableau: &Tableau<L>, indices: &[usize]) -> Result<PauliString<L>, String> {
+        let mut result = self.to_owned_string();
+        result.ref_mut().do_tableau(tableau, indices, true)?;
+        Ok(result)
+    }
+}
+
+impl<const L: usize> Tableau<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    /// The tableau taking each X and Z to these strings (`Tableau.from_conjugated_generators`).
+    pub fn from_conjugated_generators(xs: &[PauliString<L>], zs: &[PauliString<L>]) -> Result<Tableau<L>, String> {
+        let n = xs.len();
+        if zs.len() != n {
+            return Err("len(xs) != len(zs)".to_string());
+        }
+        for p in xs.iter().chain(zs.iter()) {
+            if p.num_qubits != n {
+                return Err("The generators must have length equal to the number of generators.".to_string());
+            }
+        }
+        let mut result = Tableau::new(n);
+        for k in 0..n {
+            result.xs.set_row(k, &xs[k]);
+            result.zs.set_row(k, &zs[k]);
+        }
+        if !result.satisfies_invariants() {
+            return Err("The given generator outputs don't describe a valid Clifford operation.".to_string());
+        }
+        Ok(result)
+    }
+}

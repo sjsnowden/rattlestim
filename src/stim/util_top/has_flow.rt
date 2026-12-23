@@ -1,0 +1,303 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/has_flow.{h,cc,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `util_top/has_flow.{h,inl,cc}`: whether a circuit has the given stabilizer flows.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::*;
+use crate::dem::dem_instruction::DemTarget;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::frame_simulator_util::sample_batch_measurements;
+use crate::simulators::sparse_rev_frame_tracker::SparseUnsignedRevFrameTracker;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::stabilizers::flow::Flow;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// The circuit with the included observables of `obs_indices` also applied to the ancilla.
+pub fn flow_test_block_for_circuit(
+    data: &GateDataMap,
+    circuit: &Circuit,
+    ancilla_qubit: GateTarget,
+    obs_indices: &BTreeSet<u32>,
+) -> Result<Circuit, String> {
+    let mut result = Circuit::new();
+    for k in 0..circuit.operations.len() {
+        let inst = circuit.operations[k].view();
+        if inst.gate_type == GateType::REPEAT {
+            let body = inst.repeat_block_body(circuit);
+            let new_body = flow_test_block_for_circuit(data, body, ancilla_qubit, obs_indices)?;
+            result.append_repeat_block(inst.repeat_block_rep_count(), new_body, inst.tag)?;
+        } else if inst.gate_type == GateType::OBSERVABLE_INCLUDE && obs_indices.contains(&(inst.args[0] as u32)) {
+            for &t in inst.targets.iter() {
+                if t.is_inverted_result_target() {
+                    result.safe_append(data, CircuitInstruction::new(GateType::X, &[], &[ancilla_qubit], inst.tag))?;
+                }
+                let (gate, control) = if t.is_measurement_record_target() {
+                    (GateType::CX, t)
+                } else if t.is_x_target() {
+                    (GateType::XCX, GateTarget::qubit(t.qubit_value(), false))
+                } else if t.is_y_target() {
+                    (GateType::YCX, GateTarget::qubit(t.qubit_value(), false))
+                } else if t.is_z_target() {
+                    (GateType::CX, GateTarget::qubit(t.qubit_value(), false))
+                } else {
+                    return Err(format!("Not handled: {}", inst.str(data)));
+                };
+                result.safe_append(data, CircuitInstruction::new(gate, &[], &[control, ancilla_qubit], inst.tag))?;
+            }
+        } else {
+            result.safe_append(data, inst)?;
+        }
+    }
+    Ok(result)
+}
+
+fn pauli_string_controlled_not<const L: usize>(
+    data: &GateDataMap,
+    control: &PauliString<L>,
+    target: u32,
+    out: &mut Circuit,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for q in 0..control.num_qubits {
+        let p = control.xs.get(q) as u8 + 2 * control.zs.get(q) as u8;
+        let name = match p {
+            1 => "XCX",
+            2 => "ZCX",
+            3 => "YCX",
+            _ => continue,
+        };
+        out.safe_append_u(data, name, &[q as u32, target], &[])?;
+    }
+    if control.sign {
+        out.safe_append_u(data, "X", &[target], &[])?;
+    }
+    Ok(())
+}
+
+fn measurement_index_to_target<const L: usize>(
+    m: i32,
+    num_measurements: u64,
+    flow: &Flow<L>,
+) -> Result<GateTarget, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let out_of_range = if m >= 0 { m as u64 >= num_measurements } else { (-(m as i64)) as u64 > num_measurements };
+    if out_of_range {
+        return Err(format!(
+            "The flow '{}' is malformed for the given circuit. The flow mentions a measurement index '{}', but this \
+             index out of range because the circuit only has {} measurements.",
+            flow.str(),
+            m,
+            num_measurements
+        ));
+    }
+    let lookback = if m >= 0 { m as i64 - num_measurements as i64 } else { m as i64 };
+    if lookback < -((1i64 << 24) - 1) {
+        return Err("Measurement lookback is too large.".to_string());
+    }
+    Ok(GateTarget::rec(lookback as i32))
+}
+
+fn sample_if_noiseless_circuit_has_stabilizer_flow<const L: usize>(
+    data: &GateDataMap,
+    num_samples: usize,
+    rng: &mut Mt19937_64,
+    circuit: &Circuit,
+    flow: &Flow<L>,
+) -> Result<bool, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut num_qubits = circuit.count_qubits();
+    let num_measurements = circuit.compute_stats(data).num_measurements;
+    num_qubits = num_qubits.max(flow.input.num_qubits).max(flow.output.num_qubits);
+    if num_qubits >= (1 << 24) - 1 {
+        return Err("Too many qubits.".to_string());
+    }
+    let num_qubits = num_qubits as u32;
+    let obs_indices: BTreeSet<u32> = flow.observables.iter().copied().collect();
+
+    // Max-mix all the qubits.
+    let mut augmented = Circuit::new();
+    let ancilla = GateTarget::qubit(num_qubits, false);
+    for k in 0..num_qubits {
+        augmented.safe_append_u(data, "X_ERROR", &[k], &[0.5])?;
+    }
+    for k in 0..num_qubits {
+        augmented.safe_append_u(data, "Z_ERROR", &[k], &[0.5])?;
+    }
+
+    // Xor input onto ancilla.
+    pauli_string_controlled_not(data, &flow.input, num_qubits, &mut augmented)?;
+    // Perform circuit (accounting for desired observables impacting ancilla).
+    let block = flow_test_block_for_circuit(data, circuit, ancilla, &obs_indices)?;
+    augmented.append(data, &block);
+    for &m in flow.measurements.iter() {
+        let targets = [measurement_index_to_target(m, num_measurements, flow)?, ancilla];
+        augmented.safe_append(data, CircuitInstruction::new(GateType::CX, &[], &targets, ""))?;
+    }
+    // Xor output onto ancilla.
+    pauli_string_controlled_not(data, &flow.output, num_qubits, &mut augmented)?;
+
+    // The ancilla should end up deterministically in |0> if the flow is valid.
+    augmented.safe_append_u(data, "M", &[num_qubits], &[])?;
+
+    let reference_sample = TableauSimulator::<L>::reference_sample_circuit(data, &augmented)?;
+    let w = 64 * L;
+    let num_samples = (num_samples + w - 1) / w * w;
+    let result = sample_batch_measurements::<L>(data, &augmented, &reference_sample, num_samples, rng, false)?;
+
+    Ok(!crate::mem::simd_bits_range_ref::not_zero(result.row(num_measurements as usize)))
+}
+
+/// Each flow is checked on `num_samples` shots (rounded up to a whole number of words); a wrong flow is caught by
+/// each with probability one half.
+pub fn sample_if_circuit_has_stabilizer_flows<const L: usize>(
+    data: &GateDataMap,
+    num_samples: usize,
+    rng: &mut Mt19937_64,
+    circuit: &Circuit,
+    flows: &[Flow<L>],
+) -> Result<Vec<bool>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let noiseless = circuit.aliased_noiseless_circuit(data);
+    let mut result = Vec::new();
+    for flow in flows.iter() {
+        result.push(sample_if_noiseless_circuit_has_stabilizer_flow(data, num_samples, rng, &noiseless, flow)?);
+    }
+    Ok(result)
+}
+
+pub fn check_if_circuit_has_unsigned_stabilizer_flows<const L: usize>(
+    data: &GateDataMap,
+    circuit: &Circuit,
+    flows: &[Flow<L>],
+) -> Result<Vec<bool>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let stats = circuit.compute_stats(data);
+    let mut num_qubits = stats.num_qubits as usize;
+    for flow in flows.iter() {
+        num_qubits = num_qubits.max(flow.input.num_qubits).max(flow.output.num_qubits);
+    }
+    let mut rev =
+        SparseUnsignedRevFrameTracker::new(num_qubits, stats.num_measurements, flows.len() as u64, false);
+
+    // Add end of flows into frames.
+    for f in 0..flows.len() {
+        let flow = &flows[f];
+        let target = DemTarget::relative_detector_id(f as u64);
+        for q in 0..flow.output.num_qubits {
+            if flow.output.xs.get(q) {
+                rev.xs[q].xor_item(target);
+            }
+            if flow.output.zs.get(q) {
+                rev.zs[q].xor_item(target);
+            }
+        }
+    }
+
+    // Add observable-to-flow effects.
+    let mut obs_effects: BTreeMap<u64, Vec<DemTarget>> = BTreeMap::new();
+    for f in 0..flows.len() {
+        for &obs in flows[f].observables.iter() {
+            obs_effects.entry(obs as u64).or_default().push(DemTarget::relative_detector_id(f as u64));
+        }
+    }
+
+    // Mark measurements for inclusion.
+    for f in (0..flows.len()).rev() {
+        let flow = &flows[f];
+        let mut targets = Vec::new();
+        for &m in flow.measurements.iter() {
+            targets.push(measurement_index_to_target(m, stats.num_measurements, flow)?);
+        }
+        rev.undo_detector(&CircuitInstruction::new(GateType::DETECTOR, &[], &targets, ""))?;
+    }
+
+    // Undo the circuit.
+    let mut failure: Result<(), String> = Ok(());
+    circuit.for_each_operation_reverse(&mut |inst: CircuitInstruction<'_>| {
+        if failure.is_err() {
+            return;
+        }
+        if inst.gate_type == GateType::DETECTOR {
+            // Ignore detectors; we're using them for tracking flows.
+        } else if inst.gate_type == GateType::OBSERVABLE_INCLUDE {
+            // Map observable effects onto the flows that depended on that observable.
+            let obs_id = inst.args[0] as u32 as u64;
+            let effects = match obs_effects.get(&obs_id) {
+                Some(effects) => effects,
+                None => return,
+            };
+            for &t in inst.targets.iter() {
+                if t.is_measurement_record_target() {
+                    let index = t.value() as i64 + rev.num_measurements_in_past as i64;
+                    if index < 0 {
+                        failure = Err("Referred to a measurement result before the beginning of time.".to_string());
+                        return;
+                    }
+                    rev.rec_bits.entry(index as u64).or_default().xor_sorted_items(effects);
+                } else if t.is_pauli_target() {
+                    let q = t.qubit_value() as usize;
+                    if t.data & TARGET_PAULI_X_BIT != 0 {
+                        rev.xs[q].xor_sorted_items(effects);
+                    }
+                    if t.data & TARGET_PAULI_Z_BIT != 0 {
+                        rev.zs[q].xor_sorted_items(effects);
+                    }
+                } else {
+                    failure = Err(format!("Unexpected target for OBSERVABLE_INCLUDE: {}", t.target_str()));
+                    return;
+                }
+            }
+        } else {
+            failure = rev.undo_gate(&inst);
+        }
+    });
+    failure?;
+
+    // Remove start of flows from frames.
+    for f in 0..flows.len() {
+        let flow = &flows[f];
+        let target = DemTarget::relative_detector_id(f as u64);
+        for q in 0..flow.input.num_qubits {
+            if flow.input.xs.get(q) {
+                rev.xs[q].xor_item(target);
+            }
+            if flow.input.zs.get(q) {
+                rev.zs[q].xor_item(target);
+            }
+        }
+    }
+
+    // Determine which flows survived.
+    let mut result = vec![true; flows.len()];
+    for xs in rev.xs.iter() {
+        for t in xs.range() {
+            result[t.raw_id() as usize] = false;
+        }
+    }
+    for zs in rev.zs.iter() {
+        for t in zs.range() {
+            result[t.raw_id() as usize] = false;
+        }
+    }
+    for (dem_target, _) in rev.anticommutations.iter() {
+        result[dem_target.raw_id() as usize] = false;
+    }
+
+    Ok(result)
+}

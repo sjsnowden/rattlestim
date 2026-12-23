@@ -1,0 +1,541 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/graph_simulator.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `graph_simulator.{h,cc}`: a stabilizer state as a graph state with a single qubit Clifford on each qubit.
+//! Stim fixes its width at 64 bits, and so does this.
+//!
+//! Gate data comes from a `GateDataMap` passed in, where Stim has a global. Not here: printing the simulator.
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::{GateType, GATE_IS_SINGLE_QUBIT_GATE, GATE_IS_UNITARY, GATE_TARGETS_PAIRS};
+use crate::gates::gates::GateDataMap;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+#[derive(Clone)]
+pub struct GraphSimulator<'g> {
+    pub gate_data: &'g GateDataMap,
+    /// `RX` applied to each qubit.
+    pub num_qubits: usize,
+    /// Then `CZ`s applied according to this adjacency matrix.
+    pub adj: SimdBitTable<1>,
+    /// Then Paulis adding sign data.
+    pub paulis: PauliString<1>,
+    /// Then an unsigned Clifford mapping.
+    pub x2outs: PauliString<1>,
+    pub z2outs: PauliString<1>,
+    /// Used as temporary workspace.
+    buffer: Vec<usize>,
+}
+
+impl<'g> GraphSimulator<'g> {
+    pub fn new(gate_data: &'g GateDataMap, num_qubits: usize) -> GraphSimulator<'g> {
+        let mut x2outs = PauliString::<1>::new(num_qubits);
+        let mut z2outs = PauliString::<1>::new(num_qubits);
+        for k in 0..num_qubits {
+            x2outs.zs.set(k, true);
+            z2outs.xs.set(k, true);
+        }
+        GraphSimulator {
+            gate_data,
+            num_qubits,
+            adj: SimdBitTable::new(num_qubits, num_qubits),
+            paulis: PauliString::<1>::new(num_qubits),
+            x2outs,
+            z2outs,
+            buffer: Vec::new(),
+        }
+    }
+
+    pub fn random_state(gate_data: &'g GateDataMap, n: usize, rng: &mut Mt19937_64) -> GraphSimulator<'g> {
+        let mut sim = GraphSimulator::new(gate_data, n);
+        sim.adj = SimdBitTable::random(n, n, rng);
+        for q1 in 0..n {
+            sim.adj.set(q1, q1, false);
+            for q2 in q1 + 1..n {
+                let v = sim.adj.get(q2, q1);
+                sim.adj.set(q1, q2, v);
+            }
+        }
+        sim.paulis = PauliString::<1>::random(n, rng);
+        sim.paulis.sign = false;
+        let gate_xz_data: [u8; 6] = [
+            0b1001, // I
+            0b0110, // H
+            0b1011, // S
+            0b1101, // SQRT_X_DAG
+            0b0111, // C_XYZ
+            0b1110, // C_ZYX
+        ];
+        for q in 0..n {
+            let r = gate_xz_data[(rng.next_u64() % 6) as usize];
+            sim.x2outs.xs.set(q, r & 1 != 0);
+            sim.x2outs.zs.set(q, r & 2 != 0);
+            sim.z2outs.xs.set(q, r & 4 != 0);
+            sim.z2outs.zs.set(q, r & 8 != 0);
+        }
+        sim
+    }
+
+    fn do_1q_gate(&mut self, gate: GateType, qubit: usize) -> Result<(), String> {
+        let t = [GateTarget { data: qubit as u32 }];
+        let inst = CircuitInstruction::new(gate, &[], &t, "");
+        self.x2outs.ref_mut().do_instruction(self.gate_data, &inst)?;
+        self.z2outs.ref_mut().do_instruction(self.gate_data, &inst)?;
+        bits::flip(&mut self.paulis.xs.words, qubit, self.z2outs.sign);
+        bits::flip(&mut self.paulis.zs.words, qubit, self.x2outs.sign);
+        self.x2outs.sign = false;
+        self.z2outs.sign = false;
+        Ok(())
+    }
+
+    /// Which Pauli inside the single qubit gates a Pauli after them stands for, and its sign.
+    pub fn after2inside_basis_transform(&self, qubit: usize, x: bool, z: bool) -> (bool, bool, bool) {
+        let xx = self.x2outs.xs.get(qubit);
+        let xz = self.x2outs.zs.get(qubit);
+        let zx = self.z2outs.xs.get(qubit);
+        let zz = self.z2outs.zs.get(qubit);
+        let out_x = (x & zz) ^ (z & zx);
+        let out_z = (x & xz) ^ (z & xx);
+        let mut sign = false;
+        sign ^= self.paulis.xs.get(qubit) & out_z;
+        sign ^= self.paulis.zs.get(qubit) & out_x;
+        sign ^= out_x == out_z && !(xx ^ zz) && !(xx ^ xz ^ zx);
+        (out_x, out_z, sign)
+    }
+
+    fn inside_do_cz(&mut self, a: usize, b: usize) {
+        let v = self.adj.get(a, b);
+        self.adj.set(a, b, !v);
+        let v = self.adj.get(b, a);
+        self.adj.set(b, a, !v);
+    }
+
+    fn inside_do_cx(&mut self, c: usize, t: usize) {
+        self.adj.xor_row_into(t, c);
+        for k in 0..self.num_qubits {
+            let v = self.adj.get(c, k);
+            self.adj.set(k, c, v);
+        }
+        let v = self.adj.get(c, c);
+        bits::flip(&mut self.paulis.zs.words, c, v);
+        self.adj.set(c, c, false);
+    }
+
+    pub fn inside_do_sqrt_z(&mut self, q: usize) {
+        let x2x = self.x2outs.xs.get(q);
+        let x2z = self.x2outs.zs.get(q);
+        let z2x = self.z2outs.xs.get(q);
+        let z2z = self.z2outs.zs.get(q);
+        let x = self.paulis.xs.get(q);
+        bits::flip(&mut self.paulis.zs.words, q, x);
+        bits::flip(&mut self.paulis.zs.words, q, !(x2x ^ z2z) && !(x2x ^ x2z ^ z2x));
+        bits::flip(&mut self.x2outs.xs.words, q, z2x);
+        bits::flip(&mut self.x2outs.zs.words, q, z2z);
+    }
+
+    pub fn inside_do_sqrt_x_dag(&mut self, q: usize) {
+        let x2x = self.x2outs.xs.get(q);
+        let x2z = self.x2outs.zs.get(q);
+        let z2x = self.z2outs.xs.get(q);
+        let z2z = self.z2outs.zs.get(q);
+        let z = self.paulis.zs.get(q);
+        bits::flip(&mut self.paulis.xs.words, q, z);
+        bits::flip(&mut self.paulis.xs.words, q, !(x2x ^ z2z) && !(x2x ^ x2z ^ z2x));
+        bits::flip(&mut self.z2outs.xs.words, q, x2x);
+        bits::flip(&mut self.z2outs.zs.words, q, x2z);
+    }
+
+    fn inside_do_cy(&mut self, c: usize, t: usize) {
+        self.inside_do_cz(c, t);
+        self.inside_do_cx(c, t);
+        self.inside_do_sqrt_z(c);
+    }
+
+    pub fn verify_invariants(&self) {
+        // No self-adjacency.
+        for q in 0..self.num_qubits {
+            assert!(!self.adj.get(q, q));
+        }
+        // Undirected adjacency.
+        for q1 in 0..self.num_qubits {
+            for q2 in q1 + 1..self.num_qubits {
+                assert!(self.adj.get(q1, q2) == self.adj.get(q2, q1));
+            }
+        }
+        // Single qubits gates are clifford.
+        for q in 0..self.num_qubits {
+            assert!(self.x2outs.xs.get(q) || self.x2outs.zs.get(q));
+            assert!(self.z2outs.xs.get(q) || self.z2outs.zs.get(q));
+            assert!(self.x2outs.xs.get(q) != self.z2outs.xs.get(q) || self.x2outs.zs.get(q) != self.z2outs.zs.get(q));
+        }
+    }
+
+    pub fn do_complementation(&mut self, q: usize) {
+        self.buffer.clear();
+        for neighbor in 0..self.num_qubits {
+            if self.adj.get(q, neighbor) {
+                self.buffer.push(neighbor);
+                self.inside_do_sqrt_z(neighbor);
+            }
+        }
+        for k1 in 0..self.buffer.len() {
+            for k2 in k1 + 1..self.buffer.len() {
+                let (a, b) = (self.buffer[k1], self.buffer[k2]);
+                self.inside_do_cz(a, b);
+            }
+        }
+        self.inside_do_sqrt_x_dag(q);
+    }
+
+    fn flip_x(&mut self, q: usize) {
+        bits::flip(&mut self.paulis.xs.words, q, true);
+    }
+
+    fn flip_z(&mut self, q: usize) {
+        bits::flip(&mut self.paulis.zs.words, q, true);
+    }
+
+    fn inside_do_ycx(&mut self, q1: usize, q2: usize) {
+        if self.adj.get(q1, q2) {
+            // Y:X -> SQRT_X(Y):SQRT_Z(X) = Z:Y
+            self.do_complementation(q1);
+            self.inside_do_cy(q1, q2);
+            self.flip_z(q1);
+        } else {
+            // Y:X -> SQRT_X(Y):Y = Z:X
+            self.do_complementation(q1);
+            self.inside_do_cx(q1, q2);
+        }
+    }
+
+    fn inside_do_ycy(&mut self, q1: usize, q2: usize) {
+        if self.adj.get(q1, q2) {
+            // Y:Y -> SQRT_X(Y):SQRT_Z(Y) = Z:X
+            self.do_complementation(q1);
+            self.inside_do_cx(q1, q2);
+        } else {
+            // Y:Y -> SQRT_X(Y):Y = Z:Y
+            self.do_complementation(q1);
+            self.inside_do_cy(q1, q2);
+        }
+    }
+
+    fn inside_do_xcx(&mut self, q1: usize, q2: usize) {
+        if self.adj.get(q1, q2) {
+            // X:X -> S(X):SQRT_X_DAG(X) = (-Y):X
+            self.do_complementation(q2);
+            // (-Y):X -> SQRT_X_DAG(-Y):S(X) = (-Z):(-Y)
+            self.do_complementation(q1);
+            self.inside_do_cy(q1, q2);
+            self.flip_z(q1);
+            self.flip_x(q2);
+            self.flip_z(q2);
+        } else {
+            // Need an S gate.
+            // Get it by finding a neighbor to do local complementation on.
+            for q3 in 0..self.num_qubits {
+                if self.adj.get(q1, q3) {
+                    self.do_complementation(q3);
+                    if self.adj.get(q2, q3) {
+                        // X:X -> S(X):S(X) = (-Y):(-Y)
+                        self.flip_x(q1);
+                        self.flip_z(q1);
+                        self.flip_x(q2);
+                        self.flip_z(q2);
+                        self.inside_do_ycy(q1, q2);
+                    } else {
+                        // X:X -> S(X):X = (-Y):X
+                        self.flip_x(q2);
+                        self.inside_do_ycx(q1, q2);
+                    }
+                    return;
+                }
+            }
+
+            // q1 has no CZ gates applied to it.
+            // Therefore, inside the single qubit gates, q1 is in the |+> state.
+            // Therefore the XCX gate's control isn't satisfied, and it does nothing.
+        }
+    }
+
+    fn inside_do_pauli_interaction(
+        &mut self,
+        x1: bool,
+        z1: bool,
+        x2: bool,
+        z2: bool,
+        q1: usize,
+        q2: usize,
+    ) -> Result<(), String> {
+        let p1 = x1 as i32 + z1 as i32 * 2 - 1;
+        let p2 = x2 as i32 + z2 as i32 * 2 - 1;
+        match p1 + p2 * 3 {
+            0 => self.inside_do_xcx(q1, q2), // X:X
+            1 => self.inside_do_cx(q1, q2),  // Z:X
+            2 => self.inside_do_ycx(q1, q2), // Y:X
+            3 => self.inside_do_cx(q2, q1),  // X:Z
+            4 => self.inside_do_cz(q1, q2),  // Z:Z
+            5 => self.inside_do_cy(q2, q1),  // Y:Z
+            6 => self.inside_do_ycx(q2, q1), // X:Y
+            7 => self.inside_do_cy(q1, q2),  // Z:Y
+            8 => self.inside_do_ycy(q1, q2), // Y:Y
+            _ => return Err("Unknown pauli interaction.".to_string()),
+        }
+        Ok(())
+    }
+
+    fn do_pauli_interaction(
+        &mut self,
+        x1: bool,
+        z1: bool,
+        x2: bool,
+        z2: bool,
+        qubit1: usize,
+        qubit2: usize,
+    ) -> Result<(), String> {
+        // Propagate the interaction across the single qubit gate layer.
+        let (x1_in, z1_in, sign1) = self.after2inside_basis_transform(qubit1, x1, z1);
+        let (x2_in, z2_in, sign2) = self.after2inside_basis_transform(qubit2, x2, z2);
+
+        // Kickback minus signs into Pauli gates on the other side.
+        if sign1 {
+            bits::flip(&mut self.paulis.xs.words, qubit2, x2_in);
+            bits::flip(&mut self.paulis.zs.words, qubit2, z2_in);
+        }
+        if sign2 {
+            bits::flip(&mut self.paulis.xs.words, qubit1, x1_in);
+            bits::flip(&mut self.paulis.zs.words, qubit1, z1_in);
+        }
+
+        // Do the positive-sign interaction between the single-qubit layer and the CZ layer.
+        self.inside_do_pauli_interaction(x1_in, z1_in, x2_in, z2_in, qubit1, qubit2)
+    }
+
+    /// The qubit a target names, which must be one of the simulator's.
+    fn qubit_of(&self, t: GateTarget, inst: &CircuitInstruction<'_>) -> Result<usize, String> {
+        if !t.is_qubit_target() || t.qubit_value() as usize >= self.num_qubits {
+            return Err(format!("Unsupported operation: {}", inst.str(self.gate_data)));
+        }
+        Ok(t.qubit_value() as usize)
+    }
+
+    fn do_gate_by_decomposition(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let d = self.gate_data.get(inst.gate_type);
+        let is_all_qubits = inst.targets.iter().all(|t| t.is_qubit_target());
+        let decomposition = match d.h_s_cx_m_r_decomposition {
+            Some(text) if is_all_qubits && d.flags & GATE_TARGETS_PAIRS != 0 => text,
+            _ => return Err(format!("Not supported: {}", inst.str(self.gate_data))),
+        };
+
+        let circuit = Circuit::from_text(self.gate_data, decomposition)?;
+        let mut k = 0;
+        while k < inst.targets.len() {
+            let a = self.qubit_of(inst.targets[k], inst)?;
+            let b = self.qubit_of(inst.targets[k + 1], inst)?;
+            for inst2 in circuit.operations.iter() {
+                if inst2.gate_type == GateType::CX {
+                    let mut k2 = 0;
+                    while k2 < inst2.targets.len() {
+                        let a3 = if inst2.targets[k2].qubit_value() == 0 { a } else { b };
+                        let b3 = if inst2.targets[k2 + 1].qubit_value() == 0 { a } else { b };
+                        self.do_pauli_interaction(false, true, true, false, a3, b3)?;
+                        k2 += 2;
+                    }
+                } else {
+                    for a2 in inst2.targets.iter() {
+                        let a3 = if a2.qubit_value() == 0 { a } else { b };
+                        self.do_1q_gate(inst2.gate_type, a3)?;
+                    }
+                }
+            }
+            k += 2;
+        }
+        Ok(())
+    }
+
+    fn do_2q_unitary_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        const X: u8 = 0b01;
+        const Y: u8 = 0b11;
+        const Z: u8 = 0b10;
+        let (p1, p2) = match inst.gate_type {
+            GateType::XCX => (X, X),
+            GateType::XCY => (X, Y),
+            GateType::XCZ => (X, Z),
+            GateType::YCX => (Y, X),
+            GateType::YCY => (Y, Y),
+            GateType::YCZ => (Y, Z),
+            GateType::CX => (Z, X),
+            GateType::CY => (Z, Y),
+            GateType::CZ => (Z, Z),
+            _ => return self.do_gate_by_decomposition(inst),
+        };
+        let (x1, z1) = (p1 & 1 != 0, p1 & 2 != 0);
+        let (x2, z2) = (p2 & 1 != 0, p2 & 2 != 0);
+
+        let mut k = 0;
+        while k < inst.targets.len() {
+            let t1 = self.qubit_of(inst.targets[k], inst)?;
+            let t2 = self.qubit_of(inst.targets[k + 1], inst)?;
+            self.do_pauli_interaction(x1, z1, x2, z2, t1, t2)?;
+            k += 2;
+        }
+        Ok(())
+    }
+
+    fn qubits_where(&self, groups: &[Vec<GateTarget>], out: &mut Circuit, gate: GateType, k: usize) -> Result<(), String> {
+        if !groups[k].is_empty() {
+            out.safe_append(self.gate_data, CircuitInstruction::new(gate, &[], &groups[k], ""))?;
+        }
+        Ok(())
+    }
+
+    fn output_pauli_layer(&self, out: &mut Circuit, to_hs_xyz: bool) -> Result<(), String> {
+        let mut groups: Vec<Vec<GateTarget>> = vec![Vec::new(); 4];
+
+        for q in 0..self.paulis.num_qubits {
+            let x = self.paulis.xs.get(q);
+            let mut z = self.paulis.zs.get(q);
+            if to_hs_xyz {
+                let xx = self.x2outs.xs.get(q);
+                let xz = self.x2outs.zs.get(q);
+                let zx = self.z2outs.xs.get(q);
+                let zz = self.z2outs.zs.get(q);
+                z ^= xx && xz && zx && !zz;
+            }
+            groups[x as usize + 2 * z as usize].push(GateTarget { data: q as u32 });
+        }
+
+        self.qubits_where(&groups, out, GateType::X, 0b01)?;
+        self.qubits_where(&groups, out, GateType::Y, 0b11)?;
+        self.qubits_where(&groups, out, GateType::Z, 0b10)
+    }
+
+    fn output_clifford_layer(&self, out: &mut Circuit, to_hs_xyz: bool) -> Result<(), String> {
+        self.output_pauli_layer(out, to_hs_xyz)?;
+
+        let mut groups: Vec<Vec<GateTarget>> = vec![Vec::new(); 16];
+        for q in 0..self.x2outs.num_qubits {
+            let xx = self.x2outs.xs.get(q) as usize;
+            let xz = self.x2outs.zs.get(q) as usize;
+            let zx = self.z2outs.xs.get(q) as usize;
+            let zz = self.z2outs.zs.get(q) as usize;
+            groups[xx + 2 * xz + 4 * zx + 8 * zz].push(GateTarget { data: q as u32 });
+        }
+
+        // Each gate, the group it is for, and which of S, H, S it is as `to_hs_xyz` writes it.
+        let layers: [(GateType, usize, [bool; 3]); 5] = [
+            (GateType::C_XYZ, 0b0111, [true, true, false]),
+            (GateType::C_ZYX, 0b1110, [false, true, true]),
+            (GateType::H, 0b0110, [false, true, false]),
+            (GateType::S, 0b1011, [true, false, false]),
+            (GateType::SQRT_X_DAG, 0b1101, [true, true, true]),
+        ];
+        let mut shs: Vec<Vec<GateTarget>> = vec![Vec::new(); 3];
+        for (g, k, use_shs) in layers {
+            if to_hs_xyz {
+                for j in 0..3 {
+                    if use_shs[j] {
+                        shs[j].extend_from_slice(&groups[k]);
+                    }
+                }
+            } else {
+                self.qubits_where(&groups, out, g, k)?;
+            }
+        }
+        for k in 0..3 {
+            if !shs[k].is_empty() {
+                shs[k].sort_by_key(|t| t.data);
+                let gate = if k == 1 { GateType::H } else { GateType::S };
+                out.safe_append(self.gate_data, CircuitInstruction::new(gate, &[], &shs[k], ""))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A circuit that prepares the state.
+    pub fn to_circuit(&self, to_hs_xyz: bool) -> Result<Circuit, String> {
+        let mut targets: Vec<GateTarget> = Vec::new();
+        let mut out = Circuit::new();
+
+        for q in 0..self.num_qubits {
+            targets.push(GateTarget { data: q as u32 });
+        }
+        if !targets.is_empty() {
+            out.safe_append(self.gate_data, CircuitInstruction::new(GateType::RX, &[], &targets, ""))?;
+        }
+        out.safe_append(self.gate_data, CircuitInstruction::new(GateType::TICK, &[], &[], ""))?;
+
+        let mut has_cz = false;
+        for q in 0..self.num_qubits {
+            targets.clear();
+            for q2 in q + 1..self.num_qubits {
+                if self.adj.get(q, q2) {
+                    targets.push(GateTarget { data: q as u32 });
+                    targets.push(GateTarget { data: q2 as u32 });
+                }
+            }
+            if !targets.is_empty() {
+                out.safe_append(self.gate_data, CircuitInstruction::new(GateType::CZ, &[], &targets, ""))?;
+            }
+            has_cz |= !targets.is_empty();
+        }
+        if has_cz {
+            out.safe_append(self.gate_data, CircuitInstruction::new(GateType::TICK, &[], &[], ""))?;
+        }
+
+        self.output_clifford_layer(&mut out, to_hs_xyz)?;
+
+        Ok(out)
+    }
+
+    pub fn do_instruction(&mut self, instruction: &CircuitInstruction<'_>) -> Result<(), String> {
+        let f = self.gate_data.get(instruction.gate_type).flags;
+
+        if f & GATE_IS_UNITARY != 0 {
+            if f & GATE_IS_SINGLE_QUBIT_GATE != 0 {
+                for &t in instruction.targets.iter() {
+                    let q = self.qubit_of(t, instruction)?;
+                    self.do_1q_gate(instruction.gate_type, q)?;
+                }
+                return Ok(());
+            }
+            if f & GATE_TARGETS_PAIRS != 0 {
+                return self.do_2q_unitary_instruction(instruction);
+            }
+        }
+
+        match instruction.gate_type {
+            GateType::TICK | GateType::QUBIT_COORDS | GateType::SHIFT_COORDS => Ok(()), // No effect.
+            _ => Err(format!("Unsupported operation: {}", instruction.str(self.gate_data))),
+        }
+    }
+
+    pub fn do_circuit(&mut self, circuit: &Circuit) -> Result<(), String> {
+        let mut result = Ok(());
+        circuit.for_each_operation(&mut |inst| {
+            if result.is_ok() {
+                result = self.do_instruction(&inst);
+            }
+        });
+        result
+    }
+}
+
+impl<'g> GraphSimulator<'g> {
+    /// As Stim prints one.
+    pub fn str(&self) -> String {
+        format!(
+            "stim::GraphSimulator{{\n    .num_qubits={},\n    .paulis={},\n    .x2outs={},\n    .z2outs={},\n    \
+             .adj=stim::simd_bit_table<64>::from_text(R\"TAB(\n{}\n)TAB\"),\n}}",
+            self.num_qubits,
+            self.paulis.str(),
+            self.x2outs.str(),
+            self.z2outs.str(),
+            self.adj.str_n(self.num_qubits)
+        )
+    }
+}

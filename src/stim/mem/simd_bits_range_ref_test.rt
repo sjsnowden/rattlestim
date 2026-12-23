@@ -1,0 +1,439 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_bits_range_ref.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! A range ref is a slice of words here, so each test takes its ranges from one vector.
+
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
+
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as range;
+use crate::mem::simd_word::{self, SimdWord};
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn words<const L: usize>(u64s: &[u64]) -> Vec<SimdWord<L>>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut out = vec![simd_word::zero::<L>(); u64s.len() / L];
+    for k in 0..u64s.len() {
+        range::set_u64(&mut out, k, u64s[k]);
+    }
+    out
+}
+
+/// `n` times 256 bits.
+fn blank<const L: usize>(n: usize) -> Vec<SimdWord<L>>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    vec![simd_word::zero::<L>(); n * (4 / L)]
+}
+
+fn construct<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = blank::<L>(4);
+    assert_eq!(data.len() * 64 * L, 1024);
+    assert_eq!(data.len() * L, 16);
+}
+
+fn aliased_editing_and_bit_refs<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(4);
+    range::set(&mut data, 5, true);
+    assert_eq!(range::get_u64(&data, 0) & 0xFF, 32);
+    range::set(&mut data, 0, true);
+    assert_eq!(range::get_u64(&data, 0) & 0xFF, 33);
+    range::set(&mut data, 100, true);
+    assert_eq!(range::get(&data, 100), true);
+    assert_eq!((range::get_u64(&data, 1) >> 32) & 0xFF, 16);
+    let v = range::get_u64(&data, 1) & !(0xFFu64 << 32);
+    range::set_u64(&mut data, 1, v);
+    assert_eq!(range::get(&data, 100), false);
+}
+
+fn str<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(2);
+    let empty: String = (0..512usize).map(|_| '_').collect();
+    assert_eq!(range::to_string(&data), empty);
+    range::set(&mut data, 5, true);
+    let one: String = (0..512usize).map(|k| if k == 5 { '1' } else { '_' }).collect();
+    assert_eq!(range::to_string(&data), one);
+}
+
+fn randomize<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(4);
+    let mut rng = independent_test_rng();
+    range::randomize(&mut data, 64 + 57, &mut rng);
+    let mask = (1u64 << 57) - 1;
+    assert!(range::get_u64(&data, 0) != 0);
+    assert!(range::get_u64(&data, 0) != u64::MAX);
+    assert!(range::get_u64(&data, 1) & mask != 0);
+    assert_eq!(range::get_u64(&data, 1) & !mask, 0);
+    assert_eq!(range::get_u64(&data, 2), 0);
+    assert_eq!(range::get_u64(&data, 3), 0);
+    for k in 0..16 {
+        range::set_u64(&mut data, k, u64::MAX);
+    }
+    range::randomize(&mut data, 64 + 57, &mut rng);
+    assert!(range::get_u64(&data, 0) != u64::MAX);
+    assert_eq!(range::get_u64(&data, 1) & !mask, u64::MAX & !mask);
+    assert_eq!(range::get_u64(&data, 2), u64::MAX);
+    assert_eq!(range::get_u64(&data, 3), u64::MAX);
+}
+
+fn xor_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut data = blank::<L>(6);
+    let (m0, rest) = data.split_at_mut(2 * (4 / L));
+    let (m1, m2) = rest.split_at_mut(2 * (4 / L));
+    range::randomize(m0, 512, &mut rng);
+    range::randomize(m1, 512, &mut rng);
+    assert!(!range::equals(m0, m1));
+    assert!(!range::equals(m0, m2));
+    range::xor_assign(m2, m0);
+    assert!(range::equals(m0, m2));
+    range::xor_assign(m2, m1);
+    for k in 0..8 {
+        assert_eq!(range::get_u64(m2, k), range::get_u64(m0, k) ^ range::get_u64(m1, k));
+    }
+}
+
+fn assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut data = blank::<L>(4);
+    let (m0, m1) = data.split_at_mut(2 * (4 / L));
+    range::randomize(m0, 512, &mut rng);
+    range::randomize(m1, 512, &mut rng);
+    let old_m1 = range::get_u64(m1, 0);
+    assert!(!range::equals(m0, m1));
+    range::assign(m0, m1);
+    assert!(range::equals(m0, m1));
+    assert_eq!(range::get_u64(m0, 0), old_m1);
+    assert_eq!(range::get_u64(m1, 0), old_m1);
+}
+
+fn equality<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(8);
+    {
+        let (m0, rest) = data.split_at_mut(2 * (4 / L));
+        let (m1, rest) = rest.split_at_mut(2 * (4 / L));
+        let m4 = &rest[..4 * (4 / L)];
+        assert!(range::equals(m0, m1));
+        assert!(!range::equals(m0, m4));
+        range::set(m1, 505, true);
+        assert!(!range::equals(m0, m1));
+        range::set(m0, 505, true);
+        assert!(range::equals(m0, m1));
+    }
+}
+
+fn add_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let a = 0xFFFFFFFFFFFFFFFFu64;
+    let b = 0x0F0F0F0F0F0F0F0Fu64;
+    let mut data = words::<L>(&[a, b, a, b, a, b, a, b]);
+    let (m0, m1) = data.split_at_mut(4 / L);
+    range::add_assign(m0, m1);
+    for word in 0..4 {
+        let want = if word % 2 == 0 { 0xFFFFFFFFFFFFFFFEu64 } else { 0x1E1E1E1E1E1E1E1F };
+        assert_eq!(range::get_u64(m0, word), want);
+    }
+}
+
+fn right_shift_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = words::<L>(&[0xAAAAAAAAAAAAAAAA; 8]);
+    range::shr_assign(&mut m0, 1);
+    for word in 0..8 {
+        assert_eq!(range::get_u64(&m0, word), 0x5555555555555555);
+    }
+    range::shr_assign(&mut m0, 511);
+    assert!(!range::not_zero(&m0));
+}
+
+fn left_shift_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = words::<L>(&[0xAAAAAAAAAAAAAAAA; 8]);
+    range::shl_assign(&mut m0, 1);
+    for word in 0..8 {
+        let want = if word == 0 { 0x5555555555555554u64 } else { 0x5555555555555555 };
+        assert_eq!(range::get_u64(&m0, word), want);
+    }
+    range::shl_assign(&mut m0, 63);
+    for word in 0..8 {
+        assert_eq!(range::get_u64(&m0, word), if word == 0 { 0 } else { 0xAAAAAAAAAAAAAAAA });
+    }
+    range::shl_assign(&mut m0, 488);
+    assert!(!range::not_zero(&m0));
+}
+
+fn swap_with<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(8);
+    let mut rng = independent_test_rng();
+    let (m0, rest) = data.split_at_mut(2 * (4 / L));
+    let (m1, rest) = rest.split_at_mut(2 * (4 / L));
+    let (m2, m3) = rest.split_at_mut(2 * (4 / L));
+    range::randomize(m0, 512, &mut rng);
+    range::randomize(m1, 512, &mut rng);
+    range::assign(m2, m0);
+    range::assign(m3, m1);
+    assert!(range::equals(m0, m2));
+    assert!(range::equals(m1, m3));
+    range::swap_with(m0, m1);
+    assert!(range::equals(m0, m3));
+    assert!(range::equals(m1, m2));
+}
+
+fn clear<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = blank::<L>(2);
+    let mut rng = independent_test_rng();
+    range::randomize(&mut m0, 512, &mut rng);
+    assert!(range::not_zero(&m0));
+    range::clear(&mut m0);
+    assert!(!range::not_zero(&m0));
+}
+
+fn not_zero256<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = blank::<L>(2);
+    assert!(!range::not_zero(&m0));
+    range::set(&mut m0, 5, true);
+    assert!(range::not_zero(&m0));
+    range::set(&mut m0, 511, true);
+    assert!(range::not_zero(&m0));
+    range::set(&mut m0, 5, false);
+    assert!(range::not_zero(&m0));
+}
+
+fn word_range_ref<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut d = blank::<L>(4);
+    range::set(&mut d[1..3], 1, true);
+    assert!(!range::not_zero(&d[2..4]));
+    let k = 64 * L + 1;
+    assert_eq!(range::get(&d[1..3], k), false);
+    range::set(&mut d[2..4], 1, true);
+    assert_eq!(range::get(&d[1..3], k), true);
+}
+
+fn for_each_set_bit<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(1);
+    range::set(&mut data, 5, true);
+    range::set(&mut data, 101, true);
+    let mut hits = Vec::new();
+    range::for_each_set_bit(&data, |k| hits.push(k));
+    assert_eq!(hits, vec![5, 101]);
+}
+
+fn truncated_overwrite_from<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let dat = SimdBits::<L>::random(1024, &mut rng);
+    let mut mutated = SimdBits::<L>::random(1024, &mut rng);
+    let old = mutated.clone();
+    range::truncated_overwrite_from(&mut mutated.words, &dat.words, 455);
+    for k in 0..1024 {
+        assert_eq!(mutated.get(k), if k < 455 { dat.get(k) } else { old.get(k) });
+    }
+}
+
+fn popcnt<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(4);
+    assert_eq!(range::popcnt(&data), 0);
+    range::set(&mut data, 101, true);
+    assert_eq!(range::popcnt(&data), 1);
+    range::set(&mut data, 0, true);
+    assert_eq!(range::popcnt(&data), 2);
+    range::set_u64(&mut data, 8, u64::MAX);
+    assert_eq!(range::popcnt(&data), 66);
+}
+
+fn countr_zero<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(4);
+    assert_eq!(range::countr_zero(&data), usize::MAX);
+    range::set(&mut data, 1000, true);
+    assert_eq!(range::countr_zero(&data), 1000);
+    range::set(&mut data, 101, true);
+    assert_eq!(range::countr_zero(&data), 101);
+    range::set(&mut data, 260, true);
+    assert_eq!(range::countr_zero(&data), 101);
+    range::set(&mut data, 0, true);
+    assert_eq!(range::countr_zero(&data), 0);
+}
+
+fn intersects<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(4);
+    let mut other = blank::<L>(2);
+    assert!(!range::intersects(&data, &other));
+    range::set(&mut other, 511, true);
+    assert!(!range::intersects(&data, &other));
+    range::set(&mut data, 513, true);
+    assert!(!range::intersects(&data, &other));
+    range::set(&mut data, 511, true);
+    assert!(range::intersects(&data, &other));
+    range::set(&mut data, 101, true);
+    assert!(range::intersects(&data, &other));
+    range::set(&mut other, 101, true);
+    assert!(range::intersects(&data, &other));
+}
+
+fn is_subset_of_or_equal_to<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(4);
+    let mut other = blank::<L>(2);
+    assert!(range::is_subset_of_or_equal_to(&data, &other));
+    range::set(&mut other, 511, true);
+    assert!(range::is_subset_of_or_equal_to(&data, &other));
+    range::set(&mut data, 511, true);
+    assert!(range::is_subset_of_or_equal_to(&data, &other));
+    range::set(&mut other, 511, false);
+    assert!(!range::is_subset_of_or_equal_to(&data, &other));
+    range::set(&mut other, 511, true);
+    range::set(&mut data, 513, true);
+    assert!(!range::is_subset_of_or_equal_to(&data, &other));
+}
+
+fn as_u64<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = blank::<L>(4);
+    assert_eq!(range::as_u64(&data), Some(0));
+    range::set(&mut data, 63, true);
+    assert_eq!(range::as_u64(&data), Some(1u64 << 63));
+    assert_eq!(range::as_u64(&data[0..0]), Some(0));
+    assert_eq!(range::as_u64(&data[0..1]), Some(1u64 << 63));
+    assert_eq!(range::as_u64(&data[0..2]), Some(1u64 << 63));
+    assert_eq!(range::as_u64(&data[1..2]), Some(0));
+    assert_eq!(range::as_u64(&data[1..3]), Some(0));
+    range::set(&mut data, 64, true);
+    assert_eq!(range::as_u64(&data), None);
+    assert_eq!(range::as_u64(&data[0..2]), None);
+    if data.len() > 2 {
+        assert_eq!(range::as_u64(&data[2..3]), Some(0));
+    }
+}
+
+fn clear_bits_past<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut data = SimdBits::<L>::new(1024);
+    let mut copy = SimdBits::<L>::new(1024);
+    for c in 700..710 {
+        data.randomize(1024, &mut rng);
+        copy = data.clone();
+        range::clear_bits_past(&mut copy.words, c);
+        for k in c..1024 {
+            data.set(k, false);
+        }
+        assert!(data.equals(&copy.words));
+    }
+}
+
+fn at_width<const L: usize>(t: &mut Runner)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("simd_bits_range_ref.construct", 64 * L);
+    construct::<L>();
+    t.start_at_width("simd_bits_range_ref.aliased_editing_and_bit_refs", 64 * L);
+    aliased_editing_and_bit_refs::<L>();
+    t.start_at_width("simd_bits_range_ref.str", 64 * L);
+    str::<L>();
+    t.start_at_width("simd_bits_range_ref.randomize", 64 * L);
+    randomize::<L>();
+    t.start_at_width("simd_bits_range_ref.xor_assignment", 64 * L);
+    xor_assignment::<L>();
+    t.start_at_width("simd_bits_range_ref.assignment", 64 * L);
+    assignment::<L>();
+    t.start_at_width("simd_bits_range_ref.equality", 64 * L);
+    equality::<L>();
+    t.start_at_width("simd_bits_range_ref.add_assignment", 64 * L);
+    add_assignment::<L>();
+    t.start_at_width("simd_bits_range_ref.right_shift_assignment", 64 * L);
+    right_shift_assignment::<L>();
+    t.start_at_width("simd_bits_range_ref.left_shift_assignment", 64 * L);
+    left_shift_assignment::<L>();
+    t.start_at_width("simd_bits_range_ref.swap_with", 64 * L);
+    swap_with::<L>();
+    t.start_at_width("simd_bits_range_ref.clear", 64 * L);
+    clear::<L>();
+    t.start_at_width("simd_bits_range_ref.not_zero256", 64 * L);
+    not_zero256::<L>();
+    t.start_at_width("simd_bits_range_ref.word_range_ref", 64 * L);
+    word_range_ref::<L>();
+    t.start_at_width("simd_bits_range_ref.for_each_set_bit", 64 * L);
+    for_each_set_bit::<L>();
+    t.start_at_width("simd_bits_range_ref.truncated_overwrite_from", 64 * L);
+    truncated_overwrite_from::<L>();
+    t.start_at_width("simd_bits_range_ref.popcnt", 64 * L);
+    popcnt::<L>();
+    t.start_at_width("simd_bits_range_ref.countr_zero", 64 * L);
+    countr_zero::<L>();
+    t.start_at_width("simd_bits_range_ref.intersects", 64 * L);
+    intersects::<L>();
+    t.start_at_width("simd_bits_range_ref.is_subset_of_or_equal_to", 64 * L);
+    is_subset_of_or_equal_to::<L>();
+    t.start_at_width("simd_bits_range_ref.as_u64", 64 * L);
+    as_u64::<L>();
+    t.start_at_width("simd_bits_range_ref.clear_bits_past", 64 * L);
+    clear_bits_past::<L>();
+}
+
+pub fn run(t: &mut Runner) {
+    at_width::<1>(t);
+    at_width::<2>(t);
+    at_width::<4>(t);
+}

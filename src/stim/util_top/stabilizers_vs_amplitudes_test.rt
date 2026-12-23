@@ -1,0 +1,133 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/stabilizers_vs_amplitudes.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `stabilizers_vs_amplitudes.test.cc`.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::gates::gates::{Gate, GateDataMap};
+use crate::simulators::vector_simulator::VectorSimulator;
+use crate::stabilizers::tableau::{gate_tableau, Tableau};
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+use crate::util_top::stabilizers_vs_amplitudes::{tableau_to_unitary, unitary_to_tableau};
+
+/// Stim's `Gate::unitary`.
+fn unitary(gate: &Gate) -> Vec<Vec<(f32, f32)>> {
+    gate.unitary_data.iter().map(|row| row.to_vec()).collect()
+}
+
+/// The matrix whose rows are given, as a unit state vector.
+fn as_state(rows: &[Vec<(f32, f32)>]) -> VectorSimulator {
+    let mut v = VectorSimulator::new(0);
+    v.state.clear();
+    let scale = (rows.len() as f32).sqrt();
+    for row in rows.iter() {
+        for a in row.iter() {
+            v.state.push((a.0 / scale, a.1 / scale));
+        }
+    }
+    v
+}
+
+fn unitary_to_tableau_vs_gate_data<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for gate in data.items.iter() {
+        if gate.has_known_unitary_matrix() {
+            let actual = unitary_to_tableau::<L>(data, &unitary(gate), true).unwrap();
+            assert!(actual.equals(&gate_tableau::<L>(gate).unwrap()));
+        }
+    }
+}
+
+fn tableau_to_unitary_vs_gate_data<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for gate in data.items.iter() {
+        if gate.has_known_unitary_matrix() {
+            let actual = tableau_to_unitary::<L>(data, &gate_tableau::<L>(gate).unwrap(), true);
+            assert!(as_state(&actual).approximate_equals(&as_state(&unitary(gate)), true));
+        }
+    }
+}
+
+fn unitary_vs_tableau_basic<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let check = |gate: &str, little_endian: bool, want: &str| {
+        let actual = unitary_to_tableau::<L>(data, &unitary(data.at(gate).unwrap()), little_endian).unwrap();
+        assert!(actual.equals(&gate_tableau::<L>(data.at(want).unwrap()).unwrap()));
+    };
+
+    check("XCZ", false, "ZCX");
+    check("XCZ", true, "XCZ");
+    check("ZCX", false, "XCZ");
+    check("ZCX", true, "ZCX");
+
+    check("XCY", false, "YCX");
+    check("XCY", true, "XCY");
+    check("YCX", false, "XCY");
+    check("YCX", true, "YCX");
+}
+
+fn fuzz_vs_tableau_to_unitary<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for little_endian in [false, true] {
+        for n in 0..6 {
+            let desired: Tableau<L> = Tableau::random(n, &mut rng);
+            let matrix = tableau_to_unitary::<L>(data, &desired, little_endian);
+            let actual = unitary_to_tableau::<L>(data, &matrix, little_endian).unwrap();
+            assert!(actual.equals(&desired));
+        }
+    }
+}
+
+/// The identity of size `n`, with its last two rows swapped or its last entry replaced.
+fn identity(n: usize) -> Vec<Vec<(f32, f32)>> {
+    (0..n).map(|r| (0..n).map(|c| if r == c { (1.0, 0.0) } else { (0.0, 0.0) }).collect()).collect()
+}
+
+fn fail<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let h = 0.5f32.sqrt();
+    let ragged: Vec<Vec<(f32, f32)>> = vec![vec![(1.0, 0.0), (0.0, 0.0)], vec![(0.0, 0.0), (h, h)]];
+    assert!(unitary_to_tableau::<L>(data, &ragged, false).is_err());
+    let mut phased = identity(4);
+    phased[3][3] = (0.0, 1.0);
+    assert!(unitary_to_tableau::<L>(data, &phased, false).is_err());
+    let mut swapped = identity(8);
+    swapped.swap(6, 7);
+    assert!(unitary_to_tableau::<L>(data, &swapped, false).is_err());
+}
+
+fn at_width<const L: usize>(t: &mut Runner, data: &GateDataMap, w: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("conversions.unitary_to_tableau_vs_gate_data", w);
+    unitary_to_tableau_vs_gate_data::<L>(data);
+    t.start_at_width("conversions.tableau_to_unitary_vs_gate_data", w);
+    tableau_to_unitary_vs_gate_data::<L>(data);
+    t.start_at_width("conversions.unitary_vs_tableau_basic", w);
+    unitary_vs_tableau_basic::<L>(data);
+    t.start_at_width("conversions.unitary_to_tableau_fuzz_vs_tableau_to_unitary", w);
+    fuzz_vs_tableau_to_unitary::<L>(data);
+    t.start_at_width("conversions.unitary_to_tableau_fail", w);
+    fail::<L>(data);
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    at_width::<1>(t, &data, 64);
+    at_width::<2>(t, &data, 128);
+    at_width::<4>(t, &data, 256);
+}

@@ -1,0 +1,612 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/dem/detector_error_model.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! `detector_error_model.test.cc`, for what is ported. Not here: movement, from_file,
+//! py_get_slice, mul, imul, add, iadd, the coordinate lookups and the surface code case.
+
+use crate::dem::dem_instruction::{DemInstruction, DemInstructionType, DemTarget};
+use crate::gates::gates::GateDataMap;
+use crate::r#gen::circuit_gen_params::CircuitGenParameters;
+use crate::r#gen::gen_surface_code::generate_surface_code_circuit;
+use crate::simulators::error_analyzer::{ErrorAnalyzer, ErrorAnalyzerOptions};
+use crate::circuit::gate_target::Source;
+use crate::util_bot::test_util::TempFile;
+use crate::dem::detector_error_model::{format_double, DetectorErrorModel};
+use crate::util_bot::test_util::Runner;
+
+fn det(k: u64) -> DemTarget {
+    DemTarget::relative_detector_id(k)
+}
+
+fn obs(k: u64) -> DemTarget {
+    DemTarget::observable_id(k)
+}
+
+fn m(text: &str) -> DetectorErrorModel {
+    DetectorErrorModel::from_text(text).unwrap()
+}
+
+fn rejects(model: &mut DetectorErrorModel, kind: DemInstructionType, args: &[f64], targets: &[DemTarget]) {
+    assert!(model.try_append_dem_instruction(DemInstruction::new(kind, args, targets, "")).is_err());
+}
+
+fn init_equality() {
+    let mut a = DetectorErrorModel::new();
+    let mut b = DetectorErrorModel::new();
+    assert!(a == b);
+    a.append_shift_detectors_instruction(&[], 5, "");
+    assert!(a != b);
+    b.append_shift_detectors_instruction(&[], 4, "");
+    assert!(a != b);
+    a.clear();
+    b.clear();
+    assert!(a == b);
+    a.append_repeat_block(5, DetectorErrorModel::new(), "");
+    b.append_repeat_block(4, DetectorErrorModel::new(), "");
+    assert!(a != b);
+    a.append_error_instruction(0.2, &[], "");
+    b.append_repeat_block(4, DetectorErrorModel::new(), "");
+    assert!(a != b);
+}
+
+fn append_instructions() {
+    let mut model = DetectorErrorModel::new();
+    model.append_shift_detectors_instruction(&[1.5, 2.5], 5, "");
+    assert_eq!(model.instructions.len(), 1);
+    assert_eq!(model.instructions[0].kind, DemInstructionType::DemShiftDetectors);
+    assert_eq!(model.instructions[0].target_data, vec![DemTarget { data: 5 }]);
+    assert_eq!(model.instructions[0].arg_data, vec![1.5, 2.5]);
+
+    model.clear();
+    model.append_detector_instruction(&[1.5, 2.5], det(5), "");
+    assert_eq!(model.instructions[0].kind, DemInstructionType::DemDetector);
+    assert_eq!(model.instructions[0].target_data, vec![det(5)]);
+    rejects(&mut model, DemInstructionType::DemDetector, &[], &[DemTarget::separator()]);
+    rejects(&mut model, DemInstructionType::DemDetector, &[], &[obs(4)]);
+    model.append_detector_instruction(&[], det(4), "");
+
+    model.clear();
+    model.append_logical_observable_instruction(obs(5), "");
+    assert_eq!(model.instructions[0].kind, DemInstructionType::DemLogicalObservable);
+    assert_eq!(model.instructions[0].target_data, vec![obs(5)]);
+    rejects(&mut model, DemInstructionType::DemLogicalObservable, &[], &[DemTarget::separator()]);
+    rejects(&mut model, DemInstructionType::DemLogicalObservable, &[], &[det(4)]);
+}
+
+fn append_error_instruction() {
+    let mut model = DetectorErrorModel::new();
+    let mut symptoms = vec![obs(3), det(4)];
+    model.append_error_instruction(0.25, &symptoms, "");
+    assert_eq!(model.instructions[0].target_data, symptoms);
+    assert_eq!(model.instructions[0].arg_data, vec![0.25]);
+    model.clear();
+    symptoms.push(DemTarget::separator());
+    symptoms.push(obs(4));
+    model.append_error_instruction(0.125, &symptoms, "");
+    assert_eq!(model.instructions[0].arg_data, vec![0.125]);
+    let err = DemInstructionType::DemError;
+    let sep = DemTarget::separator();
+    rejects(&mut model, err, &[1.5], &symptoms);
+    rejects(&mut model, err, &[-0.5], &symptoms);
+    rejects(&mut model, err, &[0.25], &[sep]);
+    rejects(&mut model, err, &[0.25], &[sep, obs(0)]);
+    rejects(&mut model, err, &[0.25], &[obs(0), sep]);
+    rejects(&mut model, err, &[0.25], &[obs(0), sep, sep, det(4)]);
+    model.append_error_instruction(0.25, &[obs(0), sep, det(4)], "");
+}
+
+fn append_block() {
+    let mut model = DetectorErrorModel::new();
+    let mut block = DetectorErrorModel::new();
+    block.append_shift_detectors_instruction(&[], 3, "");
+    let mut block2 = block.clone();
+    model.append_repeat_block(5, block.clone(), "");
+    block.append_shift_detectors_instruction(&[], 4, "");
+    model.append_repeat_block(6, block, "");
+    model.append_repeat_block(20, block2.clone(), "");
+    assert_eq!(model.instructions.len(), 3);
+    assert_eq!(model.blocks.len(), 3);
+    for (k, reps) in [(0, 5), (1, 6), (2, 20)] {
+        assert_eq!(model.instructions[k].kind, DemInstructionType::DemRepeatBlock);
+        assert_eq!(model.instructions[k].target_data, vec![DemTarget { data: reps }, DemTarget { data: k as u64 }]);
+    }
+    assert!(model.blocks[0] == block2);
+    assert!(model.blocks[2] == block2);
+    block2.append_shift_detectors_instruction(&[], 4, "");
+    assert!(model.blocks[1] == block2);
+}
+
+fn round_trip_str() {
+    let t = "error(0.125) D0
+repeat 100 {
+    repeat 200 {
+        error[test-tag](0.25) D0 D1 L0 ^ D2
+        shift_detectors(1.5, 3) 10
+        detector(0.5) D0
+        detector D1
+    }
+    error(0.375) D0 D1
+    shift_detectors 20
+    logical_observable L0
+}";
+    assert_eq!(m(t).text(), t);
+}
+
+fn parse() {
+    let mut expected = DetectorErrorModel::new();
+    assert!(m("") == expected);
+    expected.append_error_instruction(0.125, &[det(0)], "");
+    assert!(m("\n    error(0.125) D0\n    ") == expected);
+    expected.append_error_instruction(0.125, &[det(5)], "");
+    assert!(m("error(0.125) D0\n error(0.125) D5") == expected);
+    expected.append_error_instruction(0.25, &[det(5), DemTarget::separator(), obs(4)], "");
+    assert!(m("error(0.125) D0\nerror(0.125) D5\nerror(0.25) D5 ^ L4") == expected);
+    expected.append_shift_detectors_instruction(&[1.5, 2.0], 60, "");
+    let flat = "error(0.125) D0\nerror(0.125) D5\nerror(0.25) D5 ^ L4\nshift_detectors(1.5, 2) 60";
+    assert!(m(flat) == expected);
+    let inner = expected.clone();
+    expected.append_repeat_block(100, inner, "");
+    let looped = format!("{flat}\nrepeat 100 {{\n{flat}\n}}");
+    assert!(m(&looped) == expected);
+}
+
+fn parse_tag() {
+    let t = "error[test1](0.125) D0
+repeat[test2] 10 {
+    shift_detectors[test3](1.5, 3) 10
+    detector[test4](0.5) D0
+}
+logical_observable[test5] L0";
+    assert_eq!(m(t).text(), t);
+}
+
+fn rejects_text() {
+    for t in [
+        "error(0.1) X0", "error D0", "error(2) D0", "repeat {", "repeat 2 {", "}", "frob D0", "detector L0",
+        "error(0.1) D0 ^", "repeat 2 3 {\n}", "shift_detectors 1 2", "error(0.1)D0 {",
+    ] {
+        assert!(DetectorErrorModel::from_text(t).is_err(), "accepted {t:?}");
+    }
+}
+
+fn counts() {
+    assert_eq!(m("").total_detector_shift(), 0);
+    assert_eq!(m("error(0.3) D2").total_detector_shift(), 0);
+    assert_eq!(m("shift_detectors 5").total_detector_shift(), 5);
+    assert_eq!(m("shift_detectors 5\nshift_detectors 4").total_detector_shift(), 9);
+    assert_eq!(m("shift_detectors 5\nrepeat 1000 {\n shift_detectors 4\n}").total_detector_shift(), 4005);
+    assert_eq!(m("").count_detectors(), 0);
+    assert_eq!(m("error(0.3) D2 L1000").count_detectors(), 3);
+    assert_eq!(m("shift_detectors 5").count_detectors(), 0);
+    assert_eq!(m("shift_detectors 5\ndetector D3").count_detectors(), 9);
+    let looped = "shift_detectors 50\nrepeat 1000 {\n detector D0\n error(0.1) D0 D1\n shift_detectors 4\n}";
+    assert_eq!(m(looped).count_detectors(), 4048);
+    assert_eq!(m("").count_observables(), 0);
+    assert_eq!(m("error(0.3) L2 D9999").count_observables(), 3);
+    assert_eq!(m("shift_detectors 5\nlogical_observable L3").count_observables(), 4);
+    let looped = "shift_detectors 50\nrepeat 1000 {\n logical_observable L5\n error(0.1) D0 D1 L6\n shift_detectors 4\n}";
+    assert_eq!(m(looped).count_observables(), 7);
+}
+
+fn iter_flatten_error_instructions() {
+    let d = m("error(0.25) D0
+        shift_detectors 1
+        error(0.375) D0 D1
+        repeat 5 {
+            error(0.125) D0 D1 D2 L0
+            shift_detectors 2
+        }
+        detector D5000
+        logical_observable L5000");
+    let mut out = DetectorErrorModel::new();
+    d.iter_flatten_error_instructions(&mut |e| {
+        assert_eq!(e.kind, DemInstructionType::DemError);
+        out.append_error_instruction(e.arg_data[0], e.target_data, "");
+    });
+    assert!(
+        out == m("error(0.25) D0
+        error(0.375) D1 D2
+        error(0.125) D1 D2 D3 L0
+        error(0.125) D3 D4 D5 L0
+        error(0.125) D5 D6 D7 L0
+        error(0.125) D7 D8 D9 L0
+        error(0.125) D9 D10 D11 L0")
+    );
+}
+
+fn final_detector_and_coord_shift() {
+    let dem = m("repeat 1000 {
+        repeat 2000 {
+            repeat 3000 {
+                shift_detectors(0, 0, 1) 0
+            }
+            shift_detectors(1) 2
+        }
+        shift_detectors(0, 1) 0
+    }");
+    assert_eq!(dem.final_detector_and_coord_shift(), (4000000, vec![2000000.0, 1000.0, 6000000000.0]));
+}
+
+fn rounded() {
+    let model = |a: &str, b: &str| {
+        m(&format!(
+            "error({a}) D0 D1
+            repeat 2 {{
+                error({b}) D1 D2 L3
+            }}
+            detector(0.0200000334,0.12345) D0
+            shift_detectors(5.0300004,0.12345) 3"
+        ))
+    };
+    let dem = model("0.01000002", "0.123456789");
+    assert!(dem.rounded(0) == model("0", "0"));
+    assert!(dem.rounded(1) == model("0", "0.1"));
+    assert!(dem.rounded(2) == model("0.01", "0.12"));
+    assert!(dem.rounded(3) == model("0.010", "0.123"));
+}
+
+fn flattened() {
+    let flat = |a: &str, b: &str| assert!(m(a).flattened() == m(b), "{a}");
+    assert!(DetectorErrorModel::new().flattened() == DetectorErrorModel::new());
+    flat("error(0.125) D0 D1 L0", "error(0.125) D0 D1 L0");
+    flat("error(0.125) D0 D1 L0\nshift_detectors 5", "error(0.125) D0 D1 L0");
+    flat("shift_detectors 5\nerror(0.125) D0 D1 L0", "error(0.125) D5 D6 L0");
+    flat(
+        "detector(10, 20) D0
+        detector(10, 20, 30, 40) D1
+        logical_observable L0
+        shift_detectors(1, 2, 3) 5
+        detector(10, 20) D0
+        detector(10, 20, 30, 40) D1
+        logical_observable L1",
+        "detector(10, 20) D0
+        detector(10, 20, 30, 40) D1
+        logical_observable L0
+        detector(11, 22) D5
+        detector(11, 22, 33, 40) D6
+        logical_observable L1",
+    );
+    flat(
+        "repeat 5 {
+            error(0.125) D0
+            shift_detectors(3) 2
+        }
+        detector(10, 20, 30, 40) D0",
+        "error(0.125) D0
+        error(0.125) D2
+        error(0.125) D4
+        error(0.125) D6
+        error(0.125) D8
+        detector(25, 20, 30, 40) D10",
+    );
+}
+
+fn windows_newlines() {
+    assert!(m("error(0.125) D0\r\ndetector(5) D10\r\n") == m("error(0.125) D0\ndetector(5) D10\n"));
+}
+
+/// New here: the printer against what C's `%.19g` gives.
+fn printed_numbers() {
+    let cases: [(f64, &str); 10] = [
+        (0.0, "0"),
+        (1.0, "1"),
+        (2.0, "2"),
+        (0.125, "0.125"),
+        (-3.5, "-3.5"),
+        (0.1, "0.1000000000000000056"),
+        (0.0001, "0.0001000000000000000048"),
+        (0.00001, "1.000000000000000082e-05"),
+        (6000000000.0, "6000000000"),
+        (1e19, "1e+19"),
+    ];
+    for (x, text) in cases {
+        assert_eq!(format_double(x), text);
+    }
+}
+
+fn dm(text: &str) -> DetectorErrorModel {
+    DetectorErrorModel::from_text(text).unwrap()
+}
+
+const NESTED: &str = "error(0.25) D0\nREPEAT 999 {\n    error(0.25) D1\n}";
+const NESTED_B: &str = "error(0.125) D1\nREPEAT 2 {\n    REPEAT 3 {\n        error(0.125) D1\n    }\n}";
+
+fn check_one(model: &DetectorErrorModel, kind: DemInstructionType, targets: &[DemTarget], args: &[f64]) {
+    assert_eq!(model.instructions.len(), 1);
+    assert_eq!(model.instructions[0].kind, kind);
+    assert_eq!(model.instructions[0].target_data, targets.to_vec());
+    assert_eq!(model.instructions[0].arg_data, args.to_vec());
+    assert_eq!(model.blocks.len(), 0);
+}
+
+fn refused(kind: DemInstructionType, target: DemTarget) {
+    let targets = [target];
+    let instruction = DemInstruction::new(kind, &[], &targets, "");
+    assert!(DetectorErrorModel::new().try_append_dem_instruction(instruction).is_err());
+}
+
+fn st_append_shift_detectors_instruction() {
+    let mut model = DetectorErrorModel::new();
+    model.append_shift_detectors_instruction(&[1.5, 2.5], 5, "");
+    check_one(&model, DemInstructionType::DemShiftDetectors, &[DemTarget { data: 5 }], &[1.5, 2.5]);
+}
+
+fn st_append_detector_instruction() {
+    let mut model = DetectorErrorModel::new();
+    model.append_detector_instruction(&[1.5, 2.5], DemTarget::relative_detector_id(5), "");
+    check_one(&model, DemInstructionType::DemDetector, &[DemTarget::relative_detector_id(5)], &[1.5, 2.5]);
+    refused(DemInstructionType::DemDetector, DemTarget::separator());
+    refused(DemInstructionType::DemDetector, DemTarget::observable_id(4));
+    model.append_detector_instruction(&[], DemTarget::relative_detector_id(4), "");
+}
+
+fn st_append_logical_observable_instruction() {
+    let mut model = DetectorErrorModel::new();
+    model.append_logical_observable_instruction(DemTarget::observable_id(5), "");
+    check_one(&model, DemInstructionType::DemLogicalObservable, &[DemTarget::observable_id(5)], &[]);
+    refused(DemInstructionType::DemLogicalObservable, DemTarget::separator());
+    refused(DemInstructionType::DemLogicalObservable, DemTarget::relative_detector_id(4));
+    model.append_logical_observable_instruction(DemTarget::observable_id(4), "");
+}
+
+/// Stim also asserts that a model moved from is left empty; here `take` leaves it so and a plain move can't be named.
+fn st_movement() {
+    let t = "error(0.2) D0\nREPEAT 100 {\n REPEAT 200 {\n  error(0.1) D0 D1 L0 ^ D2\n  shift_detectors 10\n }\n error(0.1) D0 D2\n shift_detectors 20\n}";
+    let mut d1 = dm(t);
+    let mut d2 = d1.clone();
+    assert!(d1 == d2 && d1 == dm(t));
+    let d3 = std::mem::take(&mut d1);
+    assert!(d1 == DetectorErrorModel::new());
+    assert!(d2 == d3 && d2 == dm(t));
+    d1 = d3.clone();
+    assert!(d1 == d2 && d2 == d3 && d2 == dm(t));
+    d1 = std::mem::take(&mut d2);
+    assert!(d1 == d3 && d2 == DetectorErrorModel::new() && d1 == dm(t));
+}
+
+fn st_total_detector_shift() {
+    assert_eq!(dm("").total_detector_shift(), 0);
+    assert_eq!(dm("error(0.3) D2").total_detector_shift(), 0);
+    assert_eq!(dm("shift_detectors 5").total_detector_shift(), 5);
+    assert_eq!(dm("shift_detectors 5\nshift_detectors 4").total_detector_shift(), 9);
+    assert_eq!(dm("shift_detectors 5\nrepeat 1000 {\n shift_detectors 4\n}").total_detector_shift(), 4005);
+}
+
+fn st_count_detectors() {
+    assert_eq!(dm("").count_detectors(), 0);
+    assert_eq!(dm("error(0.3) D2 L1000").count_detectors(), 3);
+    assert_eq!(dm("shift_detectors 5").count_detectors(), 0);
+    assert_eq!(dm("shift_detectors 5\ndetector D3").count_detectors(), 9);
+    let text = "shift_detectors 50\nrepeat 1000 {\n detector D0\n error(0.1) D0 D1\n shift_detectors 4\n}";
+    assert_eq!(dm(text).count_detectors(), 4048);
+}
+
+fn st_count_observables() {
+    assert_eq!(dm("").count_observables(), 0);
+    assert_eq!(dm("error(0.3) L2 D9999").count_observables(), 3);
+    assert_eq!(dm("shift_detectors 5\nlogical_observable L3").count_observables(), 4);
+    let text = "shift_detectors 50\nrepeat 1000 {\n logical_observable L5\n error(0.1) D0 D1 L6\n shift_detectors 4\n}";
+    assert_eq!(dm(text).count_observables(), 7);
+}
+
+fn st_from_file() {
+    let program = "error(0.125) D1\nREPEAT 99 {\n    error(0.25) D3 D4\n    shift_detectors 1\n}\n";
+    let file = TempFile::new("dem_from_file", program.as_bytes());
+    let mut d = DetectorErrorModel::from_file(&file.path).unwrap();
+    assert!(d == dm(program));
+    let bytes = file.read();
+    let read = |d: &mut DetectorErrorModel, source: &mut Source<'_>, stop_asap: bool| {
+        d.append_from_source(source, stop_asap).unwrap();
+    };
+    d.clear();
+    d.append_from_text(program).unwrap();
+    assert!(d == dm(program));
+    d.clear();
+    read(&mut d, &mut Source::new(&bytes), false);
+    assert!(d == dm(program));
+    d.clear();
+    let mut source = Source::new(&bytes);
+    read(&mut d, &mut source, true);
+    assert!(d == dm("error(0.125) D1"));
+    read(&mut d, &mut source, true);
+    assert!(d == dm(program));
+}
+
+fn st_py_get_slice() {
+    let block = "REPEAT 100 {\n shift_detectors(0.25) 5\n REPEAT 20 {\n }\n}";
+    let d = dm(&format!(
+        "detector D2\nlogical_observable L1\nerror(0.125) D0 L1\n{block}\nerror(0.125) D1 D2\nREPEAT 999 {{\n}}"
+    ));
+    assert!(d.py_get_slice(0, 1, 6) == d);
+    assert!(d.py_get_slice(0, 1, 4) == dm(&format!("detector D2\nlogical_observable L1\nerror(0.125) D0 L1\n{block}")));
+    assert!(d.py_get_slice(2, 1, 3) == dm(&format!("error(0.125) D0 L1\n{block}\nerror(0.125) D1 D2")));
+    assert!(d.py_get_slice(4, -1, 3) == dm(&format!("error(0.125) D1 D2\n{block}\nerror(0.125) D0 L1")));
+    assert!(d.py_get_slice(5, -2, 3) == dm(&format!("REPEAT 999 {{\n}}\n{block}\nlogical_observable L1")));
+    let mut d2 = d.clone();
+    let d3 = d2.py_get_slice(0, 1, 6);
+    d2.clear();
+    assert!(d == d3);
+}
+
+fn three_times() -> DetectorErrorModel {
+    dm("REPEAT 3 {\n error(0.25) D0\n REPEAT 999 {\n  error(0.25) D1\n }\n}")
+}
+
+fn st_mul() {
+    let d = dm(NESTED);
+    assert!(d.mul(3) == three_times());
+    assert!(d.mul(1) == d);
+    assert!(d.mul(0) == DetectorErrorModel::new());
+    assert!(d == dm(NESTED));
+}
+
+fn st_imul() {
+    let mut d = dm(NESTED);
+    d.mul_assign(3);
+    assert!(d == three_times());
+    d = dm(NESTED);
+    d.mul_assign(1);
+    assert!(d == dm(NESTED));
+    d.mul_assign(0);
+    assert!(d == DetectorErrorModel::new());
+}
+
+fn st_add() {
+    let (a, b, none) = (dm(NESTED), dm(NESTED_B), DetectorErrorModel::new());
+    assert!(a.add(&b) == dm(&format!("{NESTED}\n{NESTED_B}")));
+    assert!(a.add(&none) == a && none.add(&a) == a);
+    assert!(b.add(&none) == b && none.add(&b) == b);
+    assert!(none.add(&none) == none);
+}
+
+fn st_iadd() {
+    let mut a = dm(NESTED);
+    let mut b = dm(NESTED_B);
+    a.add_assign(&b);
+    assert!(a == dm(&format!("{NESTED}\n{NESTED_B}")));
+    let original = b.clone();
+    b.add_assign(&DetectorErrorModel::new());
+    assert!(b == original);
+    b.add_assign(&a);
+    assert!(b != original);
+    // Stim adds a model to itself; here the other side is a copy.
+    a = original.clone();
+    let copy = a.clone();
+    a.add_assign(&copy);
+    a = dm(&a.text());
+    assert!(a == original.add(&original));
+}
+
+fn st_get_detector_coordinates_nested_loops() {
+    let d = dm(
+        "repeat 200 {\n repeat 100 {\n  detector(0, 0, 0, 4) D1\n  shift_detectors(1, 0, 0) 10\n }\n detector(0, 0, 0, 3) D2\n shift_detectors(0, 1, 0) 0\n}\ndetector(0, 0, 0, 2) D3",
+    );
+    assert!(d.get_detector_coordinates(&[4000000000]).is_err());
+    assert!(d.get_detector_coordinates(&[d.count_detectors()]).is_err());
+    let result: Vec<(u64, Vec<f64>)> =
+        d.get_detector_coordinates(&[0, 1, 11, 991, 1001, 1002, 1011, 1021]).unwrap().into_iter().collect();
+    let c = |x: f64, y: f64, last: f64| vec![x, y, 0.0, last];
+    assert_eq!(
+        result,
+        vec![
+            (0, vec![]),
+            (1, c(0.0, 0.0, 4.0)),
+            (11, c(1.0, 0.0, 4.0)),
+            (991, c(99.0, 0.0, 4.0)),
+            (1001, c(100.0, 1.0, 4.0)),
+            (1002, c(100.0, 0.0, 3.0)),
+            (1011, c(101.0, 1.0, 4.0)),
+            (1021, c(102.0, 1.0, 4.0)),
+        ]
+    );
+}
+
+fn st_get_detector_coordinates_trivial() {
+    let get = |d: &DetectorErrorModel, k: &[u64]| -> Vec<(u64, Vec<f64>)> {
+        d.get_detector_coordinates(k).unwrap().into_iter().collect()
+    };
+    let d = dm("detector(1, 2) D1");
+    assert_eq!(get(&d, &[0, 1]), vec![(0, vec![]), (1, vec![1.0, 2.0])]);
+    assert!(d.get_detector_coordinates(&[2]).is_err());
+    let d = dm("error(0.25) D0 D1");
+    assert_eq!(get(&d, &[0, 1]), vec![(0, vec![]), (1, vec![])]);
+    assert!(d.get_detector_coordinates(&[2]).is_err());
+    let d = dm("error(0.25) D0 D1\ndetector(1, 2, 3) D1\nshift_detectors(5) 1\ndetector(1, 2) D2");
+    assert_eq!(
+        get(&d, &[0, 1, 2, 3]),
+        vec![(0, vec![]), (1, vec![1.0, 2.0, 3.0]), (2, vec![]), (3, vec![6.0, 2.0])]
+    );
+    assert!(d.get_detector_coordinates(&[4]).is_err());
+}
+
+fn st_surface_code_coords_dont_infinite_loop() {
+    let data = GateDataMap::new();
+    let mut params = CircuitGenParameters::new(7, 5, "rotated_memory_x");
+    params.after_clifford_depolarization = 0.01;
+    params.before_measure_flip_probability = 0.0;
+    params.after_reset_flip_probability = 0.0;
+    params.before_round_data_depolarization = 0.0;
+    let circuit = generate_surface_code_circuit(&data, &params).unwrap().circuit;
+    let options = ErrorAnalyzerOptions {
+        decompose_errors: true,
+        fold_loops: true,
+        block_decomposition_from_introducing_remnant_edges: true,
+        ..Default::default()
+    };
+    let model = ErrorAnalyzer::circuit_to_detector_error_model(&data, &circuit, options).unwrap();
+    let n = model.count_detectors();
+    let filter: Vec<u64> = (0..n).collect();
+    let coords1 = model.get_detector_coordinates(&filter).unwrap();
+    let coords2 = circuit.get_detector_coordinates(&data, &filter).unwrap();
+    assert_eq!(coords1.len(), coords2.len());
+    assert_eq!(coords1.len() as u64, n);
+    assert_eq!(n, 168);
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("detector_error_model.init_equality");
+    init_equality();
+    t.start("detector_error_model.append_instructions");
+    append_instructions();
+    t.start("detector_error_model.append_error_instruction");
+    append_error_instruction();
+    t.start("detector_error_model.append_block");
+    append_block();
+    t.start("detector_error_model.round_trip_str");
+    round_trip_str();
+    t.start("detector_error_model.parse");
+    parse();
+    t.start("detector_error_model.parse_tag");
+    parse_tag();
+    t.start("detector_error_model.rejects_text (new)");
+    rejects_text();
+    t.start("detector_error_model.counts");
+    counts();
+    t.start("detector_error_model.iter_flatten_error_instructions");
+    iter_flatten_error_instructions();
+    t.start("detector_error_model.final_detector_and_coord_shift");
+    final_detector_and_coord_shift();
+    t.start("detector_error_model.rounded");
+    rounded();
+    t.start("detector_error_model.flattened");
+    flattened();
+    t.start("detector_error_model.parse_windows_newlines");
+    windows_newlines();
+    t.start("detector_error_model.printed_numbers (new)");
+    printed_numbers();
+}
+
+/// More of Stim's tests of this file.
+pub fn run_ported(t: &mut Runner) {
+    t.start("detector_error_model.append_shift_detectors_instruction");
+    st_append_shift_detectors_instruction();
+    t.start("detector_error_model.append_detector_instruction");
+    st_append_detector_instruction();
+    t.start("detector_error_model.append_logical_observable_instruction");
+    st_append_logical_observable_instruction();
+    t.start("detector_error_model.movement");
+    st_movement();
+    t.start("detector_error_model.total_detector_shift");
+    st_total_detector_shift();
+    t.start("detector_error_model.count_detectors");
+    st_count_detectors();
+    t.start("detector_error_model.count_observables");
+    st_count_observables();
+    t.start("detector_error_model.from_file");
+    st_from_file();
+    t.start("detector_error_model.py_get_slice");
+    st_py_get_slice();
+    t.start("detector_error_model.mul");
+    st_mul();
+    t.start("detector_error_model.imul");
+    st_imul();
+    t.start("detector_error_model.add");
+    st_add();
+    t.start("detector_error_model.iadd");
+    st_iadd();
+    t.start("detector_error_model.get_detector_coordinates_nested_loops");
+    st_get_detector_coordinates_nested_loops();
+    t.start("detector_error_model.get_detector_coordinates_trivial");
+    st_get_detector_coordinates_trivial();
+    t.start("detector_error_model.surface_code_coords_dont_infinite_loop");
+    st_surface_code_coords_dont_infinite_loop();
+}

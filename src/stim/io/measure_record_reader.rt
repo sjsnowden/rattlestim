@@ -1,0 +1,880 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/measure_record_reader.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `measure_record_reader.{h,inl}`: reads records of bits in the six result formats.
+//!
+//! Stim has a class for each format and reads from a `FILE*` that it holds. Here one struct holds the state of all of
+//! them (only PTB64 has any), and the bytes, an `Input`, are handed to each read, so that the reads of a file can be
+//! shared by several readers as Stim's `FILE*` is. Errors are returned where Stim throws.
+//!
+//! One departure: reading hits into a table by shot (the replay of `sample_dem`), Stim does not check the index.
+//! Here an index past the end is refused, as the other readers of hits refuse it.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::io::sparse_shot::SparseShot;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::mem::simd_util::inplace_transpose_64x64;
+use crate::mem::simd_word::SimdWord;
+
+/// The bytes of a file and how far they have been read.
+pub struct Input {
+    pub data: Vec<u8>,
+    pub pos: usize,
+}
+
+impl Input {
+    pub fn new(data: Vec<u8>) -> Input {
+        Input { data, pos: 0 }
+    }
+
+    pub fn from_text(text: &str) -> Input {
+        Input::new(text.as_bytes().to_vec())
+    }
+
+    /// `getc`; `None` is EOF.
+    #[inline]
+    pub fn getc(&mut self) -> Option<u8> {
+        if self.pos < self.data.len() {
+            let c = self.data[self.pos];
+            self.pos += 1;
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    /// `fread`: up to `count` bytes.
+    pub fn read(&mut self, count: usize) -> &[u8] {
+        let start = self.pos;
+        let end = if count < self.data.len() - start { start + count } else { self.data.len() };
+        self.pos = end;
+        &self.data[start..end]
+    }
+
+    pub fn rewind(&mut self) {
+        self.pos = 0;
+    }
+
+    pub fn read_all(&mut self) -> &[u8] {
+        let start = self.pos;
+        self.pos = self.data.len();
+        &self.data[start..]
+    }
+}
+
+fn is_digit(c: Option<u8>) -> bool {
+    match c {
+        Some(c) => c >= b'0' && c <= b'9',
+        None => false,
+    }
+}
+
+/// `read_uint64`: the integer at the current position, if there is one, and the character after it (or the character
+/// found instead).
+pub fn read_uint64(input: &mut Input) -> Result<(Option<u64>, Option<u8>), String> {
+    let mut next = input.getc();
+    if !is_digit(next) {
+        return Ok((None, next));
+    }
+    let mut value = 0u64;
+    while is_digit(next) {
+        let prev = value;
+        value = value.wrapping_mul(10).wrapping_add((next.unwrap_or(b'0') - b'0') as u64);
+        if value < prev {
+            return Err("Integer value read from file was too big".to_string());
+        }
+        next = input.getc();
+    }
+    Ok((Some(value), next))
+}
+
+fn set_byte<const L: usize>(words: &mut [SimdWord<L>], k: usize, value: u8)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let shift = ((k & 7) * 8) as u32;
+    let old = bits::get_u64(words, k >> 3);
+    bits::set_u64(words, k >> 3, (old & !(0xFFu64 << shift)) | ((value as u64) << shift));
+}
+
+/// The vector words that cover the first `num_bits` bits, `prefix_ref`.
+fn prefix<const L: usize>(words: &mut [SimdWord<L>], num_bits: usize) -> &mut [SimdWord<L>]
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let n = (num_bits + 64 * L - 1) / (64 * L);
+    &mut words[..n]
+}
+
+pub struct MeasureRecordReader {
+    pub format: SampleFormat,
+    pub num_measurements: usize,
+    pub num_detectors: usize,
+    pub num_observables: usize,
+    /// PTB64: a group of 64 shots; the u64 for index `k` of shot `s` is at `k * 64 + s`.
+    buf: Vec<u64>,
+    num_unread_shots_in_buf: usize,
+}
+
+impl MeasureRecordReader {
+    pub fn make(
+        format: SampleFormat,
+        num_measurements: usize,
+        num_detectors: usize,
+        num_observables: usize,
+    ) -> MeasureRecordReader {
+        MeasureRecordReader {
+            format,
+            num_measurements,
+            num_detectors,
+            num_observables,
+            buf: Vec::new(),
+            num_unread_shots_in_buf: 0,
+        }
+    }
+
+    pub fn bits_per_record(&self) -> usize {
+        self.num_measurements + self.num_detectors + self.num_observables
+    }
+
+    pub fn expects_empty_serialized_data_for_each_shot(&self) -> bool {
+        match self.format {
+            SampleFormat::FormatB8 | SampleFormat::FormatPtb64 => self.bits_per_record() == 0,
+            _ => false,
+        }
+    }
+
+    fn move_obs_in_shots_to_mask_assuming_sorted(&self, shot: &mut SparseShot) -> Result<(), String> {
+        if self.num_observables > 32 {
+            return Err("More than 32 observables. Can't read into SparseShot struct.".to_string());
+        }
+        let nd = (self.num_measurements + self.num_detectors) as u64;
+        let n = nd + self.num_observables as u64;
+        shot.obs_mask.clear();
+        while shot.hits.len() > 0 {
+            let top = shot.hits[shot.hits.len() - 1];
+            if top < nd {
+                break;
+            }
+            if top >= n {
+                return Err("Hit index from data is too large.".to_string());
+            }
+            shot.hits.pop();
+            let k = (top - nd) as usize;
+            let old = shot.obs_mask.get(k);
+            shot.obs_mask.set(k, !old);
+        }
+        Ok(())
+    }
+
+    /// Reads entire records into the table, whose major axis is the shot if `major_index_is_shot_index`. Returns the
+    /// number read; 0 means there are no more.
+    pub fn read_records_into<const L: usize>(
+        &mut self,
+        input: &mut Input,
+        out: &mut SimdBitTable<L>,
+        major_index_is_shot_index: bool,
+        max_shots: usize,
+    ) -> Result<usize, String>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        if !major_index_is_shot_index {
+            let mut buf = SimdBitTable::new(out.num_minor_bits_padded(), out.num_major_bits_padded());
+            let r = self.read_records_into(input, &mut buf, true, max_shots)?;
+            buf.transpose_into(out);
+            return Ok(r);
+        }
+        let mut num_read = 0;
+        let max_shots = max_shots.min(out.num_major_bits_padded());
+        while num_read < max_shots && self.start_and_read_entire_record(input, out.row_mut(num_read))? {
+            num_read += 1;
+        }
+        Ok(num_read)
+    }
+
+    /// Reads one record, bit packed. False if there are no more records. The buffer need not be zero.
+    pub fn start_and_read_entire_record<const L: usize>(
+        &mut self,
+        input: &mut Input,
+        out: &mut [SimdWord<L>],
+    ) -> Result<bool, String>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let n = self.bits_per_record();
+        match self.format {
+            SampleFormat::Format01 => {
+                for k in 0..n {
+                    match input.getc() {
+                        Some(b'0') => bits::set(out, k, false),
+                        Some(b'1') => bits::set(out, k, true),
+                        other => {
+                            if Self::bad_01(other, k, n)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                Self::end_01(input, n)
+            }
+            SampleFormat::FormatB8 => {
+                let nb = (n + 7) >> 3;
+                let data = input.read(nb);
+                if data.len() == 0 {
+                    return Ok(false);
+                }
+                if data.len() != nb {
+                    return Err(format!("b8 data ended in middle of record at byte position {}.", data.len()));
+                }
+                for k in 0..nb {
+                    set_byte(out, k, data[k]);
+                }
+                Ok(true)
+            }
+            SampleFormat::FormatHits => {
+                bits::clear(prefix(out, n));
+                let mut first = true;
+                loop {
+                    let (value, next) = Self::next_hit(input, first)?;
+                    match value {
+                        HitStep::End => return Ok(false),
+                        HitStep::EmptyLine => return Ok(true),
+                        HitStep::Hit(v) => {
+                            if v >= n as u64 {
+                                return Err("hit index is too large.".to_string());
+                            }
+                            let old = bits::get(out, v as usize);
+                            bits::set(out, v as usize, !old);
+                        }
+                    }
+                    first = false;
+                    if Self::after_hit(input, next)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            SampleFormat::FormatR8 => {
+                bits::clear(prefix(out, n));
+                let mut next = match input.getc() {
+                    Some(c) => c,
+                    None => return Ok(false),
+                };
+                let mut pos = 0usize;
+                loop {
+                    pos += next as usize;
+                    if next != 255 {
+                        if pos < n {
+                            bits::set(out, pos, true);
+                            pos += 1;
+                        } else if pos == n {
+                            return Ok(true);
+                        } else {
+                            return Err(format!("r8 data jumped past expected end of encoded data. Expected to decode {n} bits."));
+                        }
+                    }
+                    next = match input.getc() {
+                        Some(c) => c,
+                        None => return Err(format!("End of file before end of r8 data. Expected to decode {n} bits.")),
+                    };
+                }
+            }
+            SampleFormat::FormatDets => {
+                bits::clear(prefix(out, n));
+                if !Self::dets_prefix(input)? {
+                    return Ok(false);
+                }
+                let mut next = input.getc();
+                loop {
+                    match self.dets_value(input, next)? {
+                        None => return Ok(true),
+                        Some((index, after)) => {
+                            bits::set(out, index as usize, true);
+                            next = after;
+                        }
+                    }
+                }
+            }
+            SampleFormat::FormatPtb64 => {
+                if self.num_unread_shots_in_buf == 0 {
+                    self.load_cache(input)?;
+                }
+                if self.num_unread_shots_in_buf == 0 {
+                    return Ok(false);
+                }
+                let offset = 64 - self.num_unread_shots_in_buf;
+                let n64 = n / 64;
+                for k in 0..n64 {
+                    bits::set_u64(out, k, self.buf[k * 64 + offset]);
+                }
+                for k in n64 * 64..n {
+                    bits::set(out, k, (self.buf[k] >> offset) & 1 != 0);
+                }
+                self.num_unread_shots_in_buf -= 1;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Reads one record as the places of its ones; observables go into the mask.
+    pub fn start_and_read_entire_record_sparse(
+        &mut self,
+        input: &mut Input,
+        cleared_out: &mut SparseShot,
+    ) -> Result<bool, String> {
+        if cleared_out.obs_mask.num_bits_padded() < self.num_observables {
+            cleared_out.obs_mask = SimdBits::new(self.num_observables);
+        }
+        let n = self.bits_per_record();
+        let nmd = (self.num_measurements + self.num_detectors) as u64;
+        match self.format {
+            SampleFormat::Format01 => {
+                let mut result = true;
+                for k in 0..n {
+                    match input.getc() {
+                        Some(b'0') => {}
+                        Some(b'1') => cleared_out.hits.push(k as u64),
+                        other => {
+                            if Self::bad_01(other, k, n)? {
+                                result = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if result {
+                    result = Self::end_01(input, n)?;
+                }
+                self.move_obs_in_shots_to_mask_assuming_sorted(cleared_out)?;
+                Ok(result)
+            }
+            SampleFormat::FormatB8 => {
+                let nb = (n + 7) >> 3;
+                if n == 0 {
+                    return Ok(false);
+                }
+                for k in 0..nb {
+                    let b = match input.getc() {
+                        Some(b) => b,
+                        None => {
+                            if k == 0 {
+                                return Ok(false);
+                            }
+                            return Err(format!("b8 data ended in middle of record at byte position {k}."));
+                        }
+                    };
+                    for r in 0..8 {
+                        if b & (1 << r) != 0 {
+                            cleared_out.hits.push((k * 8 + r) as u64);
+                        }
+                    }
+                }
+                self.move_obs_in_shots_to_mask_assuming_sorted(cleared_out)?;
+                Ok(true)
+            }
+            SampleFormat::FormatHits => {
+                let mut first = true;
+                loop {
+                    let (value, next) = Self::next_hit(input, first)?;
+                    match value {
+                        HitStep::End => return Ok(false),
+                        HitStep::EmptyLine => return Ok(true),
+                        HitStep::Hit(v) => {
+                            if v >= n as u64 {
+                                return Err("hit index is too large.".to_string());
+                            }
+                            if v < nmd {
+                                cleared_out.hits.push(v);
+                            } else {
+                                let k = (v - nmd) as usize;
+                                let old = cleared_out.obs_mask.get(k);
+                                cleared_out.obs_mask.set(k, !old);
+                            }
+                        }
+                    }
+                    first = false;
+                    if Self::after_hit(input, next)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            SampleFormat::FormatR8 => {
+                let mut result = true;
+                match input.getc() {
+                    None => result = false,
+                    Some(c) => {
+                        let mut next = c;
+                        let mut pos = 0usize;
+                        loop {
+                            pos += next as usize;
+                            if next != 255 {
+                                if pos < n {
+                                    cleared_out.hits.push(pos as u64);
+                                    pos += 1;
+                                } else if pos == n {
+                                    break;
+                                } else {
+                                    return Err(format!("r8 data jumped past expected end of encoded data. Expected to decode {n} bits."));
+                                }
+                            }
+                            next = match input.getc() {
+                                Some(c) => c,
+                                None => return Err(format!("End of file before end of r8 data. Expected to decode {n} bits.")),
+                            };
+                        }
+                    }
+                }
+                self.move_obs_in_shots_to_mask_assuming_sorted(cleared_out)?;
+                Ok(result)
+            }
+            SampleFormat::FormatDets => {
+                if !Self::dets_prefix(input)? {
+                    return Ok(false);
+                }
+                let mut next = input.getc();
+                loop {
+                    match self.dets_value(input, next)? {
+                        None => return Ok(true),
+                        Some((index, after)) => {
+                            if index < nmd {
+                                cleared_out.hits.push(index);
+                            } else {
+                                let k = (index - nmd) as usize;
+                                let old = cleared_out.obs_mask.get(k);
+                                cleared_out.obs_mask.set(k, !old);
+                            }
+                            next = after;
+                        }
+                    }
+                }
+            }
+            SampleFormat::FormatPtb64 => {
+                if self.num_unread_shots_in_buf == 0 {
+                    self.load_cache(input)?;
+                }
+                if self.num_unread_shots_in_buf == 0 {
+                    return Ok(false);
+                }
+                let offset = 64 - self.num_unread_shots_in_buf;
+                let n64 = n / 64;
+                for k in 0..n64 {
+                    let v = self.buf[k * 64 + offset];
+                    if v != 0 {
+                        for k2 in 0..64 {
+                            if (v >> k2) & 1 != 0 {
+                                cleared_out.hits.push((k * 64 + k2) as u64);
+                            }
+                        }
+                    }
+                }
+                for k in n64 * 64..n {
+                    if (self.buf[k] >> offset) & 1 != 0 {
+                        cleared_out.hits.push(k as u64);
+                    }
+                }
+                self.num_unread_shots_in_buf -= 1;
+                self.move_obs_in_shots_to_mask_assuming_sorted(cleared_out)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Reads many records into a table whose rows are shots. Returns the number read.
+    pub fn read_into_table_with_major_shot_index<const L: usize>(
+        &mut self,
+        input: &mut Input,
+        out_table: &mut SimdBitTable<L>,
+        max_shots: usize,
+    ) -> Result<usize, String>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let n = self.bits_per_record();
+        if self.format == SampleFormat::FormatPtb64 {
+            if n == 0 {
+                return Ok(0);
+            }
+            if max_shots % 64 != 0 {
+                return Err("max_shots must be a multiple of 64 when using PTB64 format".to_string());
+            }
+            let mut buffer = [0u64; 64];
+            let mut shot = 0;
+            while shot < max_shots {
+                let mut bit = 0;
+                while bit < n {
+                    for b in 0..64 {
+                        if bit + b >= n {
+                            buffer[b] = 0;
+                        } else {
+                            let data = input.read(8);
+                            if data.len() != 8 {
+                                if data.len() == 0 && bit == 0 && b == 0 {
+                                    return Ok(shot);
+                                }
+                                return Err("File ended in the middle of a ptb64 record.".to_string());
+                            }
+                            buffer[b] = le_u64(data);
+                        }
+                    }
+                    inplace_transpose_64x64(&mut buffer, 1);
+                    for s in 0..64 {
+                        bits::set_u64(out_table.row_mut(shot + s), bit >> 6, buffer[s]);
+                    }
+                    bit += 64;
+                }
+                shot += 64;
+            }
+            return Ok(max_shots);
+        }
+        let mut read_shots = 0;
+        while read_shots < max_shots && self.start_and_read_entire_record(input, out_table.row_mut(read_shots))? {
+            read_shots += 1;
+        }
+        Ok(read_shots)
+    }
+
+    /// Reads many records into a table whose columns are shots. Returns the number read.
+    pub fn read_into_table_with_minor_shot_index<const L: usize>(
+        &mut self,
+        input: &mut Input,
+        out_table: &mut SimdBitTable<L>,
+        max_shots: usize,
+    ) -> Result<usize, String>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let n = self.bits_per_record();
+        let mut read_shots = 0;
+        match self.format {
+            SampleFormat::Format01 => {
+                'shots: while read_shots < max_shots {
+                    for k in 0..n {
+                        match input.getc() {
+                            Some(b'0') => out_table.set(k, read_shots, false),
+                            Some(b'1') => out_table.set(k, read_shots, true),
+                            other => {
+                                if Self::bad_01(other, k, n)? {
+                                    break 'shots;
+                                }
+                            }
+                        }
+                    }
+                    if !Self::end_01(input, n)? {
+                        break;
+                    }
+                    read_shots += 1;
+                }
+                Ok(read_shots)
+            }
+            SampleFormat::FormatB8 => {
+                if n == 0 {
+                    return Ok(0);
+                }
+                while read_shots < max_shots {
+                    let mut bit = 0;
+                    while bit < n {
+                        let c = match input.getc() {
+                            Some(c) => c,
+                            None => {
+                                if bit == 0 {
+                                    return Ok(read_shots);
+                                }
+                                return Err("b8 data ended in middle of record.".to_string());
+                            }
+                        };
+                        let mut b = 0;
+                        while b < 8 && bit + b < n {
+                            out_table.set(bit + b, read_shots, (c >> b) & 1 != 0);
+                            b += 1;
+                        }
+                        bit += 8;
+                    }
+                    read_shots += 1;
+                }
+                Ok(max_shots)
+            }
+            SampleFormat::FormatHits => {
+                out_table.clear();
+                'records: while read_shots < max_shots {
+                    let mut first = true;
+                    loop {
+                        let (value, next) = Self::next_hit(input, first)?;
+                        match value {
+                            HitStep::End => break 'records,
+                            HitStep::EmptyLine => break,
+                            HitStep::Hit(v) => {
+                                if v >= n as u64 {
+                                    return Err("hit index is too large.".to_string());
+                                }
+                                out_table.set(v as usize, read_shots, true);
+                            }
+                        }
+                        first = false;
+                        if Self::after_hit(input, next)? {
+                            break;
+                        }
+                    }
+                    read_shots += 1;
+                }
+                Ok(read_shots)
+            }
+            SampleFormat::FormatR8 => {
+                out_table.clear();
+                while read_shots < max_shots {
+                    let mut next = match input.getc() {
+                        Some(c) => c,
+                        None => break,
+                    };
+                    let mut pos = 0usize;
+                    loop {
+                        pos += next as usize;
+                        if next != 255 {
+                            if pos < n {
+                                out_table.set(pos, read_shots, true);
+                                pos += 1;
+                            } else if pos == n {
+                                break;
+                            } else {
+                                return Err(format!("r8 data jumped past expected end of encoded data. Expected to decode {n} bits."));
+                            }
+                        }
+                        next = match input.getc() {
+                            Some(c) => c,
+                            None => return Err(format!("End of file before end of r8 data. Expected to decode {n} bits.")),
+                        };
+                    }
+                    read_shots += 1;
+                }
+                Ok(read_shots)
+            }
+            SampleFormat::FormatDets => {
+                out_table.clear();
+                while read_shots < max_shots {
+                    if !Self::dets_prefix(input)? {
+                        break;
+                    }
+                    let mut next = input.getc();
+                    loop {
+                        match self.dets_value(input, next)? {
+                            None => break,
+                            Some((index, after)) => {
+                                out_table.set(index as usize, read_shots, true);
+                                next = after;
+                            }
+                        }
+                    }
+                    read_shots += 1;
+                }
+                Ok(read_shots)
+            }
+            SampleFormat::FormatPtb64 => {
+                if n == 0 {
+                    return Ok(0);
+                }
+                if max_shots % 64 != 0 {
+                    return Err("max_shots must be a multiple of 64 when using PTB64 format".to_string());
+                }
+                let mut shots_read = 0;
+                while shots_read < max_shots {
+                    for bit in 0..n {
+                        let data = input.read(8);
+                        if data.len() != 8 {
+                            if data.len() == 0 && bit == 0 {
+                                return Ok(shots_read);
+                            }
+                            return Err("File ended in the middle of a ptb64 record.".to_string());
+                        }
+                        bits::set_u64(out_table.row_mut(bit), shots_read >> 6, le_u64(data));
+                    }
+                    shots_read += 64;
+                }
+                Ok(max_shots)
+            }
+        }
+    }
+
+    /// PTB64: the next 64 shots. False at the end of the data.
+    fn load_cache(&mut self, input: &mut Input) -> Result<bool, String> {
+        let n = self.bits_per_record();
+        let nb = n * 8;
+        let data = input.read(nb);
+        if data.len() == 0 {
+            self.num_unread_shots_in_buf = 0;
+            return Ok(false);
+        }
+        if data.len() != nb {
+            return Err(format!(
+                "ptb64 data ended in middle of 64 record group at byte position {}.\nExpected bytes per 64 records was {nb} ({n} bits padded).",
+                data.len()
+            ));
+        }
+        self.buf.clear();
+        self.buf.resize((n + 63) / 64 * 64, 0);
+        for k in 0..n {
+            self.buf[k] = le_u64(&data[8 * k..8 * k + 8]);
+        }
+        // From bit interleaving to u64 interleaving.
+        let mut k = 0;
+        while k + 63 < n {
+            inplace_transpose_64x64(&mut self.buf[k..], 1);
+            k += 64;
+        }
+        self.num_unread_shots_in_buf = 64;
+        Ok(true)
+    }
+
+    /// 01: a character that is not a bit. True at a clean end of the data.
+    fn bad_01(c: Option<u8>, k: usize, n: usize) -> Result<bool, String> {
+        match c {
+            None if k == 0 => Ok(true),
+            None | Some(b'\r') | Some(b'\n') => Err(format!(
+                "01 data ended in middle of record at byte position {k}.\nExpected bits per record was {n}."
+            )),
+            Some(other) => Err(format!("Unexpected character in 01 format data: '{other}'.")),
+        }
+    }
+
+    /// 01: what follows the bits.
+    fn end_01(input: &mut Input, n: usize) -> Result<bool, String> {
+        let mut last = input.getc();
+        if n == 0 && last.is_none() {
+            return Ok(false);
+        }
+        if last == Some(b'\r') {
+            last = input.getc();
+        }
+        if last != Some(b'\n') {
+            return Err(format!("01 data didn't end with a newline after the expected data length of '{n}'."));
+        }
+        Ok(true)
+    }
+
+    /// HITS: the next number of the line, and the character after it.
+    fn next_hit(input: &mut Input, first: bool) -> Result<(HitStep, Option<u8>), String> {
+        let (value, mut next) = read_uint64(input)?;
+        match value {
+            Some(v) => Ok((HitStep::Hit(v), next)),
+            None => {
+                if first && next.is_none() {
+                    return Ok((HitStep::End, next));
+                }
+                if first && next == Some(b'\r') {
+                    next = input.getc();
+                }
+                if first && next == Some(b'\n') {
+                    return Ok((HitStep::EmptyLine, next));
+                }
+                Err("HITS data wasn't comma-separated integers terminated by a newline.".to_string())
+            }
+        }
+    }
+
+    /// HITS: true at the end of the line, false at a comma.
+    fn after_hit(input: &mut Input, next: Option<u8>) -> Result<bool, String> {
+        let mut next = next;
+        if next == Some(b'\r') {
+            next = input.getc();
+            if next == Some(b'\n') {
+                return Ok(true);
+            }
+        } else if next == Some(b'\n') {
+            return Ok(true);
+        }
+        if next != Some(b',') {
+            return Err("HITS data wasn't comma-separated integers terminated by a newline.".to_string());
+        }
+        Ok(false)
+    }
+
+    /// DETS: reads the word `shot`, skipping spacing. False at the end of the data.
+    fn dets_prefix(input: &mut Input) -> Result<bool, String> {
+        loop {
+            match input.getc() {
+                Some(b' ') | Some(b'\n') | Some(b'\r') | Some(b'\t') => continue,
+                None => return Ok(false),
+                Some(c) => {
+                    if c != b's' || input.getc() != Some(b'h') || input.getc() != Some(b'o') || input.getc() != Some(b't') {
+                        return Err("DETS data didn't start with 'shot'".to_string());
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    /// DETS: the next prefixed integer of the line, as an index into the record, and the character after it. `None`
+    /// at the end of the line.
+    fn dets_value(&self, input: &mut Input, next: Option<u8>) -> Result<Option<(u64, Option<u8>)>, String> {
+        let mut next = next;
+        if next == Some(b'\r') {
+            next = input.getc();
+        }
+        if next == Some(b'\n') || next.is_none() {
+            return Ok(None);
+        }
+        if next != Some(b' ') {
+            return Err("DETS data wasn't single-space-separated with no trailing spaces.".to_string());
+        }
+        let prefix = input.getc();
+        let (offset, length) = match prefix {
+            Some(b'M') => (0, self.num_measurements),
+            Some(b'D') => (self.num_measurements, self.num_detectors),
+            Some(b'L') => (self.num_measurements + self.num_detectors, self.num_observables),
+            _ => return Err("Unrecognized DETS prefix. Expected M or D or L".to_string()),
+        };
+        let (value, after) = read_uint64(input)?;
+        let value = match value {
+            Some(v) => v,
+            None => return Err("DETS data had a value prefix (M or D or L) not followed by an integer.".to_string()),
+        };
+        if value >= length as u64 {
+            return Err(format!("DETS data had a value larger than expected. Got {value} but the length is {length}."));
+        }
+        Ok(Some((offset as u64 + value, after)))
+    }
+}
+
+/// HITS: what the next step of a line is.
+enum HitStep {
+    End,
+    EmptyLine,
+    Hit(u64),
+}
+
+fn le_u64(data: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for k in 0..8 {
+        v |= (data[k] as u64) << (8 * k);
+    }
+    v
+}
+
+/// Reads shots of one type of bit (`dets_char`: `M`, `D` or `L`) into a table, by shot if
+/// `shots_is_major_index_of_out_table`. Returns the number read.
+pub fn read_file_data_into_shot_table<const L: usize>(
+    input: &mut Input,
+    max_shots: usize,
+    num_bits_per_shot: usize,
+    format: SampleFormat,
+    dets_char: u8,
+    out_table: &mut SimdBitTable<L>,
+    shots_is_major_index_of_out_table: bool,
+) -> Result<usize, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut reader = MeasureRecordReader::make(
+        format,
+        if dets_char == b'M' { num_bits_per_shot } else { 0 },
+        if dets_char == b'D' { num_bits_per_shot } else { 0 },
+        if dets_char == b'L' { num_bits_per_shot } else { 0 },
+    );
+    if shots_is_major_index_of_out_table {
+        reader.read_into_table_with_major_shot_index(input, out_table, max_shots)
+    } else {
+        reader.read_into_table_with_minor_shot_index(input, out_table, max_shots)
+    }
+}

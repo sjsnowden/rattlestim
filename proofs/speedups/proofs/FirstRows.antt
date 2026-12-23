@@ -1,0 +1,167 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod FirstRows ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Some, [], drop, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+use Rattle.speedups.crate.needs as needs
+from Rattle.speedups.crate.proofs.Blocks use Wide, some_lane
+from Rattle.speedups.crate.proofs.Facts use get_inside, got, set_inside
+from Rattle.speedups.crate.proofs.Filling use block_read, cell_other, cell_same, words_for_whole, written
+from Rattle.speedups.crate.proofs.Transposed use each_wide
+from Rattle.speedups.crate.proofs.Turning use below_quotient, lane_digits
+from Rattle.speedups.specs use Filled, TurnedShape, Width, Word, blank, cell, turned, with_words, words_for
+from Rattle.speedups.types use memory-SimdBitTable
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, get_or, length-replicate, length-set, replicate, set
+from native.Nat use mod-eq_of_lt, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub new-impl-SimdBitTable-L-transposed_of_first_rows-loop-first-init {𝓁} : needs.new-impl-SimdBitTable-L-transposed_of_first_rows-loop-first-init-goal {𝓁}
+new-impl-SimdBitTable-L-transposed_of_first_rows-loop-first-init generics known =
+  (omega, omega, λ width.
+    subst (λ result. TurnedShape generics.L known.args.self.now result × Filled generics.L known.args.self.now result (0 / 64) 0)
+      (sym (known.new-result.ensures.value width ∙ λ t. blank generics.L (rows width t) (columns width t)))
+      ((refl, refl, length-replicate _ (replicate generics.L 0) ∙ omega),
+        λ r u _ none. absurd (elim none [ inl a ↦ omega only a | inr (_, a) ↦ omega only a ])))
+  where
+    rows : Width generics.L
+        → words_for generics.L known.num_minor_bits_padded.result ≡ known.args.self.now.num_simd_words_minor
+    rows width = ap (λ bits. (bits + (64 * generics.L - 1)) / (64 * generics.L)) known.num_minor_bits_padded.ensures.value
+      ∙ words_for_whole generics.L width known.args.self.now.num_simd_words_minor
+    columns : Width generics.L
+        → words_for generics.L known.num_major_bits_padded-2.result ≡ known.args.self.now.num_simd_words_major
+    columns width = ap (λ bits. (bits + (64 * generics.L - 1)) / (64 * generics.L)) known.num_major_bits_padded-2.ensures.value
+      ∙ words_for_whole generics.L width known.args.self.now.num_simd_words_major
+
+pub new-impl-SimdBitTable-L-transposed_of_first_rows-row-allowed {𝓁} : needs.new-impl-SimdBitTable-L-transposed_of_first_rows-row-allowed-goal {𝓁}
+new-impl-SimdBitTable-L-transposed_of_first_rows-row-allowed generics known failed (width, (whole, sized), fits) =
+  let first : ℕ = known.loop-first.first in
+  let row : first + known.loop-k.k + 1 ≤ known.args.self.now.num_simd_words_major * (64 * generics.L) =
+    omega only (known.loop-first.invariant.0, known.loop-first-test.is, known.loop-k-test.is, known.used.is,
+      known.if-mul-num_major_bits_padded.is, known.num_major_bits_padded.ensures.value) in
+  let place : (first + known.loop-k.k + 1) * known.args.self.now.num_simd_words_minor
+      ≤ known.args.self.now.num_simd_words_major * (64 * generics.L) * known.args.self.now.num_simd_words_minor =
+    mul-le-mul_right known.args.self.now.num_simd_words_minor row in
+  failed (omega only (row, known.num_major_bits_padded.range, known.num_major_bits_padded.ensures.value,
+      known.wide_words.address_space, sized), omega only (place, whole))
+
+pub new-impl-SimdBitTable-L-transposed_of_first_rows-row_mut-allowed {𝓁} : needs.new-impl-SimdBitTable-L-transposed_of_first_rows-row_mut-allowed-goal {𝓁}
+new-impl-SimdBitTable-L-transposed_of_first_rows-row_mut-allowed generics known failed (width, (whole, sized), fits) =
+  let shape : TurnedShape generics.L known.args.self.now known.loop-k-2.result = (known.loop-k-2.invariant width).0 in
+  let row : known.loop-w.w * 64 + known.loop-k-2.k + 1 ≤ known.args.self.now.num_simd_words_minor * (64 * generics.L) =
+    omega only (known.loop-w-test.is, known.loop-k-2-test.is, known.words.is, known.num_minor_bits_padded-2.ensures.value) in
+  let place : (known.loop-w.w * 64 + known.loop-k-2.k + 1) * known.loop-k-2.result.num_simd_words_minor
+      ≤ known.args.self.now.num_simd_words_minor * (64 * generics.L) * known.loop-k-2.result.num_simd_words_minor =
+    mul-le-mul_right known.loop-k-2.result.num_simd_words_minor row in
+  failed (omega only (row, sized),
+    omega only (place, shape.2, ap (λ n. known.args.self.now.num_simd_words_minor * (64 * generics.L) * n) shape.1))
+
+pub new-impl-SimdBitTable-L-transposed_of_first_rows-loop-k-2-preserved {𝓁} : needs.new-impl-SimdBitTable-L-transposed_of_first_rows-loop-k-2-preserved-goal {𝓁}
+new-impl-SimdBitTable-L-transposed_of_first_rows-loop-k-2-preserved generics known width =
+  subst Goal (sym table) (
+    (shape.0, shape.1, length-set words place _ ∙ shape.2),
+    λ r' u' in_r' at. one r' u' in_r' at (ℕ_discrete r' r) (ℕ_discrete u' f))
+  where
+    L : ℕ
+    L = generics.L
+    self : memory-SimdBitTable
+    self = known.args.self.now
+    M : ℕ
+    M = self.num_simd_words_major
+    now : memory-SimdBitTable
+    now = known.loop-k-2.result
+    words : List Word
+    words = now.«data».words
+    k : ℕ
+    k = known.loop-k-2.k
+    f : ℕ
+    f = known.loop-first.first / 64
+    r : ℕ
+    r = known.loop-w.w * 64 + k
+    v : ℕ
+    v = known.element-block.value
+    shape : TurnedShape L self now
+    shape = (known.loop-k-2.invariant width).0
+    place : ℕ
+    place = r * M + f / L
+    Goal : memory-SimdBitTable → Type 0
+    Goal result = TurnedShape L self result
+      × Filled L self result f (known.loop-w.w * 64 + (k + 1) % address_space known.target)
+    next : (k + 1) % address_space known.target ≡ k + 1
+    next = mod-eq_of_lt (omega only (known.loop-k-2-test.is, known.wide_words.address_space))
+    in_f : f < M * L
+    in_f = omega only (known.loop-first.invariant.0, known.loop-first-test.is, known.used.is,
+      known.if-mul-num_major_bits_padded.is, known.num_major_bits_padded.ensures.value)
+    in_r : r < self.num_simd_words_minor * (64 * L)
+    in_r = omega only (known.loop-w-test.is, known.loop-k-2-test.is, known.words.is,
+      known.num_minor_bits_padded-2.ensures.value)
+    low : f / L < M
+    low = below_quotient (f / L) f L M (omega only (lane_digits L width f).0) in_f
+    inside : place < length words
+    inside =
+      let row : (r + 1) * M ≤ self.num_simd_words_minor * (64 * L) * M = mul-le-mul_right M (omega only in_r) in
+      omega only (row, low, shape.2)
+    long : length (get_or words place []) ≡ L
+    long = each_wide words known.ranges-loop-k-2.result-data-words-facts.1 place inside
+    s : ℕ
+    s = r * now.num_simd_words_minor
+    e : ℕ
+    e = (r + 1) * now.num_simd_words_minor
+    changed : Word → Word
+    changed old = set old (f % L) v
+    write : List Word → List Word
+    write row = set row (f / L) (changed (get_or row (f / L) []))
+    within : s + f / L < e
+    within = omega only (low, shape.1)
+    table : known.borrow-row_mut.new ≡ with_words now (written L M r f v words)
+    table =
+      known.row_mut.ensures.rest
+      ∙ ap (with_words now)
+        ((λ t. take s (take e words)
+            ++ (known.end-value ∙ known.set_u64.ensures.value ∙ (λ t. write (known.row_mut.ensures.row t))) t
+            ++ drop e words)
+          ∙ set_inside words s e (f / L) _ within
+          ∙ ap (λ word. set words (s + f / L) (changed word)) (get_inside words s e (f / L) [] within)
+          ∙ ap (λ n. written L n r f v words) shape.1)
+    v_is : v ≡ turned L self.num_simd_words_minor self.«data».words r f
+    v_is =
+      sym (got known.borrow-inplace_transpose_64x64.new k 0 known.element-block.is)
+      ∙ ap (λ block. get_or block k 0) known.inplace_transpose_64x64.ensures.value
+      ∙ block_read L self.num_simd_words_minor self.«data».words known.loop-k.block known.loop-first.first f known.loop-w.w
+        k r known.loop-first.invariant.0 refl known.loop-k-2-test.is known.ranges-loop-k.block-length
+        (λ q below. known.loop-k.invariant q (omega only (below, known.loop-k-test.is)))
+    one : (r' u' : ℕ) → r' < self.num_simd_words_minor * (64 * L)
+        → (u' < f) ⊎ ((u' ≡ f) × (r' < known.loop-w.w * 64 + (k + 1) % address_space known.target))
+        → Dec (r' ≡ r) → Dec (u' ≡ f)
+        → cell L M (written L M r f v words) r' u' ≡ turned L self.num_simd_words_minor self.«data».words r' u'
+    one r' u' in_r' at (yes same_r) (yes same_u) =
+      (λ t. cell L M (written L M r f v words) (same_r t) (same_u t))
+      ∙ cell_same L M r f v words width inside long
+      ∙ v_is
+      ∙ (λ t. turned L self.num_simd_words_minor self.«data».words (sym same_r t) (sym same_u t))
+    one r' u' in_r' at (no apart) _ =
+      cell_other L M r f v r' u' words width inside in_f (small at) (inl apart)
+      ∙ (known.loop-k-2.invariant width).1 r' u' in_r' (before at)
+      where
+        small : (u' < f) ⊎ ((u' ≡ f) × (r' < known.loop-w.w * 64 + (k + 1) % address_space known.target)) → u' < M * L
+        small (inl less) = omega only (less, in_f)
+        small (inr (same, _)) = omega only (same, in_f)
+        before : (u' < f) ⊎ ((u' ≡ f) × (r' < known.loop-w.w * 64 + (k + 1) % address_space known.target))
+            → (u' < f) ⊎ ((u' ≡ f) × (r' < r))
+        before (inl less) = inl less
+        before (inr (same, below)) = inr (same, less (omega only (below, next)))
+          where
+            less : (r' < r) ⊎ (r' ≡ r) → r' < r
+            less (inl lower) = lower
+            less (inr same) = absurd (apart same)
+    one r' u' in_r' at (yes _) (no apart) =
+      let less : u' < f = earlier at in
+      cell_other L M r f v r' u' words width inside in_f (omega only (less, in_f)) (inr apart)
+      ∙ (known.loop-k-2.invariant width).1 r' u' in_r' (inl less)
+      where
+        earlier : (u' < f) ⊎ ((u' ≡ f) × (r' < known.loop-w.w * 64 + (k + 1) % address_space known.target)) → u' < f
+        earlier (inl less) = less
+        earlier (inr (same, _)) = absurd (apart same)

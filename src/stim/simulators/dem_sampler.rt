@@ -1,0 +1,184 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/dem_sampler.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `dem_sampler.inl`: samples detection events from a detector error model.
+//!
+//! Errors are drawn 1,024 shots at a time. How much of a shorter last batch is drawn is the typed choice of
+//! `dem_draw.rs`: by default all 1,024, as Stim does (the exception to rule D1 (docs/DESIGN.md) for `sample_dem`).
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::cmd::command_io::Sink;
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::io::measure_record_batch::biased_randomize_words;
+use crate::io::measure_record_reader::{read_file_data_into_shot_table, Input};
+use crate::io::measure_record_writer::write_table_data;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::simulators::dem_draw::{DemDraw, DEM_DRAW};
+use crate::simulators::dem_sampler_pooled::PooledModel;
+use crate::simulators::draw_method::{DrawMethod, DRAW_METHOD};
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// A model whose buffers would hold more bits than this is refused before anything is allocated.
+const MAX_BUFFER_BITS: u64 = 1 << 34;
+
+pub struct DemSampler<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub model: DetectorErrorModel,
+    pub num_detectors: u64,
+    pub num_observables: u64,
+    pub num_errors: u64,
+    pub rng: Mt19937_64,
+    pub det_buffer: SimdBitTable<L>,
+    pub obs_buffer: SimdBitTable<L>,
+    pub err_buffer: SimdBitTable<L>,
+    pub num_stripes: usize,
+}
+
+impl<const L: usize> DemSampler<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(model: DetectorErrorModel, rng: Mt19937_64, min_stripes: usize) -> Result<DemSampler<L>, String> {
+        let num_detectors = model.count_detectors();
+        let num_observables = model.count_observables();
+        let num_errors = model.count_errors();
+        let most = num_detectors.max(num_observables).max(num_errors);
+        if most.saturating_mul(min_stripes.max(1) as u64) > MAX_BUFFER_BITS {
+            return Err("the model is too large to sample".to_string());
+        }
+        let det_buffer = SimdBitTable::new(num_detectors as usize, min_stripes);
+        let obs_buffer = SimdBitTable::new(num_observables as usize, min_stripes);
+        let err_buffer = SimdBitTable::new(num_errors as usize, min_stripes);
+        let num_stripes = det_buffer.num_minor_bits_padded();
+        Ok(DemSampler {
+            model,
+            num_detectors,
+            num_observables,
+            num_errors,
+            rng,
+            det_buffer,
+            obs_buffer,
+            err_buffer,
+            num_stripes,
+        })
+    }
+
+    /// Clears the buffers and refills them with sampled shot data.
+    pub fn resample(&mut self, replay_errors: bool) {
+        let shots = self.num_stripes;
+        self.resample_shots(replay_errors, shots);
+    }
+
+    /// As `resample`, drawing the errors of the first `shots` shots only.
+    pub fn resample_shots(&mut self, replay_errors: bool, shots: usize) {
+        self.det_buffer.clear();
+        self.obs_buffer.clear();
+        if !replay_errors {
+            self.err_buffer.clear();
+        }
+        let det_buffer = &mut self.det_buffer;
+        let obs_buffer = &mut self.obs_buffer;
+        let err_buffer = &mut self.err_buffer;
+        let rng = &mut self.rng;
+        let mut error_index = 0;
+        self.model.iter_flatten_error_instructions(&mut |op| {
+            if !replay_errors {
+                let err_row = err_buffer.row_mut(error_index);
+                biased_randomize_words(op.arg_data[0] as f32, err_row, 1, shots, rng);
+            }
+            let err_row = err_buffer.row(error_index);
+            for t in op.target_data.iter() {
+                if t.is_relative_detector_id() {
+                    bits::xor_assign(det_buffer.row_mut(t.raw_id() as usize), err_row);
+                } else if t.is_observable_id() {
+                    bits::xor_assign(obs_buffer.row_mut(t.raw_id() as usize), err_row);
+                }
+            }
+            error_index += 1;
+        });
+    }
+
+    /// Samples from the model, writing the results out. Without `det_out`, `obs_out` or `err_out` that part is not
+    /// written; with `err_in` the errors are read from it instead of drawn.
+    pub fn sample_write<F: FnMut(&[u8])>(
+        &mut self,
+        num_shots: usize,
+        det_out: Option<&mut Sink>,
+        det_out_format: SampleFormat,
+        obs_out: Option<&mut Sink>,
+        obs_out_format: SampleFormat,
+        err_out: Option<&mut Sink>,
+        err_out_format: SampleFormat,
+        err_in: Option<&mut Input>,
+        err_in_format: SampleFormat,
+        write: &mut F,
+    ) -> Result<(), String> {
+        let mut det_out = det_out;
+        let mut obs_out = obs_out;
+        let mut err_out = err_out;
+        let mut err_in = err_in;
+        let zero: SimdBits<L> = SimdBits::new(0);
+        let mut bytes: Vec<u8> = Vec::new();
+        // Rule D2 (docs/DESIGN.md) (`dem_sampler_pooled.rt`); errors that are replayed are not drawn.
+        let mut pooled = None;
+        if DRAW_METHOD == DrawMethod::Pooled && err_in.is_none() {
+            pooled = Some(PooledModel::new(&self.model, self.rng.next_u64()));
+        }
+        let mut batch_number = 0;
+        let mut k = 0;
+        while k < num_shots {
+            let shots_left = self.num_stripes.min(num_shots - k);
+            if let Some(input) = &mut err_in {
+                let errors_read = read_file_data_into_shot_table(
+                    input,
+                    shots_left,
+                    self.num_errors as usize,
+                    err_in_format,
+                    b'M',
+                    &mut self.err_buffer,
+                    false,
+                )?;
+                if errors_read != shots_left {
+                    return Err("Expected more error data for the requested number of shots.".to_string());
+                }
+            }
+            let drawn = match DEM_DRAW {
+                DemDraw::AsStim => self.num_stripes,
+                DemDraw::ShotsAskedFor => shots_left,
+            };
+            match &mut pooled {
+                Some(p) => {
+                    let errors = if err_out.is_some() { Some(&mut self.err_buffer) } else { None };
+                    p.resample(batch_number, &mut self.det_buffer, &mut self.obs_buffer, errors);
+                    batch_number += 1;
+                }
+                None => self.resample_shots(err_in.is_some(), drawn),
+            }
+            if let Some(sink) = &mut err_out {
+                bytes.clear();
+                write_table_data(&mut bytes, shots_left, self.num_errors as usize, &zero, &self.err_buffer, err_out_format, b'M', b'M', 0)?;
+                sink.put(&bytes, write);
+            }
+            if let Some(sink) = &mut obs_out {
+                bytes.clear();
+                write_table_data(&mut bytes, shots_left, self.num_observables as usize, &zero, &self.obs_buffer, obs_out_format, b'L', b'L', 0)?;
+                sink.put(&bytes, write);
+            }
+            if let Some(sink) = &mut det_out {
+                bytes.clear();
+                write_table_data(&mut bytes, shots_left, self.num_detectors as usize, &zero, &self.det_buffer, det_out_format, b'D', b'D', 0)?;
+                sink.put(&bytes, write);
+            }
+            k += shots_left;
+        }
+        for sink in [det_out, obs_out, err_out].into_iter().flatten() {
+            sink.done(&[], write)?;
+        }
+        Ok(())
+    }
+}

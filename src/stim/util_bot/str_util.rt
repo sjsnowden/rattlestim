@@ -1,0 +1,15 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_bot/str_util.h, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `str_util.h`: a sequence with commas between.
+
+/// The items as Stim prints `comma_sep(items, sep)`.
+pub fn comma_sep<T: std::fmt::Display, I: IntoIterator<Item = T>>(items: I, sep: &str) -> String {
+    let mut out = String::new();
+    for (k, item) in items.into_iter().enumerate() {
+        if k > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(&item.to_string());
+    }
+    out
+}

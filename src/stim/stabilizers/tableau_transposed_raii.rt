@@ -1,0 +1,161 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/tableau_transposed_raii.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `tableau_transposed_raii.{h,inl}`: the tableau with its bit tables transposed, which makes appending
+//! operations cheap. It is transposed back when this is dropped.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::mem::simd_word::{min_bits_to_num_simd_words, SimdWord};
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::{Half, Tableau};
+
+pub struct TableauTransposedRaii<'a, const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub tableau: &'a mut Tableau<L>,
+}
+
+impl<'a, const L: usize> TableauTransposedRaii<'a, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(tableau: &'a mut Tableau<L>) -> TableauTransposedRaii<'a, L> {
+        tableau.do_transpose_quadrants();
+        TableauTransposedRaii { tableau }
+    }
+
+    /// Calls `body` on the X and Z words of qubit `q` and the words of signs, in both halves.
+    fn for_each_trans_obs<F>(&mut self, q: usize, body: F)
+    where
+        F: Fn(&mut SimdWord<L>, &mut SimdWord<L>, &mut SimdWord<L>),
+    {
+        let nw = min_bits_to_num_simd_words::<L>(self.tableau.num_qubits);
+        for h in [Half::Xs, Half::Zs] {
+            let half = self.tableau.half_mut(h);
+            for w in 0..nw {
+                let mut x = half.xt.row(q)[w];
+                let mut z = half.zt.row(q)[w];
+                let mut s = half.signs.words[w];
+                body(&mut x, &mut z, &mut s);
+                half.xt.row_mut(q)[w] = x;
+                half.zt.row_mut(q)[w] = z;
+                half.signs.words[w] = s;
+            }
+        }
+    }
+
+    /// The same for two qubits.
+    fn for_each_trans_obs2<F>(&mut self, q1: usize, q2: usize, body: F)
+    where
+        F: Fn(&mut SimdWord<L>, &mut SimdWord<L>, &mut SimdWord<L>, &mut SimdWord<L>, &mut SimdWord<L>),
+    {
+        let nw = min_bits_to_num_simd_words::<L>(self.tableau.num_qubits);
+        for h in [Half::Xs, Half::Zs] {
+            let half = self.tableau.half_mut(h);
+            for w in 0..nw {
+                let mut x1 = half.xt.row(q1)[w];
+                let mut z1 = half.zt.row(q1)[w];
+                let mut x2 = half.xt.row(q2)[w];
+                let mut z2 = half.zt.row(q2)[w];
+                let mut s = half.signs.words[w];
+                body(&mut x1, &mut z1, &mut x2, &mut z2, &mut s);
+                half.xt.row_mut(q1)[w] = x1;
+                half.zt.row_mut(q1)[w] = z1;
+                half.xt.row_mut(q2)[w] = x2;
+                half.zt.row_mut(q2)[w] = z2;
+                half.signs.words[w] = s;
+            }
+        }
+    }
+
+    pub fn append_ZCX(&mut self, control: usize, target: usize) {
+        self.for_each_trans_obs2(control, target, |cx, cz, tx, tz, s| {
+            *s = *s ^ (!(*cz ^ *tx) & (*cx & *tz));
+            *cz = *cz ^ *tz;
+            *tx = *tx ^ *cx;
+        });
+    }
+
+    pub fn append_ZCY(&mut self, control: usize, target: usize) {
+        self.for_each_trans_obs2(control, target, |cx, cz, tx, tz, s| {
+            *cz = *cz ^ *tx;
+            *s = *s ^ (*cx & *cz & (*tx ^ *tz));
+            *cz = *cz ^ *tz;
+            *tx = *tx ^ *cx;
+            *tz = *tz ^ *cx;
+        });
+    }
+
+    pub fn append_ZCZ(&mut self, control: usize, target: usize) {
+        self.for_each_trans_obs2(control, target, |cx, cz, tx, tz, s| {
+            *s = *s ^ (*cx & *tx & (*cz ^ *tz));
+            *cz = *cz ^ *tx;
+            *tz = *tz ^ *cx;
+        });
+    }
+
+    pub fn append_SWAP(&mut self, q1: usize, q2: usize) {
+        self.for_each_trans_obs2(q1, q2, |x1, z1, x2, z2, _s| {
+            let x = *x1;
+            *x1 = *x2;
+            *x2 = x;
+            let z = *z1;
+            *z1 = *z2;
+            *z2 = z;
+        });
+    }
+
+    pub fn append_H_XY(&mut self, target: usize) {
+        self.for_each_trans_obs(target, |x, z, s| {
+            *s = *s ^ (!*x & *z);
+            *z = *z ^ *x;
+        });
+    }
+
+    pub fn append_H_YZ(&mut self, target: usize) {
+        self.for_each_trans_obs(target, |x, z, s| {
+            *s = *s ^ (!*z & *x);
+            *x = *x ^ *z;
+        });
+    }
+
+    pub fn append_S(&mut self, target: usize) {
+        self.for_each_trans_obs(target, |x, z, s| {
+            *s = *s ^ (*x & *z);
+            *z = *z ^ *x;
+        });
+    }
+
+    pub fn append_H_XZ(&mut self, q: usize) {
+        self.for_each_trans_obs(q, |x, z, s| {
+            let t = *x;
+            *x = *z;
+            *z = t;
+            *s = *s ^ (*x & *z);
+        });
+    }
+
+    pub fn append_X(&mut self, target: usize) {
+        self.for_each_trans_obs(target, |_x, z, s| {
+            *s = *s ^ *z;
+        });
+    }
+
+    pub fn unsigned_x_input(&self, q: usize) -> PauliString<L> {
+        let mut result = PauliString::<L>::new(self.tableau.num_qubits);
+        let nw = min_bits_to_num_simd_words::<L>(self.tableau.num_qubits);
+        result.xs.word_range_mut(0, nw).copy_from_slice(&self.tableau.zs.zt.row(q)[..nw]);
+        result.zs.word_range_mut(0, nw).copy_from_slice(&self.tableau.xs.zt.row(q)[..nw]);
+        result
+    }
+}
+
+impl<'a, const L: usize> Drop for TableauTransposedRaii<'a, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    fn drop(&mut self) {
+        self.tableau.do_transpose_quadrants();
+    }
+}

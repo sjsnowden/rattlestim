@@ -1,0 +1,25 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_inverse_unitary.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `circuit_inverse_unitary.test.cc`.
+
+#![dialect(Rust)]
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gates::GateDataMap;
+use crate::util_bot::test_util::Runner;
+use crate::util_top::circuit_inverse_unitary::circuit_inverse_unitary;
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    let parse = |text: &str| Circuit::from_text(&data, text).unwrap();
+
+    t.start("conversions.circuit_inverse_unitary");
+    let actual = circuit_inverse_unitary(&data, &parse("H 0\nISWAP 0 1 1 2 3 2\nS 0 3 4")).unwrap();
+    assert!(actual.equals(&parse("S_DAG 4 3 0\nISWAP_DAG 3 2 1 2 0 1\nH 0")));
+    assert!(circuit_inverse_unitary(&data, &parse("M 0")).is_err());
+
+    // Ours: products of SPP, which Stim's function refuses.
+    t.start("conversions_ours.circuit_inverse_unitary_spp");
+    let actual = circuit_inverse_unitary(&data, &parse("SPP X0*Y1 Z2")).unwrap();
+    assert!(actual.equals(&parse("SPP_DAG Z2 Y1*X0")));
+}

@@ -1,0 +1,219 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/*.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! The tests of Stim's `mem/*.test.cc` that the other test files here do not have, under Stim's names. Where the port has
+//! no type of Stim's own, what does its work is tested: a `simd_word` is a `Simd<u64, L>` here.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
+
+use crate::mem::simd_bit_table::lg;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref::as_u64;
+use crate::mem::simd_util::{inplace_transpose_64x64, interleave_mask};
+use crate::mem::simd_word::{not_zero, SimdWord};
+use crate::mem::sparse_xor_vec::SparseXorVec;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn lg_values() {
+    for (k, want) in [0, 0, 1, 1, 2, 2, 2, 2, 3, 3].into_iter().enumerate() {
+        assert_eq!(lg(k), want, "lg({k})");
+    }
+}
+
+/// A move keeps the buffer.
+fn moved<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let a: SimdBits<L> = SimdBits::new(512);
+    let ptr = a.words.as_ptr();
+    let b = a;
+    assert!(b.words.as_ptr() == ptr);
+    let mut c: SimdBits<L> = SimdBits::new(1);
+    assert!(c.words.as_ptr() != ptr);
+    c = b;
+    assert!(c.words.as_ptr() == ptr);
+}
+
+fn prefix_ref<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data: SimdBits<L> = SimdBits::new(1024);
+    assert!(!data.get(0));
+    let prefix = data.prefix_ref(257);
+    let padded = prefix.len() * 64 * L;
+    assert!(padded >= 257);
+    assert!(padded < 1024);
+    prefix[0][0] |= 1;
+    assert!(data.get(0));
+}
+
+fn transpose_64x64() {
+    let mut rng = independent_test_rng();
+    let data: SimdBits<1> = SimdBits::random(64 * 64, &mut rng);
+    let mut copy: Vec<u64> = (0..64).map(|k| data.u64_at(k)).collect();
+    inplace_transpose_64x64(&mut copy, 1);
+    for i in 0..64 {
+        for j in 0..64 {
+            assert_eq!(data.get(i * 64 + j), (copy[j] >> i) & 1 != 0);
+        }
+    }
+}
+
+fn interleave_masks() {
+    assert_eq!(interleave_mask(1), 0x5555555555555555);
+    assert_eq!(interleave_mask(2), 0x3333333333333333);
+    assert_eq!(interleave_mask(4), 0x0F0F0F0F0F0F0F0F);
+    assert_eq!(interleave_mask(8), 0x00FF00FF00FF00FF);
+    assert_eq!(interleave_mask(16), 0x0000FFFF0000FFFF);
+    assert_eq!(interleave_mask(32), 0x00000000FFFFFFFF);
+}
+
+/// The word whose integer value is `v`, as Stim's `simd_word{uint64_t}`.
+fn word<const L: usize>(v: u64) -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut lanes = [0u64; L];
+    lanes[0] = v;
+    Simd::from_array(lanes)
+}
+
+/// As Stim's `simd_word{int64_t}`: the sign is carried through the whole word.
+fn signed_word<const L: usize>(v: i64) -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut lanes = [if v < 0 { u64::MAX } else { 0 }; L];
+    lanes[0] = v as u64;
+    Simd::from_array(lanes)
+}
+
+/// `as_u64` is the conversion out: `None` where Stim throws.
+fn integer_conversions<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_eq!(as_u64(&[word::<L>(23)]), Some(23));
+    assert_eq!(as_u64(&[signed_word::<L>(23)]), Some(23));
+    assert_eq!(word::<L>(23)[0] as i64, 23);
+    assert_eq!(signed_word::<L>(-23)[0] as i64, -23);
+    if L > 1 {
+        assert_eq!(as_u64(&[signed_word::<L>(-23)]), None);
+    }
+    let (w0, w1, w2) = (word::<L>(0), word::<L>(1), word::<L>(2));
+    assert_eq!(as_u64(&[w1 | w2]), Some(3));
+    assert_eq!(as_u64(&[w0]), Some(0));
+    assert_eq!(as_u64(&[w1]), Some(1));
+    assert_eq!(as_u64(&[w2]), Some(2));
+    assert!(!not_zero(w0));
+    assert!(not_zero(w1));
+    assert!(not_zero(w2));
+}
+
+fn equality<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(word::<L>(1) == word::<L>(1));
+    assert!(!(word::<L>(1) == word::<L>(2)));
+    assert!(word::<L>(1) != word::<L>(2));
+    assert!(!(word::<L>(1) != word::<L>(1)));
+}
+
+fn masking<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let w = word::<L>(0b10011);
+    assert!(w & word(1) == word(1));
+    assert!(w & word(2) == word(2));
+    assert!(w & word(4) == word(0));
+    assert!(w ^ word(1) == word(0b10010));
+    assert!(w ^ word(2) == word(0b10001));
+    assert!(w ^ word(4) == word(0b10111));
+    assert!(w | word(1) == word(0b10011));
+    assert!(w | word(2) == word(0b10011));
+    assert!(w | word(4) == word(0b10111));
+}
+
+fn from_u64_array<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut expected = [0u64; L];
+    for k in 0..L {
+        expected[k] = k as u64 * 3 + 1;
+    }
+    let w: SimdWord<L> = Simd::from_array(expected);
+    assert!(w.to_array() == expected);
+}
+
+fn vec_of(items: &[u32]) -> SparseXorVec<u32> {
+    let mut v = SparseXorVec::new();
+    for &item in items {
+        v.xor_item(item);
+    }
+    v
+}
+
+fn sparse_str() {
+    let mut v: SparseXorVec<u32> = SparseXorVec::new();
+    assert_eq!(v.str(), "SparseXorVec{}");
+    v.xor_item(5);
+    assert_eq!(v.str(), "SparseXorVec{5}");
+    v.xor_item(2);
+    assert_eq!(v.str(), "SparseXorVec{2, 5}");
+    v.xor_item(5000);
+    assert_eq!(v.str(), "SparseXorVec{2, 5, 5000}");
+}
+
+fn is_superset_of() {
+    assert!(vec_of(&[0]).is_superset_of(vec_of(&[0]).range()));
+    assert!(vec_of(&[0, 1]).is_superset_of(vec_of(&[0]).range()));
+    assert!(!vec_of(&[0]).is_superset_of(vec_of(&[0, 1]).range()));
+}
+
+fn contains() {
+    assert!(vec_of(&[0]).contains(0));
+    assert!(vec_of(&[2]).contains(2));
+    assert!(vec_of(&[0, 2]).contains(0));
+    assert!(vec_of(&[0, 2]).contains(2));
+    assert!(!vec_of(&[0, 2]).contains(1));
+    assert!(!vec_of(&[]).contains(0));
+    assert!(!vec_of(&[1]).contains(0));
+}
+
+macro_rules! at_each_width {
+    ($t:ident, $name:literal, $f:ident) => {
+        $t.start_at_width($name, 64);
+        $f::<1>();
+        $t.start_at_width($name, 128);
+        $f::<2>();
+        $t.start_at_width($name, 256);
+        $f::<4>();
+    };
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("simd_bit_table.lg");
+    lg_values();
+    at_each_width!(t, "simd_bits.move", moved);
+    at_each_width!(t, "simd_bits_range_ref.prefix_ref", prefix_ref);
+    t.start("simd_util.inplace_transpose_64x64");
+    transpose_64x64();
+    t.start("simd_util.interleave_mask");
+    interleave_masks();
+    at_each_width!(t, "simd_word.integer_conversions", integer_conversions);
+    at_each_width!(t, "simd_word.equality", equality);
+    at_each_width!(t, "simd_word.masking", masking);
+    at_each_width!(t, "simd_word.from_u64_array", from_u64_array);
+    t.start("sparse_xor_table.str");
+    sparse_str();
+    t.start("sparse_xor_vec.is_superset_of");
+    is_superset_of();
+    t.start("sparse_xor_vec.contains");
+    contains();
+}

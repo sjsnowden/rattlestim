@@ -1,0 +1,122 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/dem_sampler.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `dem_sampler.test.cc`.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::simulators::dem_sampler::DemSampler;
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn popcnt<const L: usize>(t: &SimdBitTable<L>, row: usize) -> usize
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut n = 0;
+    for k in 0..t.num_minor_bits_padded() {
+        n += t.get(row, k) as usize;
+    }
+    n
+}
+
+fn sampler<const L: usize>(text: &str, rng: Mt19937_64, min_stripes: usize) -> DemSampler<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    DemSampler::new(DetectorErrorModel::from_text(text).unwrap(), rng, min_stripes).unwrap()
+}
+
+fn basic_sizing<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut s: DemSampler<L> = sampler("", Mt19937_64::new(0), 700);
+    assert_eq!(s.det_buffer.num_major_bits_padded(), 0);
+    assert_eq!(s.obs_buffer.num_major_bits_padded(), 0);
+    assert!(s.det_buffer.num_minor_bits_padded() >= 700);
+    assert!(s.obs_buffer.num_minor_bits_padded() >= 700);
+    s.resample(false);
+    assert!(!bits::not_zero(&s.obs_buffer.data.words));
+    assert!(!bits::not_zero(&s.det_buffer.data.words));
+
+    let mut s: DemSampler<L> = sampler("logical_observable L2000\ndetector D1000\n", Mt19937_64::new(0), 200);
+    assert!(s.det_buffer.num_major_bits_padded() >= 1000);
+    assert!(s.obs_buffer.num_major_bits_padded() >= 2000);
+    assert!(s.det_buffer.num_minor_bits_padded() >= 200);
+    assert!(s.obs_buffer.num_minor_bits_padded() >= 200);
+    s.resample(false);
+    assert!(!bits::not_zero(&s.obs_buffer.data.words));
+    assert!(!bits::not_zero(&s.det_buffer.data.words));
+}
+
+fn resample_basic_probabilities<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut s: DemSampler<L> = sampler(
+        "error(0) D0\nerror(0.25) D1 L0\nerror(0.5) D2\nerror(0.75) D3\nerror(1) D4 ^ D5\n",
+        independent_test_rng(),
+        1000,
+    );
+    for _k in 0..2 {
+        s.resample(false);
+        assert_eq!(popcnt(&s.det_buffer, 0), 0);
+        assert!(popcnt(&s.det_buffer, 1) > 0);
+        assert!(popcnt(&s.det_buffer, 1) < 500);
+        assert!(popcnt(&s.det_buffer, 2) > 250);
+        assert!(popcnt(&s.det_buffer, 2) < 750);
+        assert!(popcnt(&s.det_buffer, 3) > 500);
+        assert!(popcnt(&s.det_buffer, 3) < 1000);
+        assert_eq!(popcnt(&s.det_buffer, 4), s.det_buffer.num_minor_bits_padded());
+
+        assert!(bits::equals(s.det_buffer.row(1), s.obs_buffer.row(0)));
+        assert!(bits::equals(s.det_buffer.row(4), s.det_buffer.row(5)));
+    }
+}
+
+fn resample_combinations<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut s: DemSampler<L> =
+        sampler("error(0.1) D0 D1\nerror(0.2) D1 D2\nerror(0.3) D2 D0\n", independent_test_rng(), 1000);
+    for _k in 0..2 {
+        s.resample(false);
+        assert!(popcnt(&s.det_buffer, 0) > 340 - 100);
+        assert!(popcnt(&s.det_buffer, 0) < 340 + 100);
+        assert!(popcnt(&s.det_buffer, 1) > 260 - 100);
+        assert!(popcnt(&s.det_buffer, 1) < 260 + 100);
+        assert!(popcnt(&s.det_buffer, 2) > 380 - 100);
+        assert!(popcnt(&s.det_buffer, 2) < 380 + 100);
+
+        for c in 0..s.det_buffer.num_minor_bits_padded() {
+            assert!(!(s.det_buffer.get(0, c) ^ s.det_buffer.get(1, c) ^ s.det_buffer.get(2, c)));
+        }
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    t.start_at_width("DemSampler.basic_sizing", 64);
+    basic_sizing::<1>();
+    t.start_at_width("DemSampler.basic_sizing", 128);
+    basic_sizing::<2>();
+    t.start_at_width("DemSampler.basic_sizing", 256);
+    basic_sizing::<4>();
+    t.start_at_width("DemSampler.resample_basic_probabilities", 64);
+    resample_basic_probabilities::<1>();
+    t.start_at_width("DemSampler.resample_basic_probabilities", 128);
+    resample_basic_probabilities::<2>();
+    t.start_at_width("DemSampler.resample_basic_probabilities", 256);
+    resample_basic_probabilities::<4>();
+    t.start_at_width("DemSampler.resample_combinations", 64);
+    resample_combinations::<1>();
+    t.start_at_width("DemSampler.resample_combinations", 128);
+    resample_combinations::<2>();
+    t.start_at_width("DemSampler.resample_combinations", 256);
+    resample_combinations::<4>();
+}

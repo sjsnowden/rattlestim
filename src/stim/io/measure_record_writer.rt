@@ -1,0 +1,286 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/measure_record_writer.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `measure_record_writer.{h,cc}`.
+//!
+//! Stim has a class for each format and writes into a `FILE*`. Here one struct holds the state of all of them and
+//! writes into its own buffer, `out`, which the caller takes.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as bits;
+
+pub struct MeasureRecordWriter {
+    pub format: SampleFormat,
+    pub out: Vec<u8>,
+    /// B8: the byte being built and how many of its bits are set.
+    payload: u8,
+    count: u8,
+    /// HITS and DETS: the index of the next result.
+    position: u64,
+    /// HITS and DETS: nothing has been written for this shot yet.
+    first: bool,
+    /// DETS: `M`, `D` or `L`.
+    result_type: u8,
+    /// R8.
+    run_length: u16,
+}
+
+fn push_number(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(format!("{value}").as_bytes());
+}
+
+impl MeasureRecordWriter {
+    /// `make`. PTB64 has no writer of single shots; Stim throws.
+    pub fn make(format: SampleFormat) -> Result<MeasureRecordWriter, String> {
+        if format == SampleFormat::FormatPtb64 {
+            return Err("SAMPLE_FORMAT_PTB64 incompatible with SingleMeasurementRecord".to_string());
+        }
+        Ok(MeasureRecordWriter {
+            format,
+            out: Vec::new(),
+            payload: 0,
+            count: 0,
+            position: 0,
+            first: true,
+            result_type: b'M',
+            run_length: 0,
+        })
+    }
+
+    /// Used by DETS only: the prefix of the results that follow, whose indices start again from 0.
+    pub fn begin_result_type(&mut self, result_type: u8) {
+        if self.format == SampleFormat::FormatDets {
+            self.result_type = result_type;
+            self.position = 0;
+        }
+    }
+
+    pub fn write_bit(&mut self, b: bool) {
+        match self.format {
+            SampleFormat::Format01 => self.out.push(if b { b'1' } else { b'0' }),
+            SampleFormat::FormatB8 => {
+                self.payload |= (b as u8) << self.count;
+                self.count += 1;
+                if self.count == 8 {
+                    self.out.push(self.payload);
+                    self.count = 0;
+                    self.payload = 0;
+                }
+            }
+            SampleFormat::FormatHits => {
+                if b {
+                    if self.first {
+                        self.first = false;
+                    } else {
+                        self.out.push(b',');
+                    }
+                    push_number(&mut self.out, self.position);
+                }
+                self.position += 1;
+            }
+            SampleFormat::FormatR8 => {
+                if b {
+                    self.out.push(self.run_length as u8);
+                    self.run_length = 0;
+                } else {
+                    self.run_length += 1;
+                    if self.run_length == 255 {
+                        self.out.push(255);
+                        self.run_length = 0;
+                    }
+                }
+            }
+            SampleFormat::FormatDets => {
+                if b {
+                    if self.first {
+                        self.out.extend_from_slice(b"shot");
+                        self.first = false;
+                    }
+                    self.out.push(b' ');
+                    self.out.push(self.result_type);
+                    push_number(&mut self.out, self.position);
+                }
+                self.position += 1;
+            }
+            SampleFormat::FormatPtb64 => panic!("no writer of single shots for ptb64"),
+        }
+    }
+
+    pub fn write_byte(&mut self, byte: u8) {
+        match self.format {
+            SampleFormat::FormatB8 if self.count == 0 => self.out.push(byte),
+            SampleFormat::FormatHits | SampleFormat::FormatDets if byte == 0 => self.position += 8,
+            SampleFormat::FormatR8 if byte == 0 => {
+                self.run_length += 8;
+                if self.run_length >= 255 {
+                    self.out.push(255);
+                    self.run_length -= 255;
+                }
+            }
+            _ => {
+                for k in 0..8 {
+                    self.write_bit((byte >> k) & 1 != 0);
+                }
+            }
+        }
+    }
+
+    pub fn write_bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            self.write_byte(b);
+        }
+    }
+
+    /// The first `num_bits` bits of the bytes.
+    pub fn write_bits(&mut self, data: &[u8], num_bits: usize) {
+        let num_bytes = num_bits >> 3;
+        self.write_bytes(&data[..num_bytes]);
+        for b in 0..(num_bits & 7) {
+            self.write_bit((data[num_bytes] >> b) & 1 != 0);
+        }
+    }
+
+    /// Writes what is buffered and whatever ends a shot.
+    pub fn write_end(&mut self) {
+        match self.format {
+            SampleFormat::Format01 => self.out.push(b'\n'),
+            SampleFormat::FormatB8 => {
+                if self.count > 0 {
+                    self.out.push(self.payload);
+                    self.count = 0;
+                    self.payload = 0;
+                }
+            }
+            SampleFormat::FormatHits => {
+                self.out.push(b'\n');
+                self.position = 0;
+                self.first = true;
+            }
+            SampleFormat::FormatR8 => {
+                self.out.push(self.run_length as u8);
+                self.run_length = 0;
+            }
+            SampleFormat::FormatDets => {
+                if self.first {
+                    self.out.extend_from_slice(b"shot");
+                }
+                self.out.push(b'\n');
+                self.position = 0;
+                self.first = true;
+            }
+            SampleFormat::FormatPtb64 => panic!("no writer of single shots for ptb64"),
+        }
+    }
+}
+
+/// The table with its axes exchanged and the reference sample flipped into every shot.
+pub fn transposed_vs_ref<const L: usize>(num_samples_raw: usize, table: &SimdBitTable<L>, reference_sample: &SimdBits<L>) -> SimdBitTable<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut result = table.transposed();
+    for s in 0..num_samples_raw {
+        bits::xor_assign(&mut result.row_mut(s)[..reference_sample.num_simd_words()], &reference_sample.words);
+    }
+    result
+}
+
+/// Appends to `out` each shot's `num_measurements` results of `table`, whose rows are results and whose columns are
+/// shots. In the DETS format the first `dets_prefix_transition` results are named with `dets_prefix_1` and the rest
+/// with `dets_prefix_2`; 0 means all with `dets_prefix_2`.
+// `b8` has its own loop, without `MeasureRecordWriter`. In a profile of `sample` on a distance 15 surface code (Rattle
+// 3237c1496, `-O3 --unproved`), a writer's method called for every eight bytes took about 6% of the time, and
+// `extend_from_slice` of those bytes, which goes through the library's `alloc::vec::gap::replace_with`, about 8%. The
+// first is gone here; the second is still paid, once for each whole word.
+pub fn write_table_data<const L: usize>(
+    out: &mut Vec<u8>,
+    num_shots: usize,
+    num_measurements: usize,
+    reference_sample: &SimdBits<L>,
+    table: &SimdBitTable<L>,
+    format: SampleFormat,
+    dets_prefix_1: u8,
+    dets_prefix_2: u8,
+    dets_prefix_transition: usize,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if format == SampleFormat::FormatPtb64 {
+        if num_shots % 64 != 0 {
+            return Err("shots must be a multiple of 64 to use ptb64 format.".to_string());
+        }
+        let f64s = num_shots >> 6;
+        for s in 0..f64s {
+            for m in 0..num_measurements {
+                let mut v = bits::get_u64(table.row(m), s);
+                if m < reference_sample.num_bits_padded() && reference_sample.get(m) {
+                    v = !v;
+                }
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        return Ok(());
+    }
+
+    let mut result = table.transposed_of_first_rows(num_measurements);
+    for shot in 0..num_shots {
+        bits::xor_assign(&mut result.row_mut(shot)[..reference_sample.num_simd_words()], &reference_sample.words);
+    }
+    if format == SampleFormat::FormatB8 {
+        // Whatever a shot's results are called, in `b8` they are its bits, eight to a byte: the whole words, the bytes
+        // left over, and the bits left over in a last byte.
+        let bytes = num_measurements >> 3;
+        let whole = bytes >> 3;
+        let last = num_measurements & 7;
+        out.reserve(num_shots * ((num_measurements + 7) / 8));
+        for shot in 0..num_shots {
+            let row = result.row(shot);
+            for k in 0..whole {
+                out.extend_from_slice(&bits::get_u64(row, k).to_le_bytes());
+            }
+            for j in whole << 3..bytes {
+                out.push((bits::get_u64(row, j >> 3) >> ((j & 7) * 8)) as u8);
+            }
+            if last != 0 {
+                out.push((bits::get_u64(row, bytes >> 3) >> ((bytes & 7) * 8)) as u8 & ((1u8 << last) - 1));
+            }
+        }
+        return Ok(());
+    }
+    let mut prefix_1 = dets_prefix_1;
+    let mut transition = dets_prefix_transition;
+    if transition == 0 {
+        transition = num_measurements;
+        prefix_1 = dets_prefix_2;
+    } else if prefix_1 == dets_prefix_2 || transition >= num_measurements {
+        transition = num_measurements;
+    }
+    let mut w = MeasureRecordWriter::make(format)?;
+    for shot in 0..num_shots {
+        w.begin_result_type(prefix_1);
+        let row = result.row(shot);
+        let n8 = transition >> 3;
+        for j in 0..n8 {
+            w.write_byte((bits::get_u64(row, j >> 3) >> ((j & 7) * 8)) as u8);
+        }
+        let mut m = n8 << 3;
+        while m < transition {
+            w.write_bit(bits::get(row, m));
+            m += 1;
+        }
+
+        w.begin_result_type(dets_prefix_2);
+        while m < num_measurements {
+            w.write_bit(bits::get(row, m));
+            m += 1;
+        }
+
+        w.write_end();
+    }
+    out.append(&mut w.out);
+    Ok(())
+}

@@ -1,0 +1,110 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_word.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
+
+use crate::mem::simd_word::{self, SimdWord};
+use crate::util_bot::test_util::{independent_test_rng, uniform, Runner};
+
+fn popcount<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let n = 64 * L;
+    for expected in 0..=n {
+        let mut bits: Vec<u64> = (0..n).map(|i| (i < expected) as u64).collect();
+        for _reps in 0..10 {
+            for i in (1..n).rev() {
+                bits.swap(i, uniform(&mut rng, 0, i));
+            }
+            let mut p = [0u64; L];
+            for i in 0..n {
+                p[i >> 6] |= bits[i] << (i & 63);
+            }
+            assert_eq!(simd_word::popcount(Simd::from_array(p)) as usize, expected);
+        }
+    }
+}
+
+fn operator_bool<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut p = [0u64; L];
+    assert!(!simd_word::not_zero(Simd::from_array(p)));
+    p[0] = 5;
+    assert!(simd_word::not_zero(Simd::from_array(p)));
+    p[0] = 0;
+    if L > 1 {
+        p[1] = 5;
+        assert!(simd_word::not_zero(Simd::from_array(p)));
+        p[1] = 0;
+        assert!(!simd_word::not_zero(Simd::from_array(p)));
+    }
+}
+
+fn word<const L: usize>(v: u64) -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut a = [0u64; L];
+    a[0] = v;
+    Simd::from_array(a)
+}
+
+fn shifting<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let w: SimdWord<L> = word::<L>(1);
+    let top = 64 * L as u64 - 1;
+    let one = word::<L>(1).to_array();
+    for k in 0..64 * L as u64 {
+        let mut expected = [0u64; L];
+        expected[(k / 64) as usize] = 1u64 << (k % 64);
+        assert_eq!(simd_word::shl(w, k).to_array(), expected);
+        if k > 0 {
+            assert_eq!(simd_word::shl(simd_word::shl(w, k - 1), 1).to_array(), expected);
+        }
+        assert_eq!(simd_word::shr(simd_word::shl(w, k), k).to_array(), one);
+    }
+    assert_eq!(simd_word::shl(w, 0).to_array(), one);
+    assert_eq!(simd_word::shr(w, 0).to_array(), one);
+    assert_eq!(simd_word::shl(w, 1).to_array(), word::<L>(2).to_array());
+    assert_eq!(simd_word::shr(w, 1).to_array(), word::<L>(0).to_array());
+    assert_eq!(simd_word::shl(w, 2).to_array(), word::<L>(4).to_array());
+    assert_eq!(simd_word::shr(w, 2).to_array(), word::<L>(0).to_array());
+    assert_eq!(simd_word::shr(simd_word::shl(w, 5), 5).to_array(), one);
+    assert_eq!(simd_word::shl(simd_word::shr(w, 5), 5).to_array(), word::<L>(0).to_array());
+    assert_eq!(simd_word::shl(simd_word::shl(w, top), 1).to_array(), word::<L>(0).to_array());
+    assert_eq!(simd_word::shr(simd_word::shl(w, top), top).to_array(), one);
+}
+
+fn ordering<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(simd_word::less_than(word::<L>(1), word::<L>(2)));
+    assert!(!simd_word::less_than(word::<L>(2), word::<L>(2)));
+    assert!(!simd_word::less_than(word::<L>(3), word::<L>(2)));
+}
+
+fn at_width<const L: usize>(t: &mut Runner)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("simd_word_pick.popcount", 64 * L);
+    popcount::<L>();
+    t.start_at_width("simd_word_pick.operator_bool", 64 * L);
+    operator_bool::<L>();
+    t.start_at_width("simd_word.shifting", 64 * L);
+    shifting::<L>();
+    t.start_at_width("simd_word.ordering", 64 * L);
+    ordering::<L>();
+}
+
+pub fn run(t: &mut Runner) {
+    at_width::<1>(t);
+    at_width::<2>(t);
+    at_width::<4>(t);
+}

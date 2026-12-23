@@ -1,0 +1,23 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/stim_data_formats.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SampleFormat {
+    Format01,
+    FormatB8,
+    FormatPtb64,
+    FormatHits,
+    FormatR8,
+    FormatDets,
+}
+
+pub fn format_from_name(name: &str) -> Option<SampleFormat> {
+    match name {
+        "01" => Some(SampleFormat::Format01),
+        "b8" => Some(SampleFormat::FormatB8),
+        "ptb64" => Some(SampleFormat::FormatPtb64),
+        "hits" => Some(SampleFormat::FormatHits),
+        "r8" => Some(SampleFormat::FormatR8),
+        "dets" => Some(SampleFormat::FormatDets),
+        _ => None,
+    }
+}

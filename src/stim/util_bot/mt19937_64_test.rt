@@ -1,0 +1,15 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! The reference value is the C++ standard's ([rand.predef]): the 10000th output of a
+//! default-constructed `mt19937_64`, whose seed is 5489.
+
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::test_util::Runner;
+
+pub fn run(t: &mut Runner) {
+    t.start("mt19937_64.standard_10000th_output");
+    let mut rng = Mt19937_64::new(5489);
+    for _k in 0..9999 {
+        rng.next_u64();
+    }
+    assert_eq!(rng.next_u64(), 9981545732273789042);
+}

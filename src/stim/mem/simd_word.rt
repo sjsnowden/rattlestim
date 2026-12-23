@@ -1,0 +1,223 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_word.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! `simd_word<W>` (Stim's `bitword<W>`), which is `Simd<u64, L>` here, with `W = 64 * L`. Lane `i` holds
+//! bits `64i..64i+63`, as the little-endian `__m128i` and `__m256i` do.
+//!
+//! Stim's template parameter is the number of bits. Here it is the number of lanes, `L`, because a type
+//! can't be computed from a const parameter. `L` is 1, 2 or 4.
+
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
+
+pub type SimdWord<const L: usize> = Simd<u64, L>;
+
+pub fn min_bits_to_num_bits_padded<const L: usize>(min_bits: usize) -> usize {
+    (min_bits + (64 * L - 1)) & !(64 * L - 1)
+}
+
+pub fn min_bits_to_num_simd_words<const L: usize>(min_bits: usize) -> usize {
+    min_bits_to_num_bits_padded::<L>(min_bits) / (64 * L)
+}
+
+pub fn zero<const L: usize>() -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    Simd::splat(0)
+}
+
+pub fn popcount<const L: usize>(word: SimdWord<L>) -> u32
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let a = word.to_array();
+    let mut n = 0;
+    for k in 0..L {
+        n += a[k].count_ones();
+    }
+    n
+}
+
+pub fn not_zero<const L: usize>(word: SimdWord<L>) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let a = word.to_array();
+    let mut acc = 0;
+    for k in 0..L {
+        acc |= a[k];
+    }
+    acc != 0
+}
+
+/// The bits moved towards higher indices for a positive offset, as `bitword::shifted` does.
+pub fn shifted<const L: usize>(word: SimdWord<L>, offset: i32) -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut w = word.to_array();
+    let mut offset = offset;
+    while offset <= -64 {
+        for k in 0..L {
+            w[k] = if k + 1 < L { w[k + 1] } else { 0 };
+        }
+        offset += 64;
+    }
+    while offset >= 64 {
+        let mut k = L;
+        while k > 0 {
+            k -= 1;
+            w[k] = if k > 0 { w[k - 1] } else { 0 };
+        }
+        offset -= 64;
+    }
+    if offset < 0 {
+        let s = (-offset) as u32;
+        for k in 0..L {
+            let above = if k + 1 < L { w[k + 1] << (64 - s) } else { 0 };
+            w[k] = (w[k] >> s) | above;
+        }
+    } else if offset > 0 {
+        let s = offset as u32;
+        let mut k = L;
+        while k > 0 {
+            k -= 1;
+            let below = if k > 0 { w[k - 1] >> (64 - s) } else { 0 };
+            w[k] = (w[k] << s) | below;
+        }
+    }
+    Simd::from_array(w)
+}
+
+pub fn shl<const L: usize>(word: SimdWord<L>, offset: u64) -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    shifted(word, offset as i32)
+}
+
+pub fn shr<const L: usize>(word: SimdWord<L>, offset: u64) -> SimdWord<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    shifted(word, -(offset as i32))
+}
+
+/// Compares the words as `W` bit integers.
+pub fn less_than<const L: usize>(a: SimdWord<L>, b: SimdWord<L>) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let x = a.to_array();
+    let y = b.to_array();
+    let mut k = L;
+    while k > 0 {
+        k -= 1;
+        if x[k] != y[k] {
+            return x[k] < y[k];
+        }
+    }
+    false
+}
+
+/// Transposes the `W`x`W` bit square whose row `k` is `data[start + k * stride]`.
+pub fn inplace_transpose_square<const L: usize>(data: &mut [SimdWord<L>], start: usize, stride: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    // Exchanges of bit blocks that fit in a 64 bit lane, two sizes at a time, so that each word is loaded and stored
+    // half as often.
+    transpose_two_passes(data, start, stride, 1, 0x5555555555555555, 0x3333333333333333);
+    transpose_two_passes(data, start, stride, 4, 0x0F0F0F0F0F0F0F0F, 0x00FF00FF00FF00FF);
+    transpose_two_passes(data, start, stride, 16, 0x0000FFFF0000FFFF, 0x00000000FFFFFFFF);
+    // Exchanges of blocks of whole lanes.
+    if L == 4 {
+        transpose_four_lanes(data, start, stride);
+        return;
+    }
+    // Blocks of `b` lanes, between rows `64 * b` apart.
+    let mut b = 1;
+    while b < L {
+        for k in 0..64 * L {
+            if k & (64 * b) == 0 {
+                let i = start + k * stride;
+                let j = start + (k + 64 * b) * stride;
+                // In place: lanes stored one by one into a local array and read back as a vector
+                // stall the processor.
+                for lane in 0..L {
+                    if lane & b != 0 {
+                        let t = data[i][lane];
+                        data[i][lane] = data[j][lane ^ b];
+                        data[j][lane ^ b] = t;
+                    }
+                }
+            }
+        }
+        b <<= 1;
+    }
+}
+
+/// Exchanges the bits of `x` outside `m` with the bits of `y` inside it, `s` places lower.
+#[inline]
+fn exchange<const L: usize>(x: SimdWord<L>, y: SimdWord<L>, m: SimdWord<L>, not_m: SimdWord<L>, s: SimdWord<L>) -> (SimdWord<L>, SimdWord<L>)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    ((x & m) | ((y & m) << s), ((x & not_m) >> s) | (y & not_m))
+}
+
+/// The exchanges of blocks of `shift` bits, and then those of `2 * shift` bits.
+// Two sizes in one pass are a choice of this port, which Stim doesn't make. They aren't there because of Rattle.
+fn transpose_two_passes<const L: usize>(data: &mut [SimdWord<L>], start: usize, stride: usize, shift: usize, mask_1: u64, mask_2: u64)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let m1: SimdWord<L> = Simd::splat(mask_1);
+    let not_m1: SimdWord<L> = Simd::splat(!mask_1);
+    let s1: SimdWord<L> = Simd::splat(shift as u64);
+    let m2: SimdWord<L> = Simd::splat(mask_2);
+    let not_m2: SimdWord<L> = Simd::splat(!mask_2);
+    let s2: SimdWord<L> = Simd::splat((2 * shift) as u64);
+    let step = shift * stride;
+    for n in 0..16 * L {
+        // The `n`th row that lacks the bits `shift` and `2 * shift`.
+        let k = n + 3 * (n - (n & (shift - 1)));
+        let i0 = start + k * stride;
+        let i1 = i0 + step;
+        let i2 = i1 + step;
+        let i3 = i2 + step;
+        let (a, b) = exchange(data[i0], data[i1], m1, not_m1, s1);
+        let (c, d) = exchange(data[i2], data[i3], m1, not_m1, s1);
+        let (w0, w2) = exchange(a, c, m2, not_m2, s2);
+        let (w1, w3) = exchange(b, d, m2, not_m2, s2);
+        data[i0] = w0;
+        data[i1] = w1;
+        data[i2] = w2;
+        data[i3] = w3;
+    }
+}
+
+/// The exchanges of blocks of one lane, and then those of two, for words of four lanes: rows `k`, `k + 64`, `k + 128`
+/// and `k + 192` are four rows of four lanes to transpose.
+// By `interleave`, not lane by lane: with Rattle (3237c1496, `-O3 --unproved`), lanes written one at a time to an array
+// and read back as a vector stall the processor. Swapping them one by one in place doesn't stall, and is still slower
+// than this.
+fn transpose_four_lanes<const L: usize>(data: &mut [SimdWord<L>], start: usize, stride: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for k in 0..64 {
+        let step = 64 * stride;
+        let i0 = start + k * stride;
+        let i1 = i0 + step;
+        let i2 = i1 + step;
+        let i3 = i2 + step;
+        let (p, q) = data[i0].interleave(data[i2]);
+        let (r, s) = data[i1].interleave(data[i3]);
+        let (w0, w1) = p.interleave(r);
+        let (w2, w3) = q.interleave(s);
+        data[i0] = w0;
+        data[i1] = w1;
+        data[i2] = w2;
+        data[i3] = w3;
+    }
+}

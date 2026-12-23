@@ -1,0 +1,195 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/pauli_string_iter.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `pauli_string_iter.{h,inl}`: the Pauli strings of a range of weights, in order.
+//!
+//! `NestedLooper::iter_next` hands the looper itself to its callback, which in Stim reaches it by capture.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::stabilizers::pauli_string::PauliString;
+
+/// `UINT64_MAX`: the loop is not started yet, or no other loop.
+pub const NO_LOOP: u64 = u64::MAX;
+
+/// The state of one loop.
+pub struct NestedLooperLoop {
+    /// The first index that should be iterated.
+    pub start: u64,
+    /// One past the last index that should be iterated.
+    pub end: u64,
+    /// If this is the index of another loop, the start is shifted by that loop's value.
+    pub offset_from_other: u64,
+    /// The current value of the iteration variable.
+    pub cur: u64,
+}
+
+impl NestedLooperLoop {
+    pub fn new(start: u64, end: u64) -> NestedLooperLoop {
+        NestedLooperLoop { start, end, offset_from_other: NO_LOOP, cur: NO_LOOP }
+    }
+}
+
+/// Dynamically nested loops.
+pub struct NestedLooper {
+    pub loops: Vec<NestedLooperLoop>,
+    pub k: usize,
+}
+
+impl NestedLooper {
+    pub fn new() -> NestedLooper {
+        NestedLooper { loops: Vec::new(), k: 0 }
+    }
+
+    /// Adds nested loops for iterating the combinations of `w` values from `0..n`.
+    ///
+    /// The ends wrap as Stim's unsigned arithmetic does: a weight one past `n` is asked for before the loop over
+    /// weights notices that it has ended.
+    pub fn append_combination_loops(&mut self, n: u64, w: u64) {
+        if w > 0 {
+            self.loops.push(NestedLooperLoop::new(0, n.wrapping_sub(w).wrapping_add(1)));
+            for j in 1..w {
+                let v = (self.loops.len() - 1) as u64;
+                self.loops.push(NestedLooperLoop { start: 1, end: n.wrapping_sub(w).wrapping_add(j + 1), offset_from_other: v, cur: NO_LOOP });
+            }
+        }
+    }
+
+    /// Clears the loop variables and goes to the outermost loop.
+    pub fn start(&mut self) {
+        self.k = 0;
+        for e in self.loops.iter_mut() {
+            e.cur = NO_LOOP;
+        }
+    }
+
+    pub fn iter_next<F: FnMut(&mut NestedLooper, usize)>(&mut self, on_iter: &mut F) -> bool {
+        if self.loops.is_empty() {
+            return false;
+        }
+
+        // k is the index of the loop to advance. In the first step it is 0, later the number of loops.
+        if self.k == self.loops.len() {
+            self.k -= 1;
+        }
+
+        loop {
+            let k = self.k;
+            // Start or advance the current loop.
+            if self.loops[k].cur == NO_LOOP {
+                let mut cur = self.loops[k].start;
+                let other = self.loops[k].offset_from_other;
+                if other != NO_LOOP {
+                    cur += self.loops[other as usize].cur;
+                }
+                self.loops[k].cur = cur;
+            } else {
+                self.loops[k].cur += 1;
+            }
+
+            // Notify the caller so it can add inner loops if needed.
+            on_iter(self, k);
+
+            // Check if the current loop has ended.
+            if self.loops[k].cur >= self.loops[k].end {
+                if k == 0 {
+                    return false;
+                }
+                self.loops[k].cur = NO_LOOP;
+                self.k = k - 1;
+                continue;
+            }
+
+            // Move down to the next loop.
+            self.k = k + 1;
+            if self.k == self.loops.len() {
+                // We're inside the innermost loop.
+                return true;
+            }
+        }
+    }
+}
+
+pub struct PauliStringIterator<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_qubits: usize,
+    pub min_weight: usize,
+    pub max_weight: usize,
+    pub allow_x: bool,
+    pub allow_y: bool,
+    pub allow_z: bool,
+    pub looper: NestedLooper,
+    /// When `iter_next` returns true, the result is here.
+    pub result: PauliString<L>,
+}
+
+impl<const L: usize> PauliStringIterator<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(
+        num_qubits: usize,
+        min_weight: usize,
+        max_weight: usize,
+        allow_x: bool,
+        allow_y: bool,
+        allow_z: bool,
+    ) -> PauliStringIterator<L> {
+        let mut result = PauliStringIterator {
+            num_qubits,
+            min_weight,
+            max_weight,
+            allow_x,
+            allow_y,
+            allow_z,
+            looper: NestedLooper::new(),
+            result: PauliString::new(num_qubits),
+        };
+        result.restart();
+        result
+    }
+
+    pub fn iter_next(&mut self) -> bool {
+        let num_qubits = self.num_qubits as u64;
+        let (allow_x, allow_y, allow_z) = (self.allow_x, self.allow_y, self.allow_z);
+        let result = &mut self.result;
+        self.looper.iter_next(&mut |looper: &mut NestedLooper, loop_index: usize| {
+            let cur = looper.loops[loop_index].cur;
+            if loop_index == 0 {
+                // Reached a new weight. Need to iterate over xs.
+                looper.loops.truncate(loop_index + 1);
+                looper.append_combination_loops(num_qubits, cur);
+            } else if loop_index as u64 == looper.loops[0].cur {
+                // Reached a new weight mask. Need to iterate over X/Z values.
+                looper.loops.truncate(loop_index + 1);
+                result.xs.clear();
+                result.zs.clear();
+                let pauli_weight = allow_x as u64 + allow_y as u64 + allow_z as u64;
+                for _j in 0..looper.loops[0].cur {
+                    looper.loops.push(NestedLooperLoop::new(1, 1 + pauli_weight));
+                }
+            } else if loop_index as u64 > looper.loops[0].cur {
+                // Iterating a pauli. Keep the results up to date as the paulis change.
+                let q = looper.loops[loop_index - looper.loops[0].cur as usize].cur as usize;
+                let mut v = cur;
+                v += (!allow_x && v >= 1) as u64;
+                v += (!allow_y && v >= 2) as u64;
+                v += (!allow_z && v >= 3) as u64;
+                let y = v & 1 != 0;
+                let z = v & 2 != 0;
+                result.xs.set(q, y ^ z);
+                result.zs.set(q, z);
+            }
+        })
+    }
+
+    pub fn restart(&mut self) {
+        self.looper.loops.clear();
+        let clamped_max_weight = self.max_weight.min(self.num_qubits);
+        if clamped_max_weight >= self.min_weight {
+            self.looper.loops.push(NestedLooperLoop::new(self.min_weight as u64, clamped_max_weight as u64 + 1));
+        }
+        self.looper.start();
+    }
+}

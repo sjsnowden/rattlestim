@@ -1,0 +1,546 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/sparse_rev_frame_tracker.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! `sparse_rev_frame_tracker.test.cc`.
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::*;
+use crate::dem::dem_instruction::DemTarget;
+use crate::gates::gate_type::{GateType, GATE_TARGETS_PAIRS};
+use crate::gates::gates::GateDataMap;
+use crate::simulators::sparse_rev_frame_tracker::SparseUnsignedRevFrameTracker;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+use crate::circuit::circuit_instruction::CircuitInstruction as Instruction;
+use crate::simulators::tableau_simulator_test::ALL_OPERATIONS;
+use std::simd::{LaneCount, SupportedLaneCount};
+
+type Tracker = SparseUnsignedRevFrameTracker;
+
+fn obs(k: u64) -> DemTarget {
+    DemTarget::observable_id(k)
+}
+
+fn det(k: u64) -> DemTarget {
+    DemTarget::relative_detector_id(k)
+}
+
+/// The observable 0 is sensitive as the Pauli string says.
+fn p(text: &str) -> Tracker {
+    let mut out = Tracker::new(text.len(), 0, 0, true);
+    for (q, c) in text.bytes().enumerate() {
+        if c == b'X' || c == b'Y' {
+            out.xs[q].xor_item(obs(0));
+        }
+        if c == b'Z' || c == b'Y' {
+            out.zs[q].xor_item(obs(0));
+        }
+    }
+    out
+}
+
+fn at(mut t: Tracker, measurements: u64) -> Tracker {
+    t.num_measurements_in_past = measurements;
+    t
+}
+
+fn with_record(mut t: Tracker, measurements: u64, record: u64) -> Tracker {
+    t.num_measurements_in_past = measurements;
+    t.rec_bits.entry(record).or_default().xor_item(obs(0));
+    t
+}
+
+fn on_0_2() -> [GateTarget; 2] {
+    [GateTarget::qubit(0, false), GateTarget::qubit(2, false)]
+}
+
+fn circuit(text: &str) -> Circuit {
+    Circuit::from_text(&GateDataMap::new(), text).unwrap()
+}
+
+fn reset_rx() {
+    let targets = on_0_2();
+    let op = CircuitInstruction::new(GateType::RX, &[], &targets, "");
+    let mut a = p("III");
+    assert!(a.undo_rx(&op).is_ok());
+    assert!(a.equals(&p("III")));
+    let mut a = p("XXX");
+    assert!(a.undo_rx(&op).is_ok());
+    assert!(a.equals(&p("IXI")));
+    let mut a = p("XIZ");
+    assert!(a.undo_rx(&op).is_err());
+    assert!(a.equals(&p("XIZ")));
+    let mut a = p("YIX");
+    assert!(a.undo_rx(&op).is_err());
+    assert!(a.equals(&p("YIX")));
+}
+
+fn reset_ry() {
+    let targets = on_0_2();
+    let op = CircuitInstruction::new(GateType::RY, &[], &targets, "");
+    let mut a = p("III");
+    assert!(a.undo_ry(&op).is_ok());
+    assert!(a.equals(&p("III")));
+    let mut a = p("YYY");
+    assert!(a.undo_ry(&op).is_ok());
+    assert!(a.equals(&p("IYI")));
+    let mut a = p("YIZ");
+    assert!(a.undo_ry(&op).is_err());
+    assert!(a.equals(&p("YIZ")));
+    let mut a = p("XIY");
+    assert!(a.undo_ry(&op).is_err());
+    assert!(a.equals(&p("XIY")));
+}
+
+fn reset_rz() {
+    let targets = on_0_2();
+    let op = CircuitInstruction::new(GateType::R, &[], &targets, "");
+    let mut a = p("III");
+    assert!(a.undo_rz(&op).is_ok());
+    assert!(a.equals(&p("III")));
+    let mut a = p("ZZZ");
+    assert!(a.undo_rz(&op).is_ok());
+    assert!(a.equals(&p("IZI")));
+    let mut a = p("YIZ");
+    assert!(a.undo_rz(&op).is_err());
+    assert!(a.equals(&p("YIZ")));
+    let mut a = p("ZIX");
+    assert!(a.undo_rz(&op).is_err());
+    assert!(a.equals(&p("ZIX")));
+}
+
+fn measure_mx() {
+    let targets = on_0_2();
+    let op = CircuitInstruction::new(GateType::MX, &[], &targets, "");
+    for (before, after) in [("III", "XII"), ("XII", "III")] {
+        let mut t = with_record(p(before), 2, 0);
+        assert!(t.undo_mx(&op).is_ok());
+        assert!(t.equals(&p(after)), "{before}");
+    }
+}
+
+fn measure_my() {
+    let targets = on_0_2();
+    let op = CircuitInstruction::new(GateType::MY, &[], &targets, "");
+    for (before, after) in [("III", "YII"), ("YII", "III")] {
+        let mut t = with_record(p(before), 2, 0);
+        assert!(t.undo_my(&op).is_ok());
+        assert!(t.equals(&p(after)), "{before}");
+    }
+}
+
+fn measure_mz() {
+    let targets = on_0_2();
+    let op = CircuitInstruction::new(GateType::M, &[], &targets, "");
+    for (before, after) in [("III", "ZII"), ("ZII", "III")] {
+        let mut t = with_record(p(before), 2, 0);
+        assert!(t.undo_mz(&op).is_ok());
+        assert!(t.equals(&p(after)), "{before}");
+    }
+}
+
+fn measure_mrx() {
+    let targets = on_0_2();
+    let op = CircuitInstruction::new(GateType::MRX, &[], &targets, "");
+    for (before, after) in [("III", "XII"), ("XII", "XII")] {
+        let mut t = with_record(p(before), 2, 0);
+        assert!(t.undo_mrx(&op).is_ok());
+        assert!(t.equals(&p(after)), "{before}");
+    }
+}
+
+fn measure_mry() {
+    let targets = on_0_2();
+    let op = CircuitInstruction::new(GateType::MRY, &[], &targets, "");
+    for (before, after) in [("III", "YII"), ("YII", "YII")] {
+        let mut t = with_record(p(before), 2, 0);
+        assert!(t.undo_mry(&op).is_ok());
+        assert!(t.equals(&p(after)), "{before}");
+    }
+}
+
+fn measure_mrz() {
+    let targets = on_0_2();
+    let op = CircuitInstruction::new(GateType::MR, &[], &targets, "");
+    for (before, after) in [("III", "ZII"), ("ZII", "ZII")] {
+        let mut t = with_record(p(before), 2, 0);
+        assert!(t.undo_mrz(&op).is_ok());
+        assert!(t.equals(&p(after)), "{before}");
+    }
+}
+
+fn feedback_into_measurement() {
+    let targets = [GateTarget::rec(-5), GateTarget::qubit(0, false)];
+    for (gate, start, records) in [
+        (GateType::CX, "XII", false),
+        (GateType::CX, "YII", true),
+        (GateType::CX, "ZII", true),
+        (GateType::CY, "XII", true),
+        (GateType::CY, "YII", false),
+        (GateType::CY, "ZII", true),
+        (GateType::CZ, "XII", true),
+        (GateType::CZ, "YII", true),
+        (GateType::CZ, "ZII", false),
+    ] {
+        let mut a = at(p(start), 12);
+        assert!(a.undo_gate(&CircuitInstruction::new(gate, &[], &targets, "")).is_ok());
+        let expected = if records { with_record(p(start), 12, 7) } else { at(p(start), 12) };
+        assert!(a.equals(&expected), "{start}");
+    }
+}
+
+fn undo_circuit_feedback() {
+    let mut actual = Tracker::new(20, 100, 10, true);
+    assert!(actual.undo_circuit(&circuit("MR 0\nCX rec[-1] 0\nM 0\nDETECTOR rec[-1]")).is_ok());
+    let mut expected = Tracker::new(20, 98, 9, true);
+    expected.zs[0].xor_item(det(9));
+    assert!(actual.equals(&expected));
+}
+
+fn equal_shifted() {
+    let mut a = Tracker::new(10, 200, 300, true);
+    let mut e = Tracker::new(10, 2000, 3000, true);
+    assert!(a.is_shifted_copy(&e));
+    a.rec_bits.entry(195).or_default().xor_item(obs(2));
+    assert!(!a.is_shifted_copy(&e));
+    e.rec_bits.entry(1995).or_default().xor_item(obs(2));
+    assert!(a.is_shifted_copy(&e));
+    a.rec_bits.entry(195).or_default().xor_item(det(293));
+    assert!(!a.is_shifted_copy(&e));
+    e.rec_bits.entry(1995).or_default().xor_item(det(293));
+    assert!(!a.is_shifted_copy(&e));
+    e.rec_bits.entry(1995).or_default().xor_item(det(293));
+    e.rec_bits.entry(1995).or_default().xor_item(det(2993));
+    assert!(a.is_shifted_copy(&e));
+    a.xs[5].xor_item(obs(3));
+    assert!(!a.is_shifted_copy(&e));
+    e.xs[5].xor_item(obs(3));
+    assert!(a.is_shifted_copy(&e));
+    a.zs[6].xor_item(obs(3));
+    assert!(!a.is_shifted_copy(&e));
+    e.zs[6].xor_item(obs(3));
+    assert!(a.is_shifted_copy(&e));
+    a.xs[5].xor_item(det(287));
+    assert!(!a.is_shifted_copy(&e));
+    e.xs[5].xor_item(det(2987));
+    assert!(a.is_shifted_copy(&e));
+    a.zs[6].xor_item(det(287));
+    assert!(!a.is_shifted_copy(&e));
+    e.zs[6].xor_item(det(2987));
+    assert!(a.is_shifted_copy(&e));
+    a.shift(1800, 2700);
+    assert!(a.equals(&e));
+}
+
+fn undo_circuit_loop_big_period() {
+    let mut actual = Tracker::new(20, 5000000000000, 4000000000000, true);
+    let mut expected = actual.clone();
+    let body = circuit("CX 0 1 1 2 2 3 3 0\nM 0 0 1\nDETECTOR rec[-2] rec[-3]\nOBSERVABLE_INCLUDE(3) rec[-1]");
+    assert!(actual.undo_loop(&body, 500).is_ok());
+    assert!(expected.undo_loop_by_unrolling(&body, 500).is_ok());
+    assert!(actual.equals(&expected));
+    // Times out if folding fails.
+    assert!(actual.undo_loop(&body, 1000000000001).is_ok());
+    assert_eq!(actual.zs[0].sorted_items, vec![obs(3)]);
+    assert_eq!(actual.num_measurements_in_past, 5000000000000 - 3000000000003 - 1500);
+    assert_eq!(actual.num_detectors_in_past, 4000000000000 - 1000000000001 - 500);
+}
+
+fn mpad() {
+    let mut a = at(p("IIZ"), 2);
+    a.rec_bits.entry(1).or_default().xor_item(det(5));
+    let targets = [GateTarget::qubit(0, false)];
+    a.undo_mpad(&CircuitInstruction::new(GateType::MRY, &[], &targets, ""));
+    assert!(a.equals(&at(p("IIZ"), 1)));
+}
+
+fn feedback_from_measurement() {
+    let targets = [GateTarget::qubit(0, false), GateTarget::qubit(2, false)];
+    for (gate, basis, keeps) in [
+        (GateType::MX, "X", false),
+        (GateType::MY, "Y", false),
+        (GateType::M, "Z", false),
+        (GateType::MRX, "X", true),
+        (GateType::MRY, "Y", true),
+        (GateType::MR, "Z", true),
+    ] {
+        let one = format!("{basis}II");
+        let undo = |start: &str| {
+            let mut a = with_record(p(start), 2, 0);
+            assert!(a.undo_gate(&CircuitInstruction::new(gate, &[], &targets, "")).is_ok());
+            a
+        };
+        let a = undo("III");
+        assert!(a.equals(&p(&one)), "{basis}");
+        let a = undo(&one);
+        assert!(a.equals(&p(if keeps { &one } else { "III" })), "{basis}");
+    }
+}
+
+/// The cases for one gate, which Stim keeps as a test of its own.
+fn pair_measurements_of(wanted: &str) {
+    for (start, text, end) in [
+        ("III", "MXX 0 1", "XXI"),
+        ("ZZI", "MXX !0 !1", "YYI"),
+        ("ZXI", "MXX 0 1", ""),
+        ("III", "MYY 0 1", "YYI"),
+        ("ZZI", "MYY !0 !1", "XXI"),
+        ("ZYI", "MYY 0 1", ""),
+        ("III", "MZZ 0 1", "ZZI"),
+        ("XXI", "MZZ !0 !1", "YYI"),
+        ("ZYI", "MZZ 0 1", ""),
+    ] {
+        if !text.starts_with(wanted) {
+            continue;
+        }
+        let mut a = with_record(p(start), 2, 1);
+        let done = a.undo_circuit(&circuit(text));
+        if end.is_empty() {
+            assert!(done.is_err(), "{start} {text}");
+        } else {
+            assert!(done.is_ok() && a.equals(&at(p(end), 1)), "{start} {text}");
+        }
+    }
+}
+
+fn tracks_anticommutation() {
+    let c = circuit(
+        "R 0 1 2
+        H 0
+        CX 0 1 0 2
+        MX 0 1 2
+        DETECTOR rec[-1]
+        DETECTOR rec[-1] rec[-2] rec[-3]
+        DETECTOR rec[-2] rec[-3]
+        OBSERVABLE_INCLUDE(2) rec[-3]
+        OBSERVABLE_INCLUDE(1) rec[-1] rec[-2] rec[-3]",
+    );
+    let mut rev = Tracker::new(3, 3, 3, false);
+    assert!(rev.undo_circuit(&c).is_ok());
+    let found: Vec<(DemTarget, GateTarget)> = rev.anticommutations.iter().map(|&pair| pair).collect();
+    assert_eq!(
+        found,
+        vec![
+            (det(0), GateTarget::x(2, false)),
+            (det(2), GateTarget::x(2, false)),
+            (obs(2), GateTarget::x(1, false)),
+            (obs(2), GateTarget::x(2, false)),
+        ]
+    );
+    let mut rev2 = Tracker::new(3, 3, 3, true);
+    assert!(rev2.undo_circuit(&c).is_err());
+}
+
+fn mzz_chain() {
+    let c = circuit("MZZ 0 1 1 2\nM 2\nDETECTOR rec[-1]");
+    let mut rev = Tracker::new(3, 3, 1, false);
+    assert!(rev.undo_circuit(&c).is_ok());
+    for q in 0..3 {
+        assert!(rev.xs[q].is_empty());
+    }
+    assert!(rev.zs[0].is_empty());
+    assert!(rev.zs[1].is_empty());
+    assert_eq!(rev.zs[2].sorted_items, vec![det(0)]);
+}
+
+fn fail_anticommute() {
+    let c = circuit("RX 0 1 2\nM 2\nDETECTOR rec[-1]");
+    let mut rev = Tracker::new(3, 1, 1, true);
+    assert!(rev.undo_circuit(&c).is_err());
+}
+
+fn obs_include_paulis() {
+    let mut rev = Tracker::new(4, 4, 4, true);
+    assert!(rev.undo_circuit(&circuit("OBSERVABLE_INCLUDE(5) X1 Y2 Z3 rec[-1]")).is_ok());
+    let want = vec![obs(5)];
+    assert!(rev.xs[0].is_empty() && rev.zs[0].is_empty());
+    assert_eq!(rev.xs[1].sorted_items, want);
+    assert!(rev.zs[1].is_empty());
+    assert_eq!(rev.xs[2].sorted_items, want);
+    assert_eq!(rev.zs[2].sorted_items, want);
+    assert!(rev.xs[3].is_empty());
+    assert_eq!(rev.zs[3].sorted_items, want);
+}
+
+fn check_undo_tableau<const L: usize>(data: &GateDataMap, name: &str, cases: &[(&str, &str)])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let tableau = data.at(name).unwrap().tableau::<L>().unwrap();
+    let targets: &[u32] = if tableau.num_qubits == 2 { &[0, 1] } else { &[0] };
+    for &(before, after) in cases {
+        let mut actual = p(before);
+        actual.undo_tableau(&tableau, targets).unwrap();
+        assert!(actual.equals(&p(after)), "{name} {before}");
+    }
+}
+
+fn fuzz_all_unitary_gates_vs_tableau<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for gate in data.items.iter() {
+        if !gate.has_known_unitary_matrix() {
+            continue;
+        }
+        let n = if gate.flags & GATE_TARGETS_PAIRS != 0 { 2 } else { 1 };
+        let mut by_gate = Tracker::new(n + 3, 0, 0, true);
+        for q in 0..n {
+            let mut mask = rng.next_u64();
+            for d in 0..32 {
+                if mask & 1 != 0 {
+                    by_gate.xs[q].xor_item(det(d));
+                }
+                mask >>= 1;
+                if mask & 1 != 0 {
+                    by_gate.zs[q].xor_item(det(d));
+                }
+                mask >>= 1;
+            }
+        }
+        let mut by_tableau = by_gate.clone();
+        let targets: Vec<u32> = (0..n).map(|k| (n - k + 1) as u32).collect();
+        let gate_targets: Vec<GateTarget> = targets.iter().map(|&q| GateTarget::qubit(q, false)).collect();
+        by_gate.undo_gate(&Instruction::new(gate.id, &[], &gate_targets, "")).unwrap();
+        by_tableau.undo_tableau(&gate.tableau::<L>().unwrap(), &targets).unwrap();
+        assert!(by_gate.equals(&by_tableau), "{}", gate.name);
+    }
+}
+
+fn against_tableaus<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let w = 64 * L;
+    t.start_at_width("SparseUnsignedRevFrameTracker.undo_tableau_h", w);
+    check_undo_tableau::<L>(data, "H", &[("I", "I"), ("X", "Z"), ("Y", "Y"), ("Z", "X")]);
+    t.start_at_width("SparseUnsignedRevFrameTracker.undo_tableau_s", w);
+    check_undo_tableau::<L>(data, "S", &[("I", "I"), ("X", "Y"), ("Y", "X"), ("Z", "Z")]);
+    t.start_at_width("SparseUnsignedRevFrameTracker.undo_tableau_c_xyz", w);
+    check_undo_tableau::<L>(data, "C_XYZ", &[("I", "I"), ("X", "Z"), ("Y", "X"), ("Z", "Y")]);
+    t.start_at_width("SparseUnsignedRevFrameTracker.undo_tableau_cx", w);
+    check_undo_tableau::<L>(data, "CX", &[("II", "II"), ("IZ", "ZZ"), ("ZI", "ZI"), ("XI", "XX"), ("IX", "IX"), ("YY", "XZ")]);
+    t.start_at_width("SparseUnsignedRevFrameTracker.fuzz_all_unitary_gates_vs_tableau", w);
+    fuzz_all_unitary_gates_vs_tableau::<L>(data);
+}
+
+fn runs_on_general_circuit(data: &GateDataMap) {
+    let circuit = Circuit::from_text(data, ALL_OPERATIONS).unwrap();
+    let mut s = Tracker::new(
+        circuit.count_qubits(),
+        circuit.count_measurements(data),
+        circuit.count_detectors(data),
+        false,
+    );
+    s.undo_circuit(&circuit).unwrap();
+    assert_eq!(s.num_measurements_in_past, 0);
+    assert_eq!(s.num_detectors_in_past, 0);
+}
+
+/// The cases against tableaus and the general circuit.
+pub fn run_against_tableaus(t: &mut Runner) {
+    let data = GateDataMap::new();
+    against_tableaus::<1>(t, &data);
+    against_tableaus::<2>(t, &data);
+    against_tableaus::<4>(t, &data);
+    t.start("SparseUnsignedRevFrameTracker.runs_on_general_circuit");
+    runs_on_general_circuit(&data);
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("SparseUnsignedRevFrameTracker.RX");
+    reset_rx();
+    t.start("SparseUnsignedRevFrameTracker.RY");
+    reset_ry();
+    t.start("SparseUnsignedRevFrameTracker.RZ");
+    reset_rz();
+    t.start("SparseUnsignedRevFrameTracker.MX");
+    measure_mx();
+    t.start("SparseUnsignedRevFrameTracker.MY");
+    measure_my();
+    t.start("SparseUnsignedRevFrameTracker.MZ");
+    measure_mz();
+    t.start("SparseUnsignedRevFrameTracker.MRX");
+    measure_mrx();
+    t.start("SparseUnsignedRevFrameTracker.MRY");
+    measure_mry();
+    t.start("SparseUnsignedRevFrameTracker.MRZ");
+    measure_mrz();
+    t.start("SparseUnsignedRevFrameTracker.feedback_into_measurement");
+    feedback_into_measurement();
+    t.start("SparseUnsignedRevFrameTracker.undo_circuit_feedback");
+    undo_circuit_feedback();
+    t.start("SparseUnsignedRevFrameTracker.equal_shifted");
+    equal_shifted();
+    t.start("SparseUnsignedRevFrameTracker.undo_circuit_loop_big_period");
+    undo_circuit_loop_big_period();
+    t.start("SparseUnsignedRevFrameTracker.mpad");
+    mpad();
+    t.start("SparseUnsignedRevFrameTracker.mxx_myy_mzz");
+    pair_measurements_of("M");
+    t.start("SparseUnsignedRevFrameTracker.tracks_anticommutation");
+    tracks_anticommutation();
+    t.start("SparseUnsignedRevFrameTracker.MZZ");
+    mzz_chain();
+    t.start("SparseUnsignedRevFrameTracker.fail_anticommute");
+    fail_anticommute();
+    t.start("SparseUnsignedRevFrameTracker.OBS_INCLUDE_PAULIS");
+    obs_include_paulis();
+}
+
+/// Stim's `TEST_EACH_WORD_SIZE_W` names.
+pub fn run_ported(t: &mut Runner) {
+    // The tracker has no width, so the one test stands for each of Stim's three.
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.RX", w);
+        reset_rx();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.RY", w);
+        reset_ry();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.RZ", w);
+        reset_rz();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.MX", w);
+        measure_mx();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.MY", w);
+        measure_my();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.MZ", w);
+        measure_mz();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.MRX", w);
+        measure_mrx();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.MRY", w);
+        measure_mry();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.MRZ", w);
+        measure_mrz();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.feedback_into_measurement", w);
+        feedback_into_measurement();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.mpad", w);
+        mpad();
+    }
+    for w in [64, 128, 256] {
+        t.start_at_width("SparseUnsignedRevFrameTracker.feedback_from_measurement", w);
+        feedback_from_measurement();
+        for (name, gate) in [("mxx", "MXX"), ("myy", "MYY"), ("mzz", "MZZ")] {
+            t.start_at_width(&format!("SparseUnsignedRevFrameTracker.{name}"), w);
+            pair_measurements_of(gate);
+        }
+    }
+}

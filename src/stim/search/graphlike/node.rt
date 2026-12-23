@@ -1,0 +1,34 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/graphlike/node.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/graphlike/node.{h,cc}`.
+
+use crate::search::graphlike::edge::Edge;
+
+pub const NO_NODE_INDEX: u64 = u64::MAX;
+
+#[derive(Clone)]
+pub struct Node {
+    pub edges: Vec<Edge>,
+}
+
+impl Node {
+    pub fn equals(&self, other: &Node) -> bool {
+        if self.edges.len() != other.edges.len() {
+            return false;
+        }
+        for k in 0..self.edges.len() {
+            if !self.edges[k].equals(&other.edges[k]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::new();
+        for e in self.edges.iter() {
+            out.push_str(&format!("    {}\n", e.str()));
+        }
+        out
+    }
+}

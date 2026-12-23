@@ -1,0 +1,70 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod Writer ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, [], bit_and, eqb, inl, inr, not, pos, refl, ℕ, ◌++◌, ◌+◌, ◌/◌, ◌^◌, ◌≡◌, ◌∷◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.speedups.crate.needs as needs
+from Rattle.speedups.specs use wrote_bit, wrote_bits
+from std.List use append-nil
+from Prim.Native.Nat use suc
+from std.Path use ap, sym, ◌∙◌
+
+pub writer-push_number-returns {𝓁} : needs.writer-push_number-returns-goal {𝓁}
+writer-push_number-returns it =
+  let shown = (it.format!display.ensures.value refl it.format!new.ensures.value.0).2 it.format!new.ensures.value.1 in
+  equal_appends it.extend_from_slice.ensures.value
+  ∙ ap (λ text. it.args.out.old ++ text) (grind only (shown, append-nil, it.as_bytes.ensures.same, it.format!format.ensures.value,
+    it.format!new.ensures.value.2))
+
+pub writer-impl-MeasureRecordWriter-write_bit-returns {𝓁} :
+    needs.writer-impl-MeasureRecordWriter-write_bit-returns-goal {𝓁}
+writer-impl-MeasureRecordWriter-write_bit-returns known =
+  elim known.match-format.branch [
+  | inl way ↦ grind only (known.end-self, way, append-nil)
+  | inr (inl way) ↦ grind only (known.end-self, way, append-nil)
+  | inr (inr (inl way)) ↦ grind only (known.end-self, way, append-nil)
+  | inr (inr (inr (inl way))) ↦ grind only (known.end-self, way, append-nil)
+  | inr (inr (inr (inr way))) ↦ grind only (known.end-self, way, append-nil, equal_appends)
+  ]
+
+pub writer-impl-MeasureRecordWriter-write_end-returns {𝓁} :
+    needs.writer-impl-MeasureRecordWriter-write_end-returns-goal {𝓁}
+writer-impl-MeasureRecordWriter-write_end-returns known =
+  elim known.match-format.branch [
+  | inl way ↦ grind only (known.end-self, way, append-nil)
+  | inr (inl way) ↦ grind only (known.end-self, way, append-nil)
+  | inr (inr (inl way)) ↦ grind only (known.end-self, way, append-nil)
+  | inr (inr (inr (inl way))) ↦ grind only (known.end-self, way, append-nil)
+  | inr (inr (inr (inr way))) ↦ grind only (known.end-self, way, append-nil, equal_appends)
+  ]
+
+pub writer-impl-MeasureRecordWriter-write_byte-loop-k-preserved {𝓁} :
+    needs.writer-impl-MeasureRecordWriter-write_byte-loop-k-preserved-goal {𝓁}
+writer-impl-MeasureRecordWriter-write_byte-loop-k-preserved known =
+  let (n, at, same) = known.loop-k.invariant in
+  ( suc n
+  , grind only (at, auto, known.loop-k-test.is)
+  , known.write_bit.ensures.value
+    ∙ grind only (same, at, auto, known.loop-k-test.is)
+  )
+
+pub writer-impl-MeasureRecordWriter-write_byte-returns {𝓁} :
+    needs.writer-impl-MeasureRecordWriter-write_byte-returns-goal {𝓁}
+writer-impl-MeasureRecordWriter-write_byte-returns known =
+  known.end-self ∙ elim known.after-match-format.branch [
+  | inl way ↦ grind only (way, append-nil)
+  | inr (inl way) ↦ grind only (way, append-nil)
+  | inr (inr (inl way)) ↦ grind only (way, append-nil)
+  | inr (inr (inr way)) ↦ 
+      let (n, at, same) = way.loop-k.invariant in
+      let whole : n ≡ 8 = grind only (at, auto, way.loop-k-test.is, way.loop-k.is-between) in
+      way.self-is ∙ same ∙ ap (λ n. wrote_bits known.args.self.old known.args.byte n) whole
+      ∙ elim way.match-format.branch [
+        | inl other ↦ grind only other
+        | inr (inl other) ↦ grind only other
+        | inr (inr (inl other)) ↦ grind only other
+        | inr (inr (inr other)) ↦ grind only other
+        ]
+  ]

@@ -1,0 +1,215 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_bits.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use std::simd::{LaneCount, SupportedLaneCount};
+use crate::mem::bit_ref::BitRef;
+use crate::mem::simd_bits_range_ref as range;
+use crate::mem::simd_word::{self, min_bits_to_num_bits_padded, min_bits_to_num_simd_words, SimdWord};
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// `simd_bits<W>`: an owned, word aligned, zero padded bit string.
+#[derive(Clone, Debug)]
+pub struct SimdBits<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub words: Vec<SimdWord<L>>,
+}
+
+impl<const L: usize> SimdBits<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(min_bits: usize) -> SimdBits<L> {
+        SimdBits { words: vec![simd_word::zero(); min_bits_to_num_simd_words::<L>(min_bits)] }
+    }
+
+    pub fn from_range(other: &[SimdWord<L>]) -> SimdBits<L> {
+        SimdBits { words: other.to_vec() }
+    }
+
+    pub fn random(min_bits: usize, rng: &mut Mt19937_64) -> SimdBits<L> {
+        let mut result = SimdBits::new(min_bits);
+        result.randomize(min_bits, rng);
+        result
+    }
+
+    pub fn num_simd_words(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn num_bits_padded(&self) -> usize {
+        self.words.len() * 64 * L
+    }
+
+    pub fn num_u64_padded(&self) -> usize {
+        self.words.len() * L
+    }
+
+    pub fn num_u8_padded(&self) -> usize {
+        self.words.len() * 8 * L
+    }
+
+    #[inline]
+    pub fn get(&self, k: usize) -> bool {
+        range::get(&self.words, k)
+    }
+
+    #[inline]
+    pub fn set(&mut self, k: usize, value: bool) {
+        range::set(&mut self.words, k, value)
+    }
+
+    /// `operator[]` for writing.
+    pub fn bit(&mut self, k: usize) -> BitRef<'_> {
+        BitRef { word: &mut self.words[k / (64 * L)][(k / 64) % L], bit_index: (k & 63) as u32 }
+    }
+
+    pub fn u64_at(&self, w: usize) -> u64 {
+        range::get_u64(&self.words, w)
+    }
+
+    pub fn set_u64(&mut self, w: usize, v: u64) {
+        range::set_u64(&mut self.words, w, v)
+    }
+
+    pub fn word_range_ref(&self, word_offset: usize, sub_num_simd_words: usize) -> &[SimdWord<L>] {
+        &self.words[word_offset..word_offset + sub_num_simd_words]
+    }
+
+    pub fn word_range_mut(&mut self, word_offset: usize, sub_num_simd_words: usize) -> &mut [SimdWord<L>] {
+        &mut self.words[word_offset..word_offset + sub_num_simd_words]
+    }
+
+    pub fn prefix_ref(&mut self, unpadded_bit_length: usize) -> &mut [SimdWord<L>] {
+        &mut self.words[..min_bits_to_num_simd_words::<L>(unpadded_bit_length)]
+    }
+
+    pub fn xor_assign(&mut self, other: &[SimdWord<L>]) {
+        range::xor_assign(&mut self.words, other)
+    }
+
+    pub fn and_assign(&mut self, other: &[SimdWord<L>]) {
+        range::and_assign(&mut self.words, other)
+    }
+
+    pub fn or_assign(&mut self, other: &[SimdWord<L>]) {
+        range::or_assign(&mut self.words, other)
+    }
+
+    pub fn add_assign(&mut self, other: &[SimdWord<L>]) {
+        range::add_assign(&mut self.words, other)
+    }
+
+    pub fn sub_assign(&mut self, other: &[SimdWord<L>]) {
+        range::sub_assign(&mut self.words, other)
+    }
+
+    pub fn shr_assign(&mut self, offset: u32) {
+        range::shr_assign(&mut self.words, offset)
+    }
+
+    pub fn shl_assign(&mut self, offset: u32) {
+        range::shl_assign(&mut self.words, offset)
+    }
+
+    pub fn swap_with(&mut self, other: &mut [SimdWord<L>]) {
+        range::swap_with(&mut self.words, other)
+    }
+
+    pub fn equals(&self, other: &[SimdWord<L>]) -> bool {
+        range::equals(&self.words, other)
+    }
+
+    pub fn less_than(&self, other: &[SimdWord<L>]) -> bool {
+        if self.words.len() != other.len() {
+            return self.words.len() < other.len();
+        }
+        for k in 0..self.words.len() {
+            if self.words[k].to_array() != other[k].to_array() {
+                return simd_word::less_than(self.words[k], other[k]);
+            }
+        }
+        false
+    }
+
+    pub fn not_zero(&self) -> bool {
+        range::not_zero(&self.words)
+    }
+
+    pub fn invert_bits(&mut self) {
+        range::invert_bits(&mut self.words)
+    }
+
+    pub fn clear(&mut self) {
+        range::clear(&mut self.words)
+    }
+
+    pub fn randomize(&mut self, num_bits: usize, rng: &mut Mt19937_64) {
+        range::randomize(&mut self.words, num_bits, rng)
+    }
+
+    pub fn truncated_overwrite_from(&mut self, other: &[SimdWord<L>], num_bits: usize) {
+        range::truncated_overwrite_from(&mut self.words, other, num_bits)
+    }
+
+    pub fn clear_bits_past(&mut self, num_kept_bits: usize) {
+        range::clear_bits_past(&mut self.words, num_kept_bits)
+    }
+
+    pub fn popcnt(&self) -> usize {
+        range::popcnt(&self.words)
+    }
+
+    pub fn countr_zero(&self) -> usize {
+        range::countr_zero(&self.words)
+    }
+
+    pub fn intersects(&self, other: &[SimdWord<L>]) -> bool {
+        range::intersects(&self.words, other)
+    }
+
+    pub fn is_subset_of_or_equal_to(&self, other: &[SimdWord<L>]) -> bool {
+        range::is_subset_of_or_equal_to(&self.words, other)
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        range::as_u64(&self.words)
+    }
+
+    pub fn to_string(&self) -> String {
+        range::to_string(&self.words)
+    }
+
+    pub fn destructive_resize(&mut self, new_min_bits: usize) {
+        if min_bits_to_num_bits_padded::<L>(new_min_bits) == self.num_bits_padded() {
+            return;
+        }
+        *self = SimdBits::new(new_min_bits);
+    }
+
+    pub fn preserving_resize(&mut self, new_min_bits: usize) {
+        if min_bits_to_num_bits_padded::<L>(new_min_bits) == self.num_bits_padded() {
+            return;
+        }
+        self.words.resize(min_bits_to_num_simd_words::<L>(new_min_bits), simd_word::zero());
+    }
+
+    /// `operator^`, `operator|` and `operator&`.
+    pub fn xor(&self, other: &[SimdWord<L>]) -> SimdBits<L> {
+        let mut result = self.clone();
+        result.xor_assign(other);
+        result
+    }
+
+    pub fn or(&self, other: &[SimdWord<L>]) -> SimdBits<L> {
+        let mut result = self.clone();
+        result.or_assign(other);
+        result
+    }
+
+    pub fn and(&self, other: &[SimdWord<L>]) -> SimdBits<L> {
+        let mut result = self.clone();
+        result.and_assign(other);
+        result
+    }
+}

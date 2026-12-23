@@ -1,0 +1,160 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod PrintedBytes ⦃this_target : ThisTarget⦄ where
+
+-- `write_table_data` after its speedup writes the shots in `b8`.
+
+from RattleGenerated.Prelude use
+    List, [], bit_and, cond, eqb, inl, inr, length, min, refl, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+from Rattle.std.contracts use string-String-read-Hidden
+use Rattle.speedups.crate.needs as needs
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.speedups.crate.proofs.Bytes use bytes_put, each, last_put, shot_put, shots_put, shots_put_is, the, word_put
+from Rattle.speedups.crate.proofs.Facts use one_more, skipped, taken
+from Rattle.speedups.crate.proofs.Flipping use Flipping, all_shots
+from Rattle.speedups.crate.proofs.Printing use Single, all_printed, bit_inside, short_row, single_result
+from Rattle.speedups.crate.proofs.Transposed use each_wide
+from Rattle.speedups.specs use
+    Width, byte_of, first_prefix, fresh, lane, lanes_for, row, shots_written, split_at
+from Rattle.speedups.types use FormatB8
+from native.Bits use bit_and-two-pow-sub-one
+from native.Nat use mod-eq_of_lt, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The last byte's bits past the results are zeros.
+masked : (x r : ℕ) → r < 8 → bit_and x (1 * 2 ^ r % 2 ^ 8 - 1) ≡ x % 2 ^ r
+masked x r below =
+  ap (λ n. bit_and x (n - 1)) (each (λ r. 1 * 2 ^ r % 2 ^ 8 ≡ 2 ^ r) refl refl refl refl refl refl refl refl r below)
+  ∙ bit_and-two-pow-sub-one r x
+
+word_inside : (L k size : ℕ) → Width L → k / L < size → (k + 1) * 64 ≤ size * (64 * L)
+word_inside L k size width inside =
+  let lane_is : (k * 64 + 63) / 64 ≡ k = omega in
+  bit_inside L (k * 64 + 63) size ((k + 1) * 64) width (subst (λ n. n / L < size) (sym lane_is) inside) omega
+
+split_within : (rows first second transition : ℕ) → split_at rows first second transition ≤ rows
+split_within rows first second transition = grind
+
+pub new-write_table_data-loop-k-preserved {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → needs.new-write_table_data-loop-k-preserved-goal {𝓁}
+new-write_table_data-loop-k-preserved generics known width =
+  let f : ℕ → ℕ = lane generics.L known.row-row.result.now in
+  let out = known.loop-shot-then-matches.out in
+  let next : (known.loop-k.k + 1) % address_space known.target ≡ known.loop-k.k + 1 =
+    mod-eq_of_lt (omega only (known.loop-k-test.is, known.whole.range)) in
+  ( equal_appends known.extend_from_slice-then-matches.ensures.value
+    ∙ (λ t. (known.loop-k.invariant width).0 t
+        ++ (known.to_le_bytes-then-matches.ensures.value ∙ ap (little_endian 8) known.get_u64.ensures.value) t)
+    ∙ word_put f known.loop-k.k out
+    ∙ ap (λ n. bytes_put f (n * 8) out) (sym next)
+  , subst (λ n. n * 64 ≤ length known.row-row.result.now * (64 * generics.L)) (sym next)
+      (word_inside generics.L known.loop-k.k (length known.row-row.result.now) width known.get_u64.ensures.inside)
+  )
+
+pub new-write_table_data-loop-shot-then-matches-preserved {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → needs.new-write_table_data-loop-shot-then-matches-preserved-goal {𝓁}
+new-write_table_data-loop-shot-then-matches-preserved generics known width =
+  let next : (known.loop-shot-then-matches.shot + 1) % address_space known.target ≡ known.loop-shot-then-matches.shot + 1 =
+    mod-eq_of_lt (omega only (known.loop-shot-then-matches-test.is, known.ranges.num_shots)) in
+  let bytes : known.loop-j.out ≡ bytes_put f (N / 2 ^ 3) before =
+    (known.loop-j.invariant width).0 before ((known.loop-k.invariant width).0 ∙ ap (λ n. bytes_put f n before) (sym at))
+    ∙ ap (λ n. bytes_put f n before) j_is in
+  let size : length known.row-row.result.now ≤ known.loop-shot.result.num_simd_words_minor =
+    omega only (ap length known.row-row.ensures.row, short_row known.loop-shot.result known.loop-shot-then-matches.shot) in
+  let wide : length known.row-row.result.now * (64 * generics.L)
+      ≤ known.loop-shot.result.num_simd_words_minor * (64 * generics.L) = mul-le-mul_right (64 * generics.L) size in
+  ( end.0 ∙ ap (last_put f N) bytes
+    ∙ (λ t. shot_put N (lane generics.L (known.row-row.ensures.row t)) ((known.loop-shot-then-matches.invariant width).0 t))
+    ∙ sym (one_more (λ s. shot_put N (rows s)) known.loop-shot-then-matches.shot known.borrow-reserve.new)
+    ∙ ap (λ n. shots_put N rows n known.borrow-reserve.new) (sym next)
+  , λ _. omega only (wide, end.1)
+  )
+  where
+    N : ℕ
+    N = known.args.num_measurements
+    f : ℕ → ℕ
+    f = lane generics.L known.row-row.result.now
+    rows : ℕ → ℕ → ℕ
+    rows s = lane generics.L (row known.loop-shot.result s)
+    before : List ℕ
+    before = known.loop-shot-then-matches.out
+    k_is : known.loop-k.k ≡ known.whole.result
+    k_is = omega only (known.loop-k.is-between, known.loop-k-test.is)
+    at : known.whole.result * 2 ^ 3 % address_space known.target ≡ known.loop-k.k * 8
+    at =
+      mod-eq_of_lt (omega only (known.whole.is, known.bytes.is, known.ranges.num_measurements)) ∙ omega only k_is
+    j_is : known.loop-j.j ≡ N / 2 ^ 3
+    j_is = grind only (known.loop-j.is-between, known.loop-j-test.is, known.bytes.is, known.whole.is, at, k_is)
+    last_is : known.last.result ≡ N % 8
+    last_is = known.last.is ∙ bit_and-two-pow-sub-one 3 N
+    end : (known.if-last-ne0.out ≡ last_put f N known.loop-j.out) × (N ≤ length known.row-row.result.now * (64 * generics.L))
+    end = elim known.if-last-ne0.branch [
+      | inl way ↦
+          let some : N % 8 ≢ 0 = λ none. way.if-last-ne0.is (last_is ∙ none) in
+          ( way.out-is ∙ way.push-then-last-ne0.ensures.value
+            ∙ ap (λ b. known.loop-j.out ++ [ b ])
+                (masked (way.get_u64-then-last-ne0.result / 2 ^ (bit_and known.bytes.result 7 * 8) % 2 ^ 8) known.last.result way.shl.passed
+                ∙ (λ t. way.get_u64-then-last-ne0.ensures.value t / 2 ^ (bit_and known.bytes.result 7 * 8) % 2 ^ 8 % 2 ^ last_is t)
+                ∙ ap (λ j. byte_of f j % 2 ^ (N % 8)) known.bytes.is)
+            ∙ sym (skipped (N % 8) known.loop-j.out (known.loop-j.out ++ [ byte_of f (N / 2 ^ 3) % 2 ^ (N % 8) ]) some)
+          , bit_inside generics.L (N - 1) (length known.row-row.result.now) N width
+              (subst (λ n. n / generics.L < length known.row-row.result.now)
+                (the (known.bytes.result / 2 ^ 3 ≡ (N - 1) / 64) (omega only (known.bytes.is, some)))
+                way.get_u64-then-last-ne0.ensures.inside)
+              (omega only some)
+          )
+      | inr way ↦
+          let none : N % 8 ≡ 0 = sym last_is ∙ way.if-last-ne0.is in
+          let reached = (known.loop-j.invariant width).2 (omega only (at, (known.loop-k.invariant width).1)) in
+          ( way.out-is ∙ sym (taken (N % 8) known.loop-j.out (known.loop-j.out ++ [ byte_of f (N / 2 ^ 3) % 2 ^ (N % 8) ]) none)
+          , omega only (none, j_is, reached)
+          )
+      ]
+
+pub new-write_table_data-returns-then-matches-2 {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → needs.new-write_table_data-returns-then-matches-2-goal {𝓁}
+new-write_table_data-returns-then-matches-2 generics known width =
+  ( single_result known.args.num_shots single
+  , all_printed generics.L (lanes_for generics.L known.args.table.now.num_simd_words_major N)
+      known.args.num_shots known.loop-shot-then-matches.shot N split first
+      known.args.dets_prefix_1 known.args.dets_prefix_2 known.args.dets_prefix_transition width
+      known.args.reference_sample.now known.args.table.now known.loop-shot.result known.args.format
+      (shots_written N split first known.args.dets_prefix_2 rows known.loop-shot-then-matches.shot (fresh FormatB8))
+      (fresh FormatB8) known.args.out.old known.args.out.new
+      (all_shots generics.L (lanes_for generics.L known.args.table.now.num_simd_words_major N)
+      _ known.args.num_shots width known.args.reference_sample.now known.args.table.now
+      known.transposed_of_first_rows-result.result known.loop-shot.result
+      (known.transposed_of_first_rows-result.ensures.value width)
+      (subst (λ count. Flipping known.args.reference_sample.now count known.transposed_of_first_rows-result.result
+          known.loop-shot.result) (omega only (known.loop-shot.is-between, known.loop-shot-test.is)) known.loop-shot.invariant)
+      (each_wide _ known.transposed_of_first_rows-result.range-data-words-facts.1)
+      (each_wide _ known.ranges.reference_sample-words-facts.1)
+      omega omega)
+      (λ _ low inside. omega only (low, inside))
+      single (ap fresh (sym b8))
+      (omega only (known.loop-shot-then-matches.is-between, known.loop-shot-then-matches-test.is))
+      refl refl within refl (known.loop-shot-then-matches.invariant width).1
+      (known.end-out ∙ (known.loop-shot-then-matches.invariant width).0
+        ∙ ap (shots_put N rows known.loop-shot-then-matches.shot) known.reserve.ensures.keeps
+        ∙ shots_put_is N split first known.args.dets_prefix_2 rows known.loop-shot-then-matches.shot known.args.out.old within)
+  )
+  where
+    N : ℕ
+    N = known.args.num_measurements
+    split : ℕ
+    split = split_at N known.args.dets_prefix_1 known.args.dets_prefix_2 known.args.dets_prefix_transition
+    first : ℕ
+    first = first_prefix known.args.dets_prefix_1 known.args.dets_prefix_2 known.args.dets_prefix_transition
+    within : split ≤ N
+    within = split_within N known.args.dets_prefix_1 known.args.dets_prefix_2 known.args.dets_prefix_transition
+    rows : ℕ → ℕ → ℕ
+    rows s = lane generics.L (row known.loop-shot.result s)
+    b8 : known.args.format ≡ FormatB8
+    b8 = elim known.matches!match-format-2.branch [
+      | inl way ↦ way.matches!in-FormatB8.is
+      | inr way ↦ absurd (grind only (way.value-is, known.if-matches-2.is))
+      ]
+    single : Single known.args.format
+    single = inr (inl b8)

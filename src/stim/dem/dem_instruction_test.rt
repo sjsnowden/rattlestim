@@ -1,0 +1,126 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/dem/dem_instruction.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! `dem_instruction.test.cc`, with the `dem_target` and `dem_instruction` cases of
+//! `detector_error_model.test.cc`.
+
+use crate::dem::dem_instruction::{DemInstruction, DemInstructionType, DemTarget};
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::util_bot::test_util::Runner;
+
+fn det(k: u64) -> DemTarget {
+    DemTarget::relative_detector_id(k)
+}
+
+fn obs(k: u64) -> DemTarget {
+    DemTarget::observable_id(k)
+}
+
+fn from_text() {
+    assert_eq!(DemTarget::from_text("D5"), Ok(det(5)));
+    assert_eq!(DemTarget::from_text("D0"), Ok(det(0)));
+    assert_eq!(DemTarget::from_text("D4611686018427387903"), Ok(det(4611686018427387903)));
+    assert_eq!(DemTarget::from_text("L5"), Ok(obs(5)));
+    assert_eq!(DemTarget::from_text("L0"), Ok(obs(0)));
+    assert_eq!(DemTarget::from_text("L4294967295"), Ok(obs(4294967295)));
+    for text in [
+        "D4611686018427387904", "L4294967296", "L-1", "D-1", "Da", "Da ", " Da", "X", "", "1", "-1", "0", "'", " ",
+    ] {
+        assert!(DemTarget::from_text(text).is_err(), "accepted {text:?}");
+    }
+}
+
+fn groups(text: &str) -> Vec<Vec<DemTarget>> {
+    let model = DetectorErrorModel::from_text(text).unwrap();
+    let mut results = Vec::new();
+    model.instructions[0].view().for_separated_targets(|group| results.push(group.to_vec()));
+    results
+}
+
+fn for_separated_targets() {
+    assert_eq!(
+        groups("error(0.1) D0 ^ D2 L0 ^ D1 D2 D3"),
+        vec![vec![det(0)], vec![det(2), obs(0)], vec![det(1), det(2), det(3)]]
+    );
+    assert_eq!(groups("error(0.1) D0"), vec![vec![det(0)]]);
+    assert_eq!(groups("error(0.1)"), vec![Vec::new()]);
+}
+
+fn target_general() {
+    let d = det(3);
+    assert!(d == det(3));
+    assert!(d != det(4));
+    assert!(d != obs(5));
+    assert!(d != DemTarget::separator());
+    let d3 = det(72);
+    let s = DemTarget::separator();
+    let o = obs(3);
+    assert_eq!(d.text(), "D3");
+    assert_eq!(d3.text(), "D72");
+    assert_eq!(o.text(), "L3");
+    assert_eq!(s.text(), "^");
+    assert!(!o.is_separator() && !d3.is_separator() && s.is_separator());
+    assert!(o.is_observable_id() && !d3.is_observable_id() && !s.is_observable_id());
+    assert!(!o.is_relative_detector_id() && d3.is_relative_detector_id() && !s.is_relative_detector_id());
+}
+
+fn instruction_general() {
+    let mut d1 = vec![obs(4), det(3)];
+    let d2 = vec![obs(4)];
+    let p125 = [0.125];
+    let p25 = [0.25];
+    let p126 = [0.126];
+    let err = DemInstructionType::DemError;
+    let i1 = DemInstruction::new(err, &p125, &d1, "");
+    let i2 = DemInstruction::new(err, &p125, &d2, "");
+    assert!(i1.equals(&DemInstruction::new(err, &p125, &d1, "")));
+    assert!(!i2.equals(&i1));
+    assert!(!i1.equals(&DemInstruction::new(err, &p25, &d1, "")));
+    let empty: [DemTarget; 0] = [];
+    let a = DemInstruction::new(DemInstructionType::DemDetector, &[], &empty, "");
+    assert!(!a.equals(&DemInstruction::new(DemInstructionType::DemLogicalObservable, &[], &empty, "")));
+    assert!(i1.approx_equals(&DemInstruction::new(err, &p125, &d1, ""), 0.0));
+    assert!(!i1.approx_equals(&DemInstruction::new(err, &p126, &d1, ""), 0.0));
+    assert!(i1.approx_equals(&DemInstruction::new(err, &p126, &d1, ""), 0.01));
+    assert!(!i1.approx_equals(&DemInstruction::new(err, &p125, &d2, ""), 9999.0));
+    assert_eq!(i1.text(), "error(0.125) L4 D3");
+    assert_eq!(i2.text(), "error(0.125) L4");
+    d1.push(DemTarget::separator());
+    d1.push(obs(11));
+    assert_eq!(DemInstruction::new(err, &p25, &d1, "").text(), "error(0.25) L4 D3 ^ L11");
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("dem_instruction.from_text");
+    from_text();
+    t.start("dem_instruction.for_separated_targets");
+    for_separated_targets();
+    t.start("dem_target.general");
+    target_general();
+    t.start("dem_instruction.general");
+    instruction_general();
+}
+
+/// Stim's `from_str` of `DemTarget`, under its name; ours is `from_text`.
+fn from_str() {
+    let good: [(&str, DemTarget); 6] = [
+        ("D5", DemTarget::relative_detector_id(5)),
+        ("D0", DemTarget::relative_detector_id(0)),
+        ("D4611686018427387903", DemTarget::relative_detector_id(4611686018427387903)),
+        ("L5", DemTarget::observable_id(5)),
+        ("L0", DemTarget::observable_id(0)),
+        ("L4294967295", DemTarget::observable_id(4294967295)),
+    ];
+    for (text, want) in good {
+        assert!(DemTarget::from_text(text).unwrap() == want, "{text}");
+    }
+    for text in [
+        "D4611686018427387904", "L4294967296", "L-1", "L-1", "D-1", "Da", "Da ", " Da", "X", "", "1", "-1", "0", "'", " ",
+    ] {
+        assert!(DemTarget::from_text(text).is_err(), "{text}");
+    }
+}
+
+pub fn run_stim(t: &mut Runner) {
+    t.start("dem_instruction.from_str");
+    from_str();
+}

@@ -1,0 +1,145 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Ours: tests of what has no counterpart among Stim's tests and that Stim's Python does not reach, so that row 7 of
+//! `check_cli.sh` can't. The expected texts follow Stim's `operator<<`.
+
+#![dialect(Rust)]
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_target::GateTarget;
+use crate::dem::dem_instruction::DemTarget;
+use crate::gates::gate_type::{GATE_IS_SINGLE_QUBIT_GATE, GATE_IS_UNITARY};
+use crate::gates::gates::GateDataMap;
+use crate::io::measure_record::MeasureRecord;
+use crate::io::measure_record_reader::Input;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::circuit::circuit_instruction::CircuitStats;
+use crate::simulators::frame_simulator::FrameSimulator;
+use crate::simulators::graph_simulator::GraphSimulator;
+use crate::simulators::sparse_rev_frame_tracker::SparseUnsignedRevFrameTracker;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::stabilizers::clifford_string::single_qubit_tableau_to_gate_type;
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::test_util::Runner;
+use crate::stabilizers::flow::Flow;
+use crate::util_top::circuit_flow_generators::solve_for_flow_measurements;
+
+fn write_succinct(_data: &GateDataMap) {
+    let cases = [
+        (GateTarget::qubit(5, false), "5"),
+        (GateTarget::qubit(5, true), "!5"),
+        (GateTarget::x(0, false), "X0"),
+        (GateTarget::y(7, true), "!Y7"),
+        (GateTarget::z(16777215, false), "Z16777215"),
+        (GateTarget::rec(-3), "rec[-3]"),
+        (GateTarget::sweep_bit(2), "sweep[2]"),
+        (GateTarget::combiner(), "*"),
+    ];
+    for (target, want) in cases {
+        let mut out = String::from("> ");
+        target.write_succinct(&mut out);
+        assert_eq!(out, format!("> {want}"));
+    }
+}
+
+fn graph_simulator_str(data: &GateDataMap) {
+    let mut sim = GraphSimulator::new(data, 3);
+    sim.do_circuit(&Circuit::from_text(data, "H 0 1\nCZ 0 1\nX 2\nS 0").unwrap()).unwrap();
+    let want = format!(
+        "stim::GraphSimulator{{\n    .num_qubits=3,\n    .paulis={},\n    .x2outs={},\n    .z2outs={},\n    \
+         .adj=stim::simd_bit_table<64>::from_text(R\"TAB(\n.1.\n1..\n...\n)TAB\"),\n}}",
+        sim.paulis.str(),
+        sim.x2outs.str(),
+        sim.z2outs.str()
+    );
+    assert_eq!(sim.str(), want);
+}
+
+fn tracker_str_and_sensitivity(data: &GateDataMap) {
+    let mut tracker = SparseUnsignedRevFrameTracker::new(2, 2, 1, true);
+    tracker.undo_circuit(&Circuit::from_text(data, "H 0\nCX 0 1\nM 0 1\nDETECTOR rec[-1] rec[-2]").unwrap()).unwrap();
+    let detector = DemTarget::relative_detector_id(0);
+    // Z0 Z1 before the measurements, so X0 X1 before the CNOT is just X... Z0 Z1 -> Z1 -> Z1 after H.
+    let p = tracker.current_error_sensitivity_for::<4>(detector);
+    assert_eq!(p.str(), "+_Z");
+    assert_eq!(tracker.current_error_sensitivity_for::<4>(DemTarget::observable_id(3)).str(), "+__");
+    let text = tracker.str();
+    assert!(text.starts_with("SparseUnsignedRevFrameTracker {\n    num_measurements_in_past=0\n    num_detectors_in_past=0\n"));
+    assert!(text.contains("    xs[0]=SparseXorVec{}\n"));
+    assert!(text.contains("    zs[1]=SparseXorVec{D0}\n"), "{}", text);
+    assert!(text.ends_with('}'));
+}
+
+fn random_broadcast(data: &GateDataMap) {
+    let stats = CircuitStats { num_qubits: 1, ..CircuitStats::default() };
+    let mut sim: FrameSimulator<'_, 4> = FrameSimulator::new(data, stats, 1100, Mt19937_64::new(5));
+    sim.guarantee_anticommutation_via_frame_randomization = false;
+    let mut mask = SimdBitTable::<4>::new(3, 1100);
+    for s in 0..1100 {
+        mask.set(2, s, true);
+    }
+    assert!(sim.broadcast_pauli_errors(4, &mask, 3, 0.5).is_err());
+    assert!(sim.broadcast_pauli_errors(1, &mask, 3, 1.5).is_err());
+    sim.broadcast_pauli_errors(1, &mask, 3, 0.25).unwrap();
+    // The mask's qubits are past the simulator's one, so it grows.
+    let hits = (0..1100).filter(|&s| sim.get_frame(s).xs.get(2)).count();
+    assert!(hits > 200 && hits < 350, "{}", hits);
+    assert!((0..1100).all(|s| !sim.get_frame(s).xs.get(0) && !sim.get_frame(s).zs.get(2)));
+}
+
+fn gates_of_single_qubit_tableaus(data: &GateDataMap) {
+    let mut seen = 0;
+    for gate in data.items.iter() {
+        if gate.flags & GATE_IS_UNITARY == 0 || gate.flags & GATE_IS_SINGLE_QUBIT_GATE == 0 {
+            continue;
+        }
+        seen += 1;
+        let tableau = gate.tableau::<4>().unwrap();
+        assert!(single_qubit_tableau_to_gate_type(&tableau) == gate.id, "{}", gate.name);
+    }
+    assert!(seen >= 24);
+}
+
+fn records(data: &GateDataMap) {
+    let mut record = MeasureRecord::new(usize::MAX);
+    record.record_results(&[true, false, true]);
+    assert_eq!(record.storage, vec![true, false, true]);
+    assert_eq!(record.unwritten, 3);
+    let mut source = Input::from_text("abc");
+    assert_eq!(source.getc(), Some(b'a'));
+    assert_eq!(source.read_all(), b"bc");
+    assert_eq!(source.read_all(), b"");
+
+    let mut sim: TableauSimulator<4> = TableauSimulator::new(data, Mt19937_64::new(1), 1, 0);
+    let circuit = Circuit::from_text(data, "X 3\nM 3").unwrap();
+    for op in circuit.operations.iter() {
+        sim.do_operation_ensure_size(op.view()).unwrap();
+    }
+    assert_eq!(sim.measurement_record.storage, vec![true]);
+}
+
+/// A fault of Stim 1.16.0: it looks for an imaginary phase in the row numbered by the flow, not in the flow's row, and so
+/// answers that the true flow `X -> X` has no measurements when the false `X -> Y` stands before it. Stim 1.16.0's
+/// Python gives `[None, [], None]` for these.
+fn solve_flows_after_a_false_one(data: &GateDataMap) {
+    let circuit = Circuit::from_text(data, "I 0").unwrap();
+    let flows: Vec<Flow<4>> = ["X -> Y", "Z -> Z", "X -> X"].iter().map(|f| Flow::from_str(f).unwrap()).collect();
+    let solved = solve_for_flow_measurements::<4>(data, &circuit, &flows).unwrap();
+    assert!(solved == vec![None, Some(Vec::new()), Some(Vec::new())]);
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    let tests: [(&str, fn(&GateDataMap)); 7] = [
+        ("ours.write_succinct", write_succinct),
+        ("ours.graph_simulator_str", graph_simulator_str),
+        ("ours.tracker_str_and_sensitivity", tracker_str_and_sensitivity),
+        ("ours.random_broadcast", random_broadcast),
+        ("ours.gates_of_single_qubit_tableaus", gates_of_single_qubit_tableaus),
+        ("ours.records", records),
+        ("ours.solve_flows_after_a_false_one", solve_flows_after_a_false_one),
+    ];
+    for (name, test) in tests {
+        t.start(name);
+        test(&data);
+    }
+}

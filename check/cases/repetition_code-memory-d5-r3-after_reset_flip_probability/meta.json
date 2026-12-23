@@ -1,0 +1,27 @@
+{
+  "distance": 5,
+  "generator": {
+    "call": "stim.Circuit.generated",
+    "code_task": "repetition_code:memory",
+    "distance": 5,
+    "noise": {
+      "after_reset_flip_probability": 0.01
+    },
+    "rounds": 3
+  },
+  "model_call": {
+    "allow_gauge_detectors": false,
+    "call": "stim.Circuit.detector_error_model",
+    "decompose_errors": false
+  },
+  "name": "repetition_code-memory-d5-r3-after_reset_flip_probability",
+  "noise": {
+    "after_reset_flip_probability": 0.01
+  },
+  "rounds": 3,
+  "sha256": {
+    "circuit.stim": "944bc60603a8747a1b39adffbfa73f176b03008d33813b8c0f680dc4499e1a20",
+    "model.dem": "598e18191cc0647e0a5a72ae6df90509dba4f6a5fcd7d5c60ae15650657c350e"
+  },
+  "stim_version": "1.16.0"
+}

@@ -1,0 +1,301 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/dem/dem_instruction.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `dem_instruction.{h,cc}`. An instruction here is a view of borrowed slices, as in Stim.
+
+use crate::dem::detector_error_model::{format_double, write_tag_escaped, DetectorErrorModel};
+
+pub const MAX_OBS: u64 = 0xFFFF_FFFF;
+pub const MAX_DET: u64 = (1u64 << 62) - 1;
+const OBSERVABLE_BIT: u64 = 1u64 << 63;
+const SEPARATOR_SYGIL: u64 = u64::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum DemInstructionType {
+    DemError,
+    DemShiftDetectors,
+    DemDetector,
+    DemLogicalObservable,
+    DemRepeatBlock,
+}
+
+impl DemInstructionType {
+    pub fn name(self) -> &'static str {
+        match self {
+            DemInstructionType::DemError => "error",
+            DemInstructionType::DemShiftDetectors => "shift_detectors",
+            DemInstructionType::DemDetector => "detector",
+            DemInstructionType::DemLogicalObservable => "logical_observable",
+            DemInstructionType::DemRepeatBlock => "repeat",
+        }
+    }
+}
+
+/// The order is the order of `data`, as Stim's `operator<`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct DemTarget {
+    pub data: u64,
+}
+
+impl DemTarget {
+    /// Panics where Stim throws.
+    pub fn observable_id(id: u64) -> DemTarget {
+        assert!(id <= MAX_OBS, "id > 0xFFFFFFFF");
+        DemTarget { data: OBSERVABLE_BIT | id }
+    }
+
+    pub fn relative_detector_id(id: u64) -> DemTarget {
+        assert!(id <= MAX_DET, "Relative detector id too large.");
+        DemTarget { data: id }
+    }
+
+    pub fn separator() -> DemTarget {
+        DemTarget { data: SEPARATOR_SYGIL }
+    }
+
+    #[inline]
+    pub fn is_observable_id(self) -> bool {
+        self.data != SEPARATOR_SYGIL && (self.data & OBSERVABLE_BIT) != 0
+    }
+
+    #[inline]
+    pub fn is_separator(self) -> bool {
+        self.data == SEPARATOR_SYGIL
+    }
+
+    #[inline]
+    pub fn is_relative_detector_id(self) -> bool {
+        self.data != SEPARATOR_SYGIL && (self.data & OBSERVABLE_BIT) == 0
+    }
+
+    pub fn raw_id(self) -> u64 {
+        self.data & !OBSERVABLE_BIT
+    }
+
+    pub fn val(self) -> u64 {
+        assert!(self.data != SEPARATOR_SYGIL, "Separator doesn't have an integer value.");
+        self.raw_id()
+    }
+
+    #[inline]
+    pub fn shift_if_detector_id(&mut self, offset: i64) {
+        if self.is_relative_detector_id() {
+            self.data = (self.data as i64 + offset) as u64;
+        }
+    }
+
+    pub fn text(self) -> String {
+        if self.is_separator() {
+            "^".to_string()
+        } else if self.is_relative_detector_id() {
+            format!("D{}", self.raw_id())
+        } else {
+            format!("L{}", self.raw_id())
+        }
+    }
+
+    pub fn from_text(text: &str) -> Result<DemTarget, String> {
+        if text == "^" {
+            return Ok(DemTarget::separator());
+        }
+        let bytes = text.as_bytes();
+        if bytes.len() >= 2 && (bytes[0] == b'D' || bytes[0] == b'L') {
+            let is_det = bytes[0] == b'D';
+            let mut value: u64 = 0;
+            let mut ok = true;
+            for &b in bytes[1..].iter() {
+                if !(b >= b'0' && b <= b'9') || value > MAX_DET {
+                    ok = false;
+                    break;
+                }
+                value = value * 10 + (b - b'0') as u64;
+            }
+            if ok {
+                if is_det && value <= MAX_DET {
+                    return Ok(DemTarget::relative_detector_id(value));
+                } else if !is_det && value <= MAX_OBS {
+                    return Ok(DemTarget::observable_id(value));
+                }
+            }
+        }
+        Err(format!("Failed to parse as a stim.DemTarget: '{text}'"))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DemInstruction<'a> {
+    pub arg_data: &'a [f64],
+    pub target_data: &'a [DemTarget],
+    pub tag: &'a str,
+    pub kind: DemInstructionType,
+}
+
+impl<'a> DemInstruction<'a> {
+    pub fn new(kind: DemInstructionType, arg_data: &'a [f64], target_data: &'a [DemTarget], tag: &'a str) -> DemInstruction<'a> {
+        DemInstruction { arg_data, target_data, tag, kind }
+    }
+
+    pub fn equals(&self, other: &DemInstruction<'_>) -> bool {
+        self.approx_equals(other, 0.0)
+    }
+
+    /// Stim's `operator<`: by type, targets, tag, then arguments.
+    pub fn less_than(&self, other: &DemInstruction<'_>) -> bool {
+        if self.kind != other.kind {
+            return self.kind < other.kind;
+        }
+        if self.target_data != other.target_data {
+            return self.target_data < other.target_data;
+        }
+        if self.tag != other.tag {
+            return self.tag < other.tag;
+        }
+        self.arg_data < other.arg_data
+    }
+
+    pub fn approx_equals(&self, other: &DemInstruction<'_>, atol: f64) -> bool {
+        if self.target_data != other.target_data || self.kind != other.kind || self.tag != other.tag {
+            return false;
+        }
+        if self.arg_data.len() != other.arg_data.len() {
+            return false;
+        }
+        for k in 0..self.arg_data.len() {
+            if (self.arg_data[k] - other.arg_data[k]).abs() > atol {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::from(self.kind.name());
+        if !self.tag.is_empty() {
+            out.push('[');
+            write_tag_escaped(self.tag, &mut out);
+            out.push(']');
+        }
+        if !self.arg_data.is_empty() {
+            out.push('(');
+            for (k, &a) in self.arg_data.iter().enumerate() {
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format_double(a));
+            }
+            out.push(')');
+        }
+        let numbers = self.kind == DemInstructionType::DemShiftDetectors || self.kind == DemInstructionType::DemRepeatBlock;
+        for e in self.target_data.iter() {
+            out.push(' ');
+            if numbers {
+                out.push_str(&format!("{}", e.data));
+            } else {
+                out.push_str(&e.text());
+            }
+        }
+        out
+    }
+
+    /// `Err` where Stim throws `std::invalid_argument`.
+    pub fn validate(&self) -> Result<(), String> {
+        let targets = self.target_data;
+        match self.kind {
+            DemInstructionType::DemError => {
+                if self.arg_data.len() != 1 {
+                    return Err(format!(
+                        "'error' instruction takes 1 argument (a probability), but got {} arguments.",
+                        self.arg_data.len()
+                    ));
+                }
+                if self.arg_data[0] < 0.0 || self.arg_data[0] > 1.0 {
+                    return Err(format!(
+                        "'error' instruction argument must be a probability (0 to 1) but got {}",
+                        self.arg_data[0]
+                    ));
+                }
+                let sep = DemTarget::separator();
+                if !targets.is_empty() && (targets[0] == sep || targets[targets.len() - 1] == sep) {
+                    return Err("First/last targets of 'error' instruction shouldn't be separators (^).".to_string());
+                }
+                for k in 1..targets.len() {
+                    if targets[k - 1] == sep && targets[k] == sep {
+                        return Err("'error' instruction has adjacent separators (^ ^).".to_string());
+                    }
+                }
+            }
+            DemInstructionType::DemShiftDetectors => {
+                if targets.len() != 1 {
+                    return Err(format!("'shift_detectors' instruction takes 1 target, but got {} targets.", targets.len()));
+                }
+            }
+            DemInstructionType::DemDetector => {
+                if targets.len() != 1 {
+                    return Err(format!("'detector' instruction takes 1 target but got {} arguments.", targets.len()));
+                }
+                if !targets[0].is_relative_detector_id() {
+                    return Err(format!(
+                        "'detector' instruction takes a relative detector target (D#) but got {} arguments.",
+                        targets[0].text()
+                    ));
+                }
+            }
+            DemInstructionType::DemLogicalObservable => {
+                if !self.arg_data.is_empty() {
+                    return Err(format!(
+                        "'logical_observable' instruction takes 0 arguments but got {} arguments.",
+                        self.arg_data.len()
+                    ));
+                }
+                if targets.len() != 1 {
+                    return Err(format!(
+                        "'logical_observable' instruction takes 1 target but got {} arguments.",
+                        targets.len()
+                    ));
+                }
+                if !targets[0].is_observable_id() {
+                    return Err(format!(
+                        "'logical_observable' instruction takes a logical observable target (L#) but got {} arguments.",
+                        targets[0].text()
+                    ));
+                }
+            }
+            // Handled elsewhere.
+            DemInstructionType::DemRepeatBlock => {}
+        }
+        Ok(())
+    }
+
+    pub fn repeat_block_rep_count(&self) -> u64 {
+        assert!(!self.target_data.is_empty());
+        self.target_data[0].data
+    }
+
+    pub fn repeat_block_body<'h>(&self, host: &'h DetectorErrorModel) -> &'h DetectorErrorModel {
+        assert!(self.target_data.len() == 2);
+        &host.blocks[self.target_data[1].data as usize]
+    }
+
+    pub fn for_separated_targets<F: FnMut(&[DemTarget])>(&self, mut callback: F) {
+        let data = self.target_data;
+        let mut start = 0;
+        loop {
+            let mut end = start + 1;
+            while end < data.len() && !data[end].is_separator() {
+                end += 1;
+            }
+            let a = if start < data.len() { start } else { data.len() };
+            let b = if end < data.len() { end } else { data.len() };
+            callback(&data[a..b]);
+            start = end + 1;
+            if start >= data.len() {
+                break;
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for DemTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
+    }
+}

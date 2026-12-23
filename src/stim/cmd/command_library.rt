@@ -1,0 +1,776 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Commands of RattleStim's own for what Stim offers only through its Python package: each one reads text, calls
+//! the ported function, and writes text that can be used again. Flags are read as Stim's commands read them.
+
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_inverse::circuit_inverse;
+use crate::cmd::command_help::help_for;
+use crate::cmd::command_io::{read_path_or_stdin, read_stdin, read_text_file, text_of, Sink};
+use crate::cmd::command_library_help::{help_of, HELP_LIST};
+use crate::dem::dem_instruction::DemTarget;
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::gates::gates::GateDataMap;
+use crate::search::graphlike::algo::shortest_graphlike_undetectable_logical_error;
+use crate::search::hyper::algo::find_undetectable_logical_error;
+use crate::search::sat::wcnf::{likeliest_error_sat_problem, shortest_error_sat_problem};
+use crate::simulators::error_matcher::ErrorMatcher;
+use crate::stabilizers::flex_pauli_string::FlexPauliString;
+use crate::stabilizers::flow::Flow;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::Tableau;
+use crate::util_bot::arg_parse::{
+    check_for_unknown_arguments, find_argument, find_bool_argument, find_enum_argument, find_int64_argument,
+    find_path_argument, parse_int64, require_find_argument,
+};
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_top::circuit_flow_generators::circuit_flow_generators;
+use crate::util_top::circuit_inverse_qec::circuit_inverse_qec;
+use crate::util_top::circuit_to_dem::{circuit_to_dem, DemOptions};
+use crate::util_top::circuit_to_detecting_regions::circuit_to_detecting_regions;
+use crate::util_top::circuit_vs_amplitudes::{circuit_to_output_state_vector, stabilizer_state_vector_to_circuit};
+use crate::util_top::circuit_vs_tableau::{circuit_to_tableau, tableau_to_circuit};
+use crate::util_top::count_determined_measurements::count_determined_measurements;
+use crate::util_top::export_crumble_url::export_crumble_url;
+use crate::util_top::export_qasm::export_open_qasm;
+use crate::util_top::export_quirk_url::export_quirk_url;
+use crate::util_top::has_flow::{check_if_circuit_has_unsigned_stabilizer_flows, sample_if_circuit_has_stabilizer_flows};
+use crate::util_top::missing_detectors::missing_detectors;
+use crate::util_top::simplified_circuit::simplified_circuit;
+use crate::util_top::stabilizers_to_tableau::stabilizers_to_tableau;
+use crate::util_top::stabilizers_vs_amplitudes::{tableau_to_unitary, unitary_to_tableau};
+use crate::util_top::transform_without_feedback::circuit_with_inlined_feedback;
+
+/// The names, in the order `help` lists them.
+pub const NAMES: [&str; 22] = [
+    "simplify",
+    "inverse",
+    "remove_noise",
+    "inline_feedback",
+    "flatten",
+    "remove_tags",
+    "time_reverse",
+    "stats",
+    "flows",
+    "has_flow",
+    "missing_detectors",
+    "detecting_regions",
+    "count_determined",
+    "coordinates",
+    "shortest_error",
+    "undetectable_errors",
+    "sat_problem",
+    "export",
+    "tableau",
+    "stabilizers",
+    "state_vector",
+    "propagate",
+];
+
+pub fn is_library_command(name: &str) -> bool {
+    NAMES.iter().any(|n| *n == name)
+}
+
+/// What a command line that asks for help is answered with, where Stim's help has nothing to say: the help of one of
+/// these commands, or Stim's list of its commands with ours after it. `None` leaves the command line to Stim's help.
+/// The topic is chosen as `command_help` chooses it.
+pub fn library_help(data: &GateDataMap, args: &[String]) -> Option<String> {
+    let first = match args.first() {
+        Some(a) if !a.starts_with("-") => a.as_str(),
+        _ => "",
+    };
+    if first != "help" && find_argument("--help", args).is_none() {
+        return None;
+    }
+    let mut topic = match find_argument("--help", args) {
+        Some(h) => h,
+        None => "",
+    };
+    if topic == "" && args.len() == 2 {
+        topic = args[1].as_str();
+        if topic == "help" || topic == "--help" {
+            topic = args[0].as_str();
+        }
+    }
+    if topic == "" {
+        let mut text = help_for(data, "")?;
+        text.push_str(HELP_LIST);
+        return Some(text);
+    }
+    help_of(&topic.to_ascii_lowercase())
+}
+
+/// Runs one of these commands. What a refusal writes to standard error, and the exit status, are as Stim's
+/// commands'.
+pub fn main_library<const L: usize, F: FnMut(&[u8])>(args: &[String], write: &mut F) -> i32
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    match run::<L, F>(args, write) {
+        Ok(()) => 0,
+        Err(e) => {
+            let mut e = e.replace("`stim ", "`rattlestim ");
+            // The library's messages name the arguments of Stim's Python functions.
+            for flag in ["noise", "measurement", "reset"] {
+                e = e.replace(&format!("pass the argument ignore_{flag}=True"), &format!("give --ignore_{flag}"));
+            }
+            if ["error", "detector", "logical_observable", "shift_detectors"].iter().any(|n| e == format!("Gate not found: '{n}'")) {
+                e.push_str(match flags_of(args[0].as_str()).contains(&"--dem") {
+                    true => "\nThis looks like an error model. Give --dem to read one.",
+                    false => "\nThis looks like an error model, and this command reads a circuit.",
+                });
+            }
+            let end = if e.ends_with("\n") { "" } else { "\n" };
+            eprint!("\x1b[31m{e}{end}\x1b[0m");
+            1
+        }
+    }
+}
+
+/// The flags each command has besides `--in` and `--out`.
+fn flags_of(name: &str) -> &'static [&'static str] {
+    match name {
+        "flatten" | "remove_tags" | "stats" => &["--dem"],
+        "time_reverse" => &["--flow", "--flow_file", "--flows_out", "--dont_turn_measurements_into_resets"],
+        "has_flow" => &["--flow", "--flow_file", "--unsigned"],
+        "missing_detectors" | "count_determined" => &["--unknown_input"],
+        "detecting_regions" => &["--targets", "--ticks", "--ignore_anticommutation_errors"],
+        "coordinates" => &["--dem", "--only"],
+        "shortest_error" => &["--dem", "--ignore_ungraphlike_errors", "--canonicalize_circuit_errors"],
+        "undetectable_errors" => &[
+            "--dont_explore_detection_event_sets_with_size_above",
+            "--dont_explore_edges_with_degree_above",
+            "--dont_explore_edges_increasing_symptom_degree",
+            "--canonicalize_circuit_errors",
+        ],
+        "sat_problem" => &["--likeliest", "--quantization", "--format"],
+        "export" => &["--to", "--open_qasm_version", "--skip_dets_and_obs", "--skip_detectors", "--mark"],
+        "tableau" => {
+            &[
+                "--from",
+                "--to",
+                "--method",
+                "--endian",
+                "--ignore_noise",
+                "--ignore_measurement",
+                "--ignore_reset",
+                "--allow_redundant",
+                "--allow_underconstrained",
+            ]
+        }
+        "stabilizers" => &["--from", "--canonicalize", "--ignore_noise", "--ignore_measurement", "--ignore_reset"],
+        "state_vector" => &["--endian"],
+        "propagate" => &["--pauli", "--before"],
+        _ => &[],
+    }
+}
+
+fn run<const L: usize, F: FnMut(&[u8])>(args: &[String], write: &mut F) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let name = args[0].as_str();
+    let mut known: Vec<&str> = vec!["--in", "--out"];
+    known.extend_from_slice(flags_of(name));
+    check_for_unknown_arguments(&known, &[], name, args)?;
+    let input = find_path_argument("--in", args)?;
+    // `read_file` takes a directory for an empty file, as Stim's commands do. An answer about nothing helps nobody.
+    if let Some(path) = input {
+        if std::path::Path::new(path).is_dir() {
+            return Err(format!("'{path}' is a directory."));
+        }
+    }
+    let out_path = find_path_argument("--out", args)?;
+    let data = GateDataMap::new();
+    let stdin = || read_stdin();
+    let text = text_of(read_path_or_stdin(input, &stdin)?)?;
+    // The output is opened after the input is read, so that a command can write over the file it reads.
+    let answer = answer::<L>(&data, name, args, &text)?;
+    let mut out = Sink::new(out_path)?;
+    out.done(answer.as_bytes(), write)
+}
+
+fn line(mut text: String) -> String {
+    if !text.ends_with("\n") {
+        text.push('\n');
+    }
+    text
+}
+
+/// Each on a line of its own.
+fn lines(all: Vec<String>) -> String {
+    let mut out = String::new();
+    for one in all {
+        out.push_str(&one);
+        out.push('\n');
+    }
+    out
+}
+
+/// A switch that is on unless said otherwise: absent, bare, `true` or `false`.
+fn find_on_argument(name: &str, args: &[String]) -> Result<bool, String> {
+    match find_argument(name, args) {
+        None | Some("") | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(format!("Unrecognized value '{other}' for flag '{name}'. It is true or false.")),
+    }
+}
+
+/// The parts of a list, which commas separate where they are not inside brackets.
+fn list(text: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut depth = 0i64;
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    for k in 0..bytes.len() {
+        if bytes[k] == b'(' {
+            depth += 1;
+        } else if bytes[k] == b')' {
+            depth -= 1;
+        } else if bytes[k] == b',' && depth == 0 {
+            result.push(text[start..k].trim());
+            start = k + 1;
+        }
+    }
+    result.push(text[start..].trim());
+    result.retain(|part| !part.is_empty());
+    result
+}
+
+fn index(text: &str) -> Result<u64, String> {
+    match parse_int64(text) {
+        Some(v) if v >= 0 => Ok(v as u64),
+        _ => Err(format!("'{text}' is not an index.")),
+    }
+}
+
+fn flows_asked<const L: usize>(args: &[String]) -> Result<Vec<Flow<L>>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut result = Vec::new();
+    if let Some(text) = find_argument("--flow", args) {
+        for one in list(text) {
+            result.push(Flow::from_str(one)?);
+        }
+    }
+    if let Some(path) = find_path_argument("--flow_file", args)? {
+        for one in read_text_file(path)?.lines() {
+            if !one.trim().is_empty() {
+                result.push(Flow::from_str(one.trim())?);
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// The error model of a circuit as Stim's searches make it: loops kept folded, gauge detectors refused, every
+/// disjoint probability taken as independent.
+fn search_model(data: &GateDataMap, circuit: &Circuit, decompose_errors: bool) -> Result<DetectorErrorModel, String> {
+    let mut options = DemOptions::default_options();
+    options.decompose_errors = decompose_errors;
+    options.flatten_loops = false;
+    options.approximate_disjoint_errors_threshold = 1.0;
+    circuit_to_dem(data, circuit, options)
+}
+
+/// The places in the circuit of the errors of a model, as `explain_errors` writes them.
+fn explained(data: &GateDataMap, circuit: &Circuit, model: &DetectorErrorModel, one: bool) -> Result<String, String> {
+    let mut text = String::new();
+    for e in ErrorMatcher::explain_errors_from_circuit(data, circuit, Some(model), one)? {
+        text.push_str(&e.str());
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+fn coordinate_text(values: &[f64]) -> String {
+    let words: Vec<String> = values.iter().map(|v| format!("{v}")).collect();
+    words.join(",")
+}
+
+fn coordinates(data: &GateDataMap, args: &[String], text: &str) -> Result<String, String> {
+    let is_model = find_bool_argument("--dem", args)?;
+    let mut only: Option<Vec<u64>> = None;
+    if let Some(asked) = find_argument("--only", args) {
+        let mut set = BTreeSet::new();
+        for one in list(asked) {
+            let number = match one.strip_prefix('D') {
+                Some(rest) => rest,
+                None => one,
+            };
+            set.insert(index(number)?);
+        }
+        only = Some(set.into_iter().collect());
+    }
+    let mut out = String::new();
+    let detectors: BTreeMap<u64, Vec<f64>>;
+    if is_model {
+        let model = DetectorErrorModel::from_text(text)?;
+        let wanted = match only {
+            Some(w) => w,
+            None => (0..model.count_detectors()).collect(),
+        };
+        detectors = model.get_detector_coordinates(&wanted)?;
+    } else {
+        let circuit = Circuit::from_text(data, text)?;
+        let wanted = match only {
+            Some(w) => w,
+            None => {
+                for (q, at) in circuit.get_final_qubit_coords().iter() {
+                    out.push_str(&format!("qubit {q}: {}\n", coordinate_text(at)));
+                }
+                (0..circuit.count_detectors(data)).collect()
+            }
+        };
+        detectors = circuit.get_detector_coordinates(data, &wanted)?;
+    }
+    for (d, at) in detectors.iter() {
+        out.push_str(&format!("detector {d}: {}\n", coordinate_text(at)));
+    }
+    Ok(out)
+}
+
+/// The detectors and observables that the filters of `--targets` name, as Stim's Python reads its `targets`: `D`,
+/// `L`, `D5`, `L0`, or `(x,y,..)` for the detectors whose coordinates begin so.
+fn region_targets(data: &GateDataMap, circuit: &Circuit, asked: Option<&str>) -> Result<BTreeSet<DemTarget>, String> {
+    let stats = circuit.compute_stats(data);
+    let mut result = BTreeSet::new();
+    let filters = match asked {
+        Some(text) => list(text),
+        None => vec!["D", "L"],
+    };
+    let mut coords: Option<BTreeMap<u64, Vec<f64>>> = None;
+    for one in filters {
+        if one == "D" {
+            for k in 0..stats.num_detectors {
+                result.insert(DemTarget::relative_detector_id(k));
+            }
+        } else if one == "L" {
+            for k in 0..stats.num_observables {
+                result.insert(DemTarget::observable_id(k));
+            }
+        } else if one.starts_with("D") || one.starts_with("L") {
+            result.insert(DemTarget::from_text(one)?);
+        } else if one.starts_with("(") && one.ends_with(")") {
+            let mut prefix = Vec::new();
+            for word in list(&one[1..one.len() - 1]) {
+                prefix.push(word.parse::<f64>().map_err(|_| format!("'{word}' is not a number."))?);
+            }
+            if coords.is_none() {
+                let all: Vec<u64> = (0..stats.num_detectors).collect();
+                coords = Some(circuit.get_detector_coordinates(data, &all)?);
+            }
+            if let Some(known) = &coords {
+                for (d, at) in known.iter() {
+                    if at.len() >= prefix.len() && (0..prefix.len()).all(|k| at[k] == prefix[k]) {
+                        result.insert(DemTarget::relative_detector_id(*d));
+                    }
+                }
+            }
+        } else {
+            return Err(format!("Don't know how to interpret '{one}' as a detector or observable filter."));
+        }
+    }
+    Ok(result)
+}
+
+fn regions<const L: usize>(data: &GateDataMap, args: &[String], text: &str) -> Result<String, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let circuit = Circuit::from_text(data, text)?;
+    let targets = region_targets(data, &circuit, find_argument("--targets", args))?;
+    let mut ticks = BTreeSet::new();
+    match find_argument("--ticks", args) {
+        Some(asked) => {
+            for one in list(asked) {
+                ticks.insert(index(one)?);
+            }
+        }
+        None => {
+            for k in 0..circuit.compute_stats(data).num_ticks {
+                ticks.insert(k);
+            }
+        }
+    }
+    let ignore = find_bool_argument("--ignore_anticommutation_errors", args)?;
+    let found = circuit_to_detecting_regions::<L>(data, &circuit, &targets, &ticks, ignore)?;
+    let mut out = String::new();
+    for (target, by_tick) in found.iter() {
+        for (tick, pauli) in by_tick.iter() {
+            out.push_str(&format!("{} {} {}\n", target.text(), tick, pauli.str()));
+        }
+    }
+    Ok(out)
+}
+
+/// A tableau from the picture that `tableau` prints, which is Stim's.
+fn tableau_from_text<const L: usize>(text: &str) -> Result<Tableau<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let refused = || "Not a tableau as `tableau` prints one.".to_string();
+    let rows: Vec<&str> = text.trim_end().lines().map(|l| l.trim_end()).collect();
+    if rows.len() < 2 || !rows[0].starts_with("+-") || (rows[0].len() - 2) % 3 != 0 {
+        return Err(refused());
+    }
+    let n = (rows[0].len() - 2) / 3;
+    if rows.len() != n + 2 {
+        return Err(refused());
+    }
+    for r in 1..rows.len() {
+        let bytes = rows[r].as_bytes();
+        if bytes.len() != 1 + 3 * n || bytes[0] != b'|' || (0..n).any(|k| bytes[1 + 3 * k] != b' ') {
+            return Err(refused());
+        }
+    }
+    let mut result: Tableau<L> = Tableau::new(n);
+    for k in 0..n {
+        for half in 0..2 {
+            let sign = rows[1].as_bytes()[2 + 3 * k + half];
+            if sign != b'+' && sign != b'-' {
+                return Err(refused());
+            }
+            let mut pauli = String::new();
+            pauli.push(sign as char);
+            for q in 0..n {
+                let c = rows[2 + q].as_bytes()[2 + 3 * k + half];
+                if c != b'_' && c != b'X' && c != b'Y' && c != b'Z' {
+                    return Err(refused());
+                }
+                pauli.push(c as char);
+            }
+            let value = PauliString::from_str(&pauli)?;
+            if half == 0 {
+                result.xs.set_row(k, &value);
+            } else {
+                result.zs.set_row(k, &value);
+            }
+        }
+    }
+    if !result.satisfies_invariants() {
+        return Err("The outputs of the tableau do not commute as a Clifford operation's do.".to_string());
+    }
+    Ok(result)
+}
+
+/// An amplitude as `re,im`.
+fn amplitude(word: &str) -> Result<(f32, f32), String> {
+    let parts: Vec<&str> = word.split(',').collect();
+    if parts.len() > 2 {
+        return Err(format!("'{word}' is not an amplitude."));
+    }
+    let number = |t: &str| t.parse::<f32>().map_err(|_| format!("'{word}' is not an amplitude."));
+    let re = number(parts[0])?;
+    let im = if parts.len() == 2 { number(parts[1])? } else { 0.0 };
+    Ok((re, im))
+}
+
+fn amplitude_text(a: (f32, f32)) -> String {
+    format!("{},{}", a.0, a.1)
+}
+
+fn endian_is_little(args: &[String]) -> Result<bool, String> {
+    Ok(find_enum_argument("--endian", Some("little"), &["big", "little"], args)? == "little")
+}
+
+fn circuit_tableau<const L: usize>(data: &GateDataMap, args: &[String], circuit: &Circuit) -> Result<Tableau<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let noise = find_bool_argument("--ignore_noise", args)?;
+    let measurement = find_bool_argument("--ignore_measurement", args)?;
+    let reset = find_bool_argument("--ignore_reset", args)?;
+    circuit_to_tableau::<L>(data, circuit, noise, measurement, reset, false)
+}
+
+/// The tableau that `--from` says the input is, or is made of.
+fn read_tableau<const L: usize>(
+    data: &GateDataMap,
+    args: &[String],
+    from: &str,
+    text: &str,
+) -> Result<Tableau<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    match from {
+        "tableau" => tableau_from_text::<L>(text),
+        "stabilizers" => {
+            let mut all: Vec<PauliString<L>> = Vec::new();
+            for one in text.lines() {
+                if !one.trim().is_empty() {
+                    all.push(PauliString::from_str(one.trim())?);
+                }
+            }
+            let redundant = find_bool_argument("--allow_redundant", args)?;
+            let under = find_bool_argument("--allow_underconstrained", args)?;
+            stabilizers_to_tableau(data, &all, redundant, under, false)
+        }
+        "state_vector" => {
+            let mut amplitudes = Vec::new();
+            for word in text.split_whitespace() {
+                amplitudes.push(amplitude(word)?);
+            }
+            let circuit = stabilizer_state_vector_to_circuit(data, &amplitudes, endian_is_little(args)?)?;
+            circuit_to_tableau::<L>(data, &circuit, false, false, false, false)
+        }
+        "unitary_matrix" => {
+            let mut matrix: Vec<Vec<(f32, f32)>> = Vec::new();
+            for row in text.lines() {
+                if row.trim().is_empty() {
+                    continue;
+                }
+                let mut entries = Vec::new();
+                for word in row.split_whitespace() {
+                    entries.push(amplitude(word)?);
+                }
+                matrix.push(entries);
+            }
+            unitary_to_tableau::<L>(data, &matrix, endian_is_little(args)?)
+        }
+        _ => circuit_tableau::<L>(data, args, &Circuit::from_text(data, text)?),
+    }
+}
+
+fn tableau<const L: usize>(data: &GateDataMap, args: &[String], text: &str) -> Result<String, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let from = find_enum_argument(
+        "--from",
+        Some("circuit"),
+        &["circuit", "stabilizers", "state_vector", "tableau", "unitary_matrix"],
+        args,
+    )?;
+    let to = find_enum_argument("--to", Some("tableau"), &["circuit", "tableau", "unitary_matrix"], args)?;
+    let t = read_tableau::<L>(data, args, from, text)?;
+    match to {
+        "circuit" => {
+            let method = match find_argument("--method", args) {
+                Some(m) => m,
+                None => "elimination",
+            };
+            Ok(line(tableau_to_circuit::<L>(data, &t, method)?.str(data)))
+        }
+        "unitary_matrix" => {
+            let matrix = tableau_to_unitary::<L>(data, &t, endian_is_little(args)?);
+            let rows: Vec<String> = matrix
+                .iter()
+                .map(|row| row.iter().map(|&a| amplitude_text(a)).collect::<Vec<String>>().join(" "))
+                .collect();
+            Ok(lines(rows))
+        }
+        _ => Ok(line(t.str())),
+    }
+}
+
+fn export(data: &GateDataMap, args: &[String], text: &str) -> Result<String, String> {
+    require_find_argument("--to", args)?;
+    let to = find_enum_argument("--to", None, &["crumble", "qasm", "quirk"], args)?;
+    let circuit = Circuit::from_text(data, text)?;
+    match to {
+        "qasm" => {
+            let version = find_int64_argument("--open_qasm_version", 0, 2, 3, args)? as i32;
+            let skip = find_bool_argument("--skip_dets_and_obs", args)?;
+            Ok(line(export_open_qasm(data, &circuit, version, skip)?))
+        }
+        "quirk" => Ok(line(export_quirk_url(data, &circuit)?)),
+        _ => {
+            let skip = find_bool_argument("--skip_detectors", args)?;
+            let mut marks = BTreeMap::new();
+            if let Some(asked) = find_argument("--mark", args) {
+                for one in list(asked) {
+                    let (number, path) = match one.split_once('=') {
+                        Some((number, path)) => {
+                            let k = index(number)?;
+                            if k > i32::MAX as u64 {
+                                return Err(format!("The mark {number} is too large."));
+                            }
+                            (k as i32, path)
+                        }
+                        None => (1, one),
+                    };
+                    let model = DetectorErrorModel::from_text(&read_text_file(path)?)?;
+                    let found = ErrorMatcher::explain_errors_from_circuit(data, &circuit, Some(&model), false)?;
+                    marks.insert(number, found);
+                }
+            }
+            Ok(line(export_crumble_url(data, &circuit, skip, &marks)))
+        }
+    }
+}
+
+fn answer<const L: usize>(data: &GateDataMap, name: &str, args: &[String], text: &str) -> Result<String, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let circuit = || Circuit::from_text(data, text);
+    match name {
+        "simplify" => Ok(line(simplified_circuit(data, &circuit()?)?.str(data))),
+        "inverse" => Ok(line(circuit_inverse(data, &circuit()?, false)?.str(data))),
+        "remove_noise" => Ok(line(circuit()?.without_noise(data)?.str(data))),
+        "inline_feedback" => Ok(line(circuit_with_inlined_feedback(data, &circuit()?)?.str(data))),
+        "flatten" => {
+            if find_bool_argument("--dem", args)? {
+                Ok(line(DetectorErrorModel::from_text(text)?.flattened().text()))
+            } else {
+                Ok(line(circuit()?.flattened(data)?.str(data)))
+            }
+        }
+        "remove_tags" => {
+            if find_bool_argument("--dem", args)? {
+                Ok(line(DetectorErrorModel::from_text(text)?.without_tags().text()))
+            } else {
+                Ok(line(circuit()?.without_tags(data)?.str(data)))
+            }
+        }
+        "time_reverse" => {
+            let keep = find_bool_argument("--dont_turn_measurements_into_resets", args)?;
+            let flows = flows_asked::<L>(args)?;
+            let flows_out = find_path_argument("--flows_out", args)?;
+            let (reversed, reversed_flows) = circuit_inverse_qec(data, &circuit()?, &flows, keep)?;
+            if let Some(path) = flows_out {
+                let text = lines(reversed_flows.iter().map(|f| f.str()).collect());
+                std::fs::write(path, text).map_err(|_| format!("Failed to open '{path}'"))?;
+            }
+            Ok(line(reversed.str(data)))
+        }
+        "stats" => {
+            if find_bool_argument("--dem", args)? {
+                let model = DetectorErrorModel::from_text(text)?;
+                Ok(format!(
+                    "num_detectors {}\nnum_errors {}\nnum_observables {}\n",
+                    model.count_detectors(),
+                    model.count_errors(),
+                    model.count_observables()
+                ))
+            } else {
+                let c = circuit()?;
+                let s = c.compute_stats(data);
+                Ok(format!(
+                    "num_qubits {}\nnum_measurements {}\nnum_detectors {}\nnum_observables {}\nnum_ticks {}\nnum_sweep_bits {}\n",
+                    c.count_qubits(), s.num_measurements, s.num_detectors, s.num_observables, s.num_ticks, s.num_sweep_bits
+                ))
+            }
+        }
+        "flows" => {
+            let found = circuit_flow_generators::<L>(data, &circuit()?)?;
+            Ok(lines(found.iter().map(|f| f.str()).collect()))
+        }
+        "has_flow" => {
+            let unsigned = find_bool_argument("--unsigned", args)?;
+            let flows = flows_asked::<L>(args)?;
+            if flows.is_empty() {
+                return Err("Give the flows to ask about with --flow or --flow_file.".to_string());
+            }
+            let c = circuit()?;
+            let found = if unsigned {
+                check_if_circuit_has_unsigned_stabilizer_flows(data, &c, &flows)?
+            } else {
+                let mut rng = Mt19937_64::new(0);
+                sample_if_circuit_has_stabilizer_flows(data, 256, &mut rng, &c, &flows)?
+            };
+            Ok(lines(found.iter().map(|&b| (if b { "true" } else { "false" }).to_string()).collect()))
+        }
+        "missing_detectors" => {
+            let unknown = find_bool_argument("--unknown_input", args)?;
+            Ok(line(missing_detectors(data, &circuit()?, unknown)?.str(data)))
+        }
+        "detecting_regions" => regions::<L>(data, args, text),
+        "count_determined" => {
+            let unknown = find_bool_argument("--unknown_input", args)?;
+            Ok(format!("{}\n", count_determined_measurements::<L>(data, &circuit()?, unknown)?))
+        }
+        "coordinates" => coordinates(data, args, text),
+        "shortest_error" => {
+            let ignore = find_on_argument("--ignore_ungraphlike_errors", args)?;
+            let one = find_bool_argument("--canonicalize_circuit_errors", args)?;
+            if find_bool_argument("--dem", args)? {
+                if one {
+                    return Err("--canonicalize_circuit_errors is about a circuit; it can't be given with --dem.".to_string());
+                }
+                let model = DetectorErrorModel::from_text(text)?;
+                Ok(line(shortest_graphlike_undetectable_logical_error(&model, ignore)?.text()))
+            } else {
+                let c = circuit()?;
+                let model = search_model(data, &c, !ignore)?;
+                let found = shortest_graphlike_undetectable_logical_error(&model, ignore)?;
+                explained(data, &c, &found, one)
+            }
+        }
+        "undetectable_errors" => {
+            let size = find_int64_argument(
+                "--dont_explore_detection_event_sets_with_size_above",
+                -1,
+                0,
+                i64::MAX,
+                args,
+            )? as usize;
+            let degree = find_int64_argument("--dont_explore_edges_with_degree_above", -1, 0, i64::MAX, args)? as usize;
+            let increasing = find_bool_argument("--dont_explore_edges_increasing_symptom_degree", args)?;
+            let one = find_bool_argument("--canonicalize_circuit_errors", args)?;
+            let c = circuit()?;
+            let model = search_model(data, &c, false)?;
+            let found = find_undetectable_logical_error(&model, size, degree, increasing)?;
+            explained(data, &c, &found, one)
+        }
+        "sat_problem" => {
+            let likeliest = find_bool_argument("--likeliest", args)?;
+            if !likeliest && find_argument("--quantization", args).is_some() {
+                return Err("--quantization is only for --likeliest.".to_string());
+            }
+            let quantization =
+                find_int64_argument("--quantization", 100, i32::MIN as i64, i32::MAX as i64, args)? as i32;
+            let format = match find_argument("--format", args) {
+                Some(f) => f,
+                None => "WDIMACS",
+            };
+            let model = search_model(data, &circuit()?, false)?;
+            if likeliest {
+                likeliest_error_sat_problem(&model, quantization, format)
+            } else {
+                shortest_error_sat_problem(&model, format)
+            }
+        }
+        "export" => export(data, args, text),
+        "tableau" => tableau::<L>(data, args, text),
+        "stabilizers" => {
+            let from = find_enum_argument("--from", Some("circuit"), &["circuit", "tableau"], args)?;
+            let canonical = find_bool_argument("--canonicalize", args)?;
+            let t = read_tableau::<L>(data, args, from, text)?;
+            Ok(lines(t.stabilizers(canonical).iter().map(|s| s.str()).collect()))
+        }
+        "state_vector" => {
+            let little = endian_is_little(args)?;
+            let found = circuit_to_output_state_vector(data, &circuit()?, little)?;
+            Ok(lines(found.iter().map(|&a| amplitude_text(a)).collect()))
+        }
+        "propagate" => {
+            let asked = require_find_argument("--pauli", args)?;
+            let before = find_bool_argument("--before", args)?;
+            let c = circuit()?;
+            let mut out = String::new();
+            for one in list(asked) {
+                let p: FlexPauliString<L> = FlexPauliString::from_text(one)?;
+                let moved = if before {
+                    p.value.view().before_circuit(data, &c)?
+                } else {
+                    p.value.view().after_circuit(data, &c)?
+                };
+                out.push_str(&FlexPauliString::from_string(moved, p.imag).str());
+                out.push('\n');
+            }
+            if out.is_empty() {
+                return Err("Give a Pauli string with --pauli.".to_string());
+            }
+            Ok(out)
+        }
+        _ => Err(format!("no such command: {name}")),
+    }
+}

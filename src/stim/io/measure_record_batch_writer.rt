@@ -1,0 +1,94 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/measure_record_batch_writer.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `measure_record_batch_writer.{h,cc}`: a writer for each shot (for each 64 shots in PTB64), whose outputs
+//! are put one after the other at the end.
+//!
+//! Stim gives all writers but the first a temporary file, and refuses more than 768 shots for that reason. Here they
+//! write into memory, and a batch of 1024 shots, which rule D1 (docs/DESIGN.md) fixes, is taken.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::io::measure_record_writer::MeasureRecordWriter;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::mem::simd_word::SimdWord;
+
+pub struct MeasureRecordBatchWriter {
+    pub output_format: SampleFormat,
+    pub writers: Vec<MeasureRecordWriter>,
+}
+
+impl MeasureRecordBatchWriter {
+    pub fn new(num_shots: usize, output_format: SampleFormat) -> Result<MeasureRecordBatchWriter, String> {
+        let mut f = output_format;
+        let mut s = num_shots;
+        if output_format == SampleFormat::FormatPtb64 {
+            if num_shots % 64 != 0 {
+                return Err("Number of shots must be a multiple of 64 to use output format ptb64.".to_string());
+            }
+            f = SampleFormat::FormatB8;
+            s = (s + 63) / 64;
+        }
+        let mut writers = Vec::new();
+        for _k in 0..s {
+            writers.push(MeasureRecordWriter::make(f)?);
+        }
+        Ok(MeasureRecordBatchWriter { output_format, writers })
+    }
+
+    pub fn begin_result_type(&mut self, result_type: u8) {
+        for w in self.writers.iter_mut() {
+            w.begin_result_type(result_type);
+        }
+    }
+
+    /// One result for each writer: bit `k` is for writer `k`.
+    pub fn batch_write_bit<const L: usize>(&mut self, row: &[SimdWord<L>])
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        if self.output_format == SampleFormat::FormatPtb64 {
+            for k in 0..self.writers.len() {
+                self.writers[k].write_bytes(&bits::get_u64(row, k).to_le_bytes());
+            }
+        } else {
+            for k in 0..self.writers.len() {
+                self.writers[k].write_bit(bits::get(row, k));
+            }
+        }
+    }
+
+    /// `64 * num_major_u64` results for each writer, from the rows of the table.
+    ///
+    /// In PTB64, Stim 1.16.0 writes only the first `num_major_u64` rows here; all of them are written here.
+    pub fn batch_write_bytes<const L: usize>(&mut self, table: &SimdBitTable<L>, num_major_u64: usize)
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        if self.output_format == SampleFormat::FormatPtb64 {
+            for k in 0..self.writers.len() {
+                for m in 0..64 * num_major_u64 {
+                    let v = bits::get_u64(table.row(m), k);
+                    self.writers[k].write_bytes(&v.to_le_bytes());
+                }
+            }
+        } else {
+            let transposed = table.transposed();
+            for k in 0..self.writers.len() {
+                for w in 0..num_major_u64 {
+                    let v = bits::get_u64(transposed.row(k), w);
+                    self.writers[k].write_bytes(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    /// Ends each writer and appends all of their output to `out`.
+    pub fn write_end(&mut self, out: &mut Vec<u8>) {
+        for w in self.writers.iter_mut() {
+            w.write_end();
+            out.append(&mut w.out);
+        }
+    }
+}

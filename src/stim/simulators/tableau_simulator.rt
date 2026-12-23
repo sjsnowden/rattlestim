@@ -1,0 +1,1550 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/tableau_simulator.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `tableau_simulator.{h,inl}`: a stabilizer simulator that tracks the inverse tableau, so that gates and
+//! measurements can be applied as they come.
+//!
+//! Departures from Stim:
+//! - Gate data is passed in, not a global.
+//! - Where a collapse draws a random number (`sign_bias` 0), `collapse_x` and `collapse_y` take each qubit where it is
+//!   first written, not in the order of the qubit numbers: rule D1 (docs/DESIGN.md) takes targets in the order written. With a sign
+//!   bias nothing is drawn, and the order is Stim's, on which the reference sample depends.
+//! - A heralded error counts its results as unwritten. Stim 1.16.0 does not, and `sample --shots 1` of a circuit
+//!   with one writes too few bits.
+//! - The draws of `std::bernoulli_distribution` are made from one output of the generator, as libstdc++ makes them
+//!   (written from its behaviour; no code of it is here).
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_target::Source;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_decomposition::*;
+use crate::circuit::gate_target::*;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::io::measure_record::MeasureRecord;
+use crate::io::measure_record_writer::MeasureRecordWriter;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::simulators::vector_simulator::VectorSimulator;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::pauli_string_ref::PauliStringView;
+use crate::stabilizers::tableau::Tableau;
+use crate::stabilizers::tableau_transposed_raii::TableauTransposedRaii;
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::probability_util::RareErrorIterator;
+
+#[derive(Clone)]
+pub struct TableauSimulator<'g, const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub gate_data: &'g GateDataMap,
+    pub inv_state: Tableau<L>,
+    pub rng: Mt19937_64,
+    /// 0 collapses at random, -1 towards true, +1 towards false.
+    pub sign_bias: i8,
+    pub measurement_record: MeasureRecord,
+    pub last_correlated_error_occurred: bool,
+}
+
+fn xor_sign<const L: usize>(signs: &mut SimdBits<L>, q: usize, value: bool)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let old = signs.get(q);
+    signs.set(q, old ^ value);
+}
+
+fn bernoulli(p: f64, rng: &mut Mt19937_64) -> bool {
+    let mut u = (rng.next_u64() as f64) / 18446744073709551616.0;
+    if u >= 1.0 {
+        u = 0.9999999999999999;
+    }
+    u < p
+}
+
+impl<'g, const L: usize> TableauSimulator<'g, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(gate_data: &'g GateDataMap, rng: Mt19937_64, num_qubits: usize, sign_bias: i8) -> TableauSimulator<'g, L> {
+        TableauSimulator::with_record(gate_data, rng, num_qubits, sign_bias, MeasureRecord::new(usize::MAX))
+    }
+
+    pub fn with_record(
+        gate_data: &'g GateDataMap,
+        rng: Mt19937_64,
+        num_qubits: usize,
+        sign_bias: i8,
+        measurement_record: MeasureRecord,
+    ) -> TableauSimulator<'g, L> {
+        TableauSimulator {
+            gate_data,
+            inv_state: Tableau::identity(num_qubits),
+            rng,
+            sign_bias,
+            measurement_record,
+            last_correlated_error_occurred: false,
+        }
+    }
+
+    pub fn is_deterministic_x(&self, target: usize) -> bool {
+        !bits::not_zero(self.inv_state.xs.row(target).xs)
+    }
+
+    pub fn is_deterministic_y(&self, target: usize) -> bool {
+        bits::equals(self.inv_state.xs.row(target).xs, self.inv_state.zs.row(target).xs)
+    }
+
+    pub fn is_deterministic_z(&self, target: usize) -> bool {
+        !bits::not_zero(self.inv_state.zs.row(target).xs)
+    }
+
+    /// Samples the circuit without its noise, collapsing towards +Z.
+    pub fn reference_sample_circuit(gate_data: &'g GateDataMap, circuit: &Circuit) -> Result<SimdBits<L>, String> {
+        let mut irrelevant_rng = Mt19937_64::new(0);
+        TableauSimulator::sample_circuit(gate_data, &circuit.aliased_noiseless_circuit(gate_data), &mut irrelevant_rng, 1)
+    }
+
+    pub fn sample_circuit(
+        gate_data: &'g GateDataMap,
+        circuit: &Circuit,
+        rng: &mut Mt19937_64,
+        sign_bias: i8,
+    ) -> Result<SimdBits<L>, String> {
+        let num_qubits = circuit.count_qubits();
+        let mut sim: TableauSimulator<L> = TableauSimulator::new(gate_data, rng.clone(), num_qubits, sign_bias);
+        sim.safe_do_circuit(circuit, 1)?;
+
+        let v = &sim.measurement_record.storage;
+        let mut result = SimdBits::new(v.len());
+        for k in 0..v.len() {
+            result.set(k, v[k]);
+        }
+        *rng = sim.rng.clone();
+        Ok(result)
+    }
+
+    /// Stim's `sample_stream`: reads an operation at a time and runs it, writing each result as soon as it is known.
+    /// Interactively, a refused line is reported and reading goes on.
+    pub fn sample_stream<F: FnMut(&[u8])>(
+        gate_data: &'g GateDataMap,
+        source: &mut Source<'_>,
+        format: SampleFormat,
+        interactive: bool,
+        rng: &mut Mt19937_64,
+        write: &mut F,
+    ) -> Result<(), String> {
+        let mut writer = MeasureRecordWriter::make(format)?;
+        let mut sim: TableauSimulator<L> = TableauSimulator::new(gate_data, rng.clone(), 1, 0);
+        loop {
+            let unprocessed = match Circuit::read_next(gate_data, source) {
+                Ok(c) => c,
+                Err(e) => {
+                    if !interactive {
+                        return Err(e);
+                    }
+                    eprintln!("\x1b[31m{e}\x1b[0m");
+                    continue;
+                }
+            };
+            if unprocessed.operations.len() == 0 {
+                break;
+            }
+            sim.ensure_large_enough_for_qubits(unprocessed.count_qubits());
+            let mut result = Ok(());
+            unprocessed.for_each_operation(&mut |op| {
+                if result.is_err() {
+                    return;
+                }
+                result = sim.do_gate(op);
+                sim.measurement_record.write_unwritten_results_to(&mut writer);
+                if interactive && op.count_measurement_results(gate_data) > 0 {
+                    writer.out.push(b'\n');
+                }
+                if !writer.out.is_empty() {
+                    write(&writer.out);
+                    writer.out.clear();
+                }
+            });
+            result?;
+        }
+        *rng = sim.rng.clone();
+        writer.write_end();
+        write(&writer.out);
+        Ok(())
+    }
+
+    /// Grows the state, if needed, to hold the given number of qubits. It must be called before a qubit is first
+    /// acted on.
+    pub fn ensure_large_enough_for_qubits(&mut self, num_qubits: usize) {
+        if num_qubits <= self.inv_state.num_qubits {
+            return;
+        }
+        self.inv_state.expand(num_qubits, 1.1);
+    }
+
+    /// Sets the size of the state. Qubits past it are collapsed and discarded.
+    pub fn set_num_qubits(&mut self, new_num_qubits: usize) {
+        if new_num_qubits >= self.inv_state.num_qubits {
+            self.ensure_large_enough_for_qubits(new_num_qubits);
+            return;
+        }
+
+        // Collapse qubits past the new size and ensure the internal state totally decouples them.
+        {
+            let mut temp_transposed = TableauTransposedRaii::new(&mut self.inv_state);
+            for q in new_num_qubits..temp_transposed.tableau.num_qubits {
+                TableauSimulator::<L>::collapse_isolate_qubit_z(&mut self.rng, self.sign_bias, q, &mut temp_transposed);
+            }
+        }
+
+        let old_state = core::mem::replace(&mut self.inv_state, Tableau::new(new_num_qubits));
+        self.inv_state.xs.signs.truncated_overwrite_from(&old_state.xs.signs.words, new_num_qubits);
+        self.inv_state.zs.signs.truncated_overwrite_from(&old_state.zs.signs.words, new_num_qubits);
+        for q in 0..new_num_qubits {
+            bits::truncated_overwrite_from(self.inv_state.xs.xt.row_mut(q), old_state.xs.xt.row(q), new_num_qubits);
+            bits::truncated_overwrite_from(self.inv_state.xs.zt.row_mut(q), old_state.xs.zt.row(q), new_num_qubits);
+            bits::truncated_overwrite_from(self.inv_state.zs.xt.row_mut(q), old_state.zs.xt.row(q), new_num_qubits);
+            bits::truncated_overwrite_from(self.inv_state.zs.zt.row_mut(q), old_state.zs.zt.row(q), new_num_qubits);
+        }
+    }
+
+    /// A vector simulator in a state that the current stabilizers fix.
+    pub fn to_vector_sim(&self) -> VectorSimulator {
+        let inv = self.inv_state.inverse(false);
+        let mut stabilizers = Vec::new();
+        for k in 0..inv.num_qubits {
+            stabilizers.push(inv.zs.row(k).to_owned_string());
+        }
+        VectorSimulator::from_stabilizers(self.gate_data, &stabilizers)
+    }
+
+    pub fn to_state_vector(&self, little_endian: bool) -> Vec<(f32, f32)> {
+        let mut sim = self.to_vector_sim();
+        let n = self.inv_state.num_qubits;
+        if !little_endian && n > 0 {
+            let mut q = 0;
+            while q < n - q - 1 {
+                sim.apply_gate2(self.gate_data, GateType::SWAP, q, n - q - 1);
+                q += 1;
+            }
+        }
+        sim.state
+    }
+
+    /// Collapses then records an observable.
+    pub fn measure_pauli_string(&mut self, pauli_string: PauliStringView<'_, L>, flip_probability: f64) -> Result<bool, String> {
+        if !(0.0 <= flip_probability && flip_probability <= 1.0) {
+            return Err("Need 0 <= flip_probability <= 1".to_string());
+        }
+        self.ensure_large_enough_for_qubits(pauli_string.num_qubits);
+
+        let mut targets = Vec::new();
+        for k in 0..pauli_string.num_qubits {
+            let x = pauli_string.x(k);
+            let z = pauli_string.z(k);
+            if x || z {
+                let mut target = GateTarget { data: k as u32 };
+                if x {
+                    target.data |= TARGET_PAULI_X_BIT;
+                }
+                if z {
+                    target.data |= TARGET_PAULI_Z_BIT;
+                }
+                targets.push(target);
+                targets.push(GateTarget::combiner());
+            }
+        }
+        let mut p = flip_probability;
+        if pauli_string.sign {
+            p = 1.0 - p;
+        }
+        if targets.is_empty() {
+            let result = bernoulli(p, &mut self.rng);
+            self.measurement_record.record_result(result);
+        } else {
+            targets.pop();
+            let args = [p];
+            self.do_MPP(CircuitInstruction::new(GateType::MPP, &args, &targets, ""))?;
+        }
+        Ok(self.measurement_record.lookback(1))
+    }
+
+    pub fn safe_do_circuit(&mut self, circuit: &Circuit, reps: u64) -> Result<(), String> {
+        self.ensure_large_enough_for_qubits(circuit.count_qubits());
+        let mut result = Ok(());
+        for _k in 0..reps {
+            circuit.for_each_operation(&mut |op| {
+                if result.is_ok() {
+                    result = self.do_gate(op);
+                }
+            });
+        }
+        result
+    }
+
+    pub fn do_operation_ensure_size(&mut self, operation: CircuitInstruction<'_>) -> Result<(), String> {
+        let mut n = 0usize;
+        for t in operation.targets.iter() {
+            if t.has_qubit_value() {
+                n = n.max(t.qubit_value() as usize + 1);
+            }
+        }
+        self.ensure_large_enough_for_qubits(n);
+        self.do_gate(operation)
+    }
+
+    pub fn apply_tableau(&mut self, tableau: &Tableau<L>, targets: &[usize]) {
+        self.inv_state.inplace_scatter_prepend(&tableau.inverse(false), targets);
+    }
+
+    pub fn canonical_stabilizers(&self) -> Vec<PauliString<L>> {
+        self.inv_state.inverse(false).stabilizers(true)
+    }
+
+    /// Stim throws from `single_cx` and `single_cy` when the controlled side is a bit; here that is looked for
+    /// before the instruction is run.
+    fn refuse_record_editing(&self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let written = match inst.gate_type {
+            GateType::CX | GateType::CY => 1,
+            GateType::XCZ | GateType::YCZ => 0,
+            _ => return Ok(()),
+        };
+        let mut k = 0;
+        while k < inst.targets.len() {
+            if inst.targets[k + written].data & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) != 0 {
+                return Err("Measurement record editing is not supported.".to_string());
+            }
+            k += 2;
+        }
+        Ok(())
+    }
+
+    /// Stim throws from the record on a lookback to before the first result; here it is looked for before the
+    /// instruction is run.
+    fn refuse_early_lookback(&self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        for t in inst.targets.iter() {
+            if t.data & TARGET_RECORD_BIT != 0 {
+                let lookback = (t.data & TARGET_VALUE_MASK) as usize;
+                if lookback == 0 || lookback > self.measurement_record.storage.len() {
+                    return Err("Referred to a measurement record before the beginning of time.".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn do_gate(&mut self, inst: CircuitInstruction<'_>) -> Result<(), String> {
+        self.refuse_record_editing(&inst)?;
+        self.refuse_early_lookback(&inst)?;
+        match inst.gate_type {
+            GateType::DETECTOR
+            | GateType::OBSERVABLE_INCLUDE
+            | GateType::TICK
+            | GateType::QUBIT_COORDS
+            | GateType::SHIFT_COORDS
+            | GateType::REPEAT => self.do_I(inst),
+            GateType::MX => self.do_MX(inst),
+            GateType::MY => self.do_MY(inst),
+            GateType::M => self.do_MZ(inst),
+            GateType::MRX => self.do_MRX(inst),
+            GateType::MRY => self.do_MRY(inst),
+            GateType::MR => self.do_MRZ(inst),
+            GateType::RX => self.do_RX(inst),
+            GateType::RY => self.do_RY(inst),
+            GateType::R => self.do_RZ(inst),
+            GateType::MPP => return self.do_MPP(inst),
+            GateType::SPP => return self.do_SPP(inst),
+            GateType::SPP_DAG => return self.do_SPP_DAG(inst),
+            GateType::MXX => self.do_MXX(inst),
+            GateType::MYY => self.do_MYY(inst),
+            GateType::MZZ => self.do_MZZ(inst),
+            GateType::MPAD => self.do_MPAD(inst),
+            GateType::XCX => self.do_XCX(inst),
+            GateType::XCY => self.do_XCY(inst),
+            GateType::XCZ => self.do_XCZ(inst),
+            GateType::YCX => self.do_YCX(inst),
+            GateType::YCY => self.do_YCY(inst),
+            GateType::YCZ => self.do_YCZ(inst),
+            GateType::CX => self.do_ZCX(inst),
+            GateType::CY => self.do_ZCY(inst),
+            GateType::CZ => self.do_ZCZ(inst),
+            GateType::H => self.do_H_XZ(inst),
+            GateType::H_XY => self.do_H_XY(inst),
+            GateType::H_YZ => self.do_H_YZ(inst),
+            GateType::H_NXY => self.do_H_NXY(inst),
+            GateType::H_NXZ => self.do_H_NXZ(inst),
+            GateType::H_NYZ => self.do_H_NYZ(inst),
+            GateType::DEPOLARIZE1 => self.do_DEPOLARIZE1(inst),
+            GateType::DEPOLARIZE2 => self.do_DEPOLARIZE2(inst),
+            GateType::X_ERROR => self.do_X_ERROR(inst),
+            GateType::Y_ERROR => self.do_Y_ERROR(inst),
+            GateType::Z_ERROR => self.do_Z_ERROR(inst),
+            GateType::PAULI_CHANNEL_1 => self.do_PAULI_CHANNEL_1(inst),
+            GateType::PAULI_CHANNEL_2 => self.do_PAULI_CHANNEL_2(inst),
+            GateType::E => self.do_CORRELATED_ERROR(inst),
+            GateType::ELSE_CORRELATED_ERROR => self.do_ELSE_CORRELATED_ERROR(inst),
+            GateType::I | GateType::II | GateType::I_ERROR | GateType::II_ERROR => self.do_I(inst),
+            GateType::X => self.do_X(inst),
+            GateType::Y => self.do_Y(inst),
+            GateType::Z => self.do_Z(inst),
+            GateType::C_XYZ => self.do_C_XYZ(inst),
+            GateType::C_NXYZ => self.do_C_NXYZ(inst),
+            GateType::C_XNYZ => self.do_C_XNYZ(inst),
+            GateType::C_XYNZ => self.do_C_XYNZ(inst),
+            GateType::C_ZYX => self.do_C_ZYX(inst),
+            GateType::C_NZYX => self.do_C_NZYX(inst),
+            GateType::C_ZNYX => self.do_C_ZNYX(inst),
+            GateType::C_ZYNX => self.do_C_ZYNX(inst),
+            GateType::SQRT_X => self.do_SQRT_X(inst),
+            GateType::SQRT_X_DAG => self.do_SQRT_X_DAG(inst),
+            GateType::SQRT_Y => self.do_SQRT_Y(inst),
+            GateType::SQRT_Y_DAG => self.do_SQRT_Y_DAG(inst),
+            GateType::S => self.do_SQRT_Z(inst),
+            GateType::S_DAG => self.do_SQRT_Z_DAG(inst),
+            GateType::SQRT_XX => self.do_SQRT_XX(inst),
+            GateType::SQRT_XX_DAG => self.do_SQRT_XX_DAG(inst),
+            GateType::SQRT_YY => self.do_SQRT_YY(inst),
+            GateType::SQRT_YY_DAG => self.do_SQRT_YY_DAG(inst),
+            GateType::SQRT_ZZ => self.do_SQRT_ZZ(inst),
+            GateType::SQRT_ZZ_DAG => self.do_SQRT_ZZ_DAG(inst),
+            GateType::SWAP => self.do_SWAP(inst),
+            GateType::ISWAP => self.do_ISWAP(inst),
+            GateType::ISWAP_DAG => self.do_ISWAP_DAG(inst),
+            GateType::CXSWAP => self.do_CXSWAP(inst),
+            GateType::CZSWAP => self.do_CZSWAP(inst),
+            GateType::SWAPCX => self.do_SWAPCX(inst),
+            GateType::HERALDED_ERASE => self.do_HERALDED_ERASE(inst),
+            GateType::HERALDED_PAULI_CHANNEL_1 => self.do_HERALDED_PAULI_CHANNEL_1(inst),
+            _ => return Err(format!("Not implemented by TableauSimulator::do_gate: {}", self.gate_data.get(inst.gate_type).name)),
+        }
+        Ok(())
+    }
+
+    pub fn do_MPP(&mut self, target_data: CircuitInstruction<'_>) -> Result<(), String> {
+        let n = self.inv_state.num_qubits;
+        let mut inner = Ok(());
+        decompose_mpp_operation(&target_data, n, &mut |inst| {
+            if inner.is_ok() {
+                inner = self.do_gate(inst);
+            }
+        })?;
+        inner
+    }
+
+    pub fn do_SPP(&mut self, target_data: CircuitInstruction<'_>) -> Result<(), String> {
+        let n = self.inv_state.num_qubits;
+        let mut inner = Ok(());
+        decompose_spp_or_spp_dag_operation(&target_data, n, false, &mut |inst| {
+            if inner.is_ok() {
+                inner = self.do_gate(inst);
+            }
+        })?;
+        inner
+    }
+
+    pub fn do_SPP_DAG(&mut self, target_data: CircuitInstruction<'_>) -> Result<(), String> {
+        // The decomposition inverts the sign for SPP_DAG itself.
+        self.do_SPP(target_data)
+    }
+
+    fn postselect_helper(
+        &mut self,
+        targets: &[GateTarget],
+        desired_result: bool,
+        basis_change_gate: GateType,
+        false_name: &str,
+        true_name: &str,
+    ) -> Result<(), String> {
+        // Postselection draws nothing, so the order is Stim's `std::set`'s.
+        let mut unique_targets: Vec<GateTarget> = targets.to_vec();
+        unique_targets.sort_by_key(|t| t.data);
+        unique_targets.dedup();
+
+        let mut finished = 0;
+        self.do_gate(CircuitInstruction::new(basis_change_gate, &[], &unique_targets, ""))?;
+        {
+            let old_bias = self.sign_bias;
+            self.sign_bias = if desired_result { -1 } else { 1 };
+            let mut temp_transposed = TableauTransposedRaii::new(&mut self.inv_state);
+            while finished < targets.len() {
+                let q = targets[finished].qubit_value() as usize;
+                TableauSimulator::<L>::collapse_qubit_z(&mut self.rng, self.sign_bias, q, &mut temp_transposed);
+                if temp_transposed.tableau.zs.signs.get(q) != desired_result {
+                    break;
+                }
+                finished += 1;
+            }
+            self.sign_bias = old_bias;
+        }
+        self.do_gate(CircuitInstruction::new(basis_change_gate, &[], &unique_targets, ""))?;
+
+        if finished < targets.len() {
+            let mut msg = String::from("The requested postselection was impossible.\n");
+            let desired = if desired_result { true_name } else { false_name };
+            let other = if desired_result { false_name } else { true_name };
+            msg.push_str(&format!("Desired state: |{desired}>\n"));
+            msg.push_str(&format!("Qubit {} is in the perpendicular state |{other}>\n", targets[finished].target_str()));
+            if finished > 0 {
+                msg.push_str(&format!("{finished} of the requested postselections were finished ("));
+                for k in 0..finished {
+                    msg.push_str(&format!("qubit {}, ", targets[k].target_str()));
+                }
+                msg.push_str("[failed here])\n");
+            }
+            return Err(msg);
+        }
+        Ok(())
+    }
+
+    /// Turns the observable into Z on one of its qubits, or back again.
+    fn try_isolate_observable_to_qubit_z(&mut self, observable: PauliStringView<'_, L>, undo: bool) -> Option<usize> {
+        let mut pivot: Option<usize> = None;
+        let inv_state = &mut self.inv_state;
+        observable.for_each_active_pauli(&mut |q| {
+            let p = observable.x(q) as u8 + observable.z(q) as u8 * 2;
+            match pivot {
+                None => {
+                    pivot = Some(q);
+                    if !undo {
+                        if p == 1 {
+                            inv_state.prepend_H_XZ(q);
+                        } else if p == 3 {
+                            inv_state.prepend_H_YZ(q);
+                        }
+                        if observable.sign {
+                            inv_state.prepend_X(q);
+                        }
+                    }
+                }
+                Some(first) => {
+                    if p == 1 {
+                        inv_state.prepend_XCX(first, q);
+                    } else if p == 2 {
+                        inv_state.prepend_XCZ(first, q);
+                    } else if p == 3 {
+                        inv_state.prepend_XCY(first, q);
+                    }
+                }
+            }
+        });
+        if undo {
+            if let Some(q) = pivot {
+                let p = observable.x(q) as u8 + observable.z(q) as u8 * 2;
+                if observable.sign {
+                    self.inv_state.prepend_X(q);
+                }
+                if p == 1 {
+                    self.inv_state.prepend_H_XZ(q);
+                } else if p == 3 {
+                    self.inv_state.prepend_H_YZ(q);
+                }
+            }
+        }
+        pivot
+    }
+
+    /// Forces a desired measurement result, or says that it was impossible.
+    pub fn postselect_observable(&mut self, observable: PauliStringView<'_, L>, desired_result: bool) -> Result<(), String> {
+        self.ensure_large_enough_for_qubits(observable.num_qubits);
+
+        let pivot = self.try_isolate_observable_to_qubit_z(observable, false);
+        let mut expected: i8 = match pivot {
+            Some(q) => self.peek_z(q),
+            None => {
+                if observable.sign {
+                    -1
+                } else {
+                    1
+                }
+            }
+        };
+        if desired_result {
+            expected = -expected;
+        }
+
+        let mut result = Ok(());
+        if let Some(q) = pivot {
+            if expected != -1 {
+                result = self.postselect_z(&[GateTarget { data: q as u32 }], desired_result);
+            }
+        }
+        self.try_isolate_observable_to_qubit_z(observable, true);
+        result?;
+
+        if expected == -1 {
+            let wanted = if desired_result { "-1" } else { "+1" };
+            let is = if desired_result { "+1" } else { "-1" };
+            return Err(format!(
+                "It's impossible to postselect into the {wanted} eigenstate of {} because the system is deterministically in the {is} eigenstate.",
+                observable.text()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn postselect_x(&mut self, targets: &[GateTarget], desired_result: bool) -> Result<(), String> {
+        self.postselect_helper(targets, desired_result, GateType::H, "+", "-")
+    }
+
+    pub fn postselect_y(&mut self, targets: &[GateTarget], desired_result: bool) -> Result<(), String> {
+        self.postselect_helper(targets, desired_result, GateType::H_YZ, "i", "-i")
+    }
+
+    pub fn postselect_z(&mut self, targets: &[GateTarget], desired_result: bool) -> Result<(), String> {
+        self.postselect_helper(targets, desired_result, GateType::I, "0", "1")
+    }
+
+    fn y_sign(&self, q: usize) -> bool {
+        self.inv_state.eval_y_obs(q).sign
+    }
+
+    fn record(&mut self, sign: bool, target: GateTarget) {
+        self.measurement_record.record_result(sign ^ target.is_inverted_result_target());
+    }
+
+    pub fn do_MX(&mut self, target_data: CircuitInstruction<'_>) {
+        // Ensure measurement observables are collapsed.
+        self.collapse_x(target_data.targets, 1);
+
+        // Record measurement results.
+        for &t in target_data.targets.iter() {
+            let q = t.qubit_value() as usize;
+            let b = self.inv_state.xs.signs.get(q);
+            self.record(b, t);
+        }
+        self.noisify_new_measurements_of(&target_data);
+    }
+
+    pub fn do_MY(&mut self, target_data: CircuitInstruction<'_>) {
+        self.collapse_y(target_data.targets, 1);
+        for &t in target_data.targets.iter() {
+            let b = self.y_sign(t.qubit_value() as usize);
+            self.record(b, t);
+        }
+        self.noisify_new_measurements_of(&target_data);
+    }
+
+    pub fn do_MZ(&mut self, target_data: CircuitInstruction<'_>) {
+        self.collapse_z(target_data.targets, 1);
+        for &t in target_data.targets.iter() {
+            let q = t.qubit_value() as usize;
+            let b = self.inv_state.zs.signs.get(q);
+            self.record(b, t);
+        }
+        self.noisify_new_measurements_of(&target_data);
+    }
+
+    fn record_pairs(&mut self, inst: &CircuitInstruction<'_>, signs_of: GateType) {
+        let mut k = 0;
+        while k < inst.targets.len() {
+            let t1 = inst.targets[k];
+            let t2 = inst.targets[k + 1];
+            let q = t1.qubit_value() as usize;
+            let flipped = t1.is_inverted_result_target() ^ t2.is_inverted_result_target();
+            let sign = match signs_of {
+                GateType::MXX => self.inv_state.xs.signs.get(q),
+                GateType::MYY => self.y_sign(q),
+                _ => self.inv_state.zs.signs.get(q),
+            };
+            self.measurement_record.record_result(sign ^ flipped);
+            k += 2;
+        }
+        self.noisify_new_measurements(inst.args, inst.targets.len() / 2);
+    }
+
+    fn do_MXX_disjoint_controls_segment(&mut self, inst: CircuitInstruction<'_>) {
+        // Transform from 2 qubit measurements to single qubit measurements.
+        self.do_ZCX(CircuitInstruction::new(GateType::CX, &[], inst.targets, ""));
+        // Ensure measurement observables are collapsed.
+        self.collapse_x(inst.targets, 2);
+        self.record_pairs(&inst, GateType::MXX);
+        // Untransform from single qubit measurements back to 2 qubit measurements.
+        self.do_ZCX(CircuitInstruction::new(GateType::CX, &[], inst.targets, ""));
+    }
+
+    fn do_MYY_disjoint_controls_segment(&mut self, inst: CircuitInstruction<'_>) {
+        self.do_ZCY(CircuitInstruction::new(GateType::CY, &[], inst.targets, ""));
+        self.collapse_y(inst.targets, 2);
+        self.record_pairs(&inst, GateType::MYY);
+        self.do_ZCY(CircuitInstruction::new(GateType::CY, &[], inst.targets, ""));
+    }
+
+    fn do_MZZ_disjoint_controls_segment(&mut self, inst: CircuitInstruction<'_>) {
+        self.do_XCZ(CircuitInstruction::new(GateType::XCZ, &[], inst.targets, ""));
+        self.collapse_z(inst.targets, 2);
+        self.record_pairs(&inst, GateType::MZZ);
+        self.do_XCZ(CircuitInstruction::new(GateType::XCZ, &[], inst.targets, ""));
+    }
+
+    pub fn do_MXX(&mut self, inst: CircuitInstruction<'_>) {
+        let n = self.inv_state.num_qubits;
+        decompose_pair_instruction_into_disjoint_segments(&inst, n, &mut |segment| {
+            self.do_MXX_disjoint_controls_segment(segment);
+        });
+    }
+
+    pub fn do_MYY(&mut self, inst: CircuitInstruction<'_>) {
+        let n = self.inv_state.num_qubits;
+        decompose_pair_instruction_into_disjoint_segments(&inst, n, &mut |segment| {
+            self.do_MYY_disjoint_controls_segment(segment);
+        });
+    }
+
+    pub fn do_MZZ(&mut self, inst: CircuitInstruction<'_>) {
+        let n = self.inv_state.num_qubits;
+        decompose_pair_instruction_into_disjoint_segments(&inst, n, &mut |segment| {
+            self.do_MZZ_disjoint_controls_segment(segment);
+        });
+    }
+
+    pub fn do_MPAD(&mut self, inst: CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            self.measurement_record.record_result(t.qubit_value() != 0);
+        }
+        self.noisify_new_measurements_of(&inst);
+    }
+
+    // Note: the resets can't be grouped, because the same qubit may appear twice.
+    pub fn do_MRX(&mut self, target_data: CircuitInstruction<'_>) {
+        self.collapse_x(target_data.targets, 1);
+        // Record measurement results while triggering resets.
+        for &t in target_data.targets.iter() {
+            let q = t.qubit_value() as usize;
+            let b = self.inv_state.xs.signs.get(q);
+            self.record(b, t);
+            self.inv_state.xs.signs.set(q, false);
+            self.inv_state.zs.signs.set(q, false);
+        }
+        self.noisify_new_measurements_of(&target_data);
+    }
+
+    pub fn do_MRY(&mut self, target_data: CircuitInstruction<'_>) {
+        self.collapse_y(target_data.targets, 1);
+        for &t in target_data.targets.iter() {
+            let q = t.qubit_value() as usize;
+            let cur_sign = self.y_sign(q);
+            self.record(cur_sign, t);
+            xor_sign(&mut self.inv_state.zs.signs, q, cur_sign);
+        }
+        self.noisify_new_measurements_of(&target_data);
+    }
+
+    pub fn do_MRZ(&mut self, target_data: CircuitInstruction<'_>) {
+        self.collapse_z(target_data.targets, 1);
+        for &t in target_data.targets.iter() {
+            let q = t.qubit_value() as usize;
+            let b = self.inv_state.zs.signs.get(q);
+            self.record(b, t);
+            self.inv_state.xs.signs.set(q, false);
+            self.inv_state.zs.signs.set(q, false);
+        }
+        self.noisify_new_measurements_of(&target_data);
+    }
+
+    fn noisify_new_measurements(&mut self, args: &[f64], num_targets: usize) {
+        if args.is_empty() {
+            return;
+        }
+        let last = self.measurement_record.storage.len().wrapping_sub(1);
+        let storage = &mut self.measurement_record.storage;
+        RareErrorIterator::for_samples(args[0], num_targets, &mut self.rng, |k, _| {
+            storage[last - k] = !storage[last - k];
+        });
+    }
+
+    fn noisify_new_measurements_of(&mut self, inst: &CircuitInstruction<'_>) {
+        self.noisify_new_measurements(inst.args, inst.targets.len());
+    }
+
+    pub fn do_RX(&mut self, target_data: CircuitInstruction<'_>) {
+        // Collapse the qubits to be reset.
+        self.collapse_x(target_data.targets, 1);
+        // Force the collapsed qubits into the ground state.
+        for t in target_data.targets.iter() {
+            let q = t.data as usize;
+            self.inv_state.xs.signs.set(q, false);
+            self.inv_state.zs.signs.set(q, false);
+        }
+    }
+
+    pub fn do_RY(&mut self, target_data: CircuitInstruction<'_>) {
+        self.collapse_y(target_data.targets, 1);
+        for t in target_data.targets.iter() {
+            let q = t.data as usize;
+            self.inv_state.xs.signs.set(q, false);
+            self.inv_state.zs.signs.set(q, false);
+            let y = self.y_sign(q);
+            xor_sign(&mut self.inv_state.zs.signs, q, y);
+        }
+    }
+
+    pub fn do_RZ(&mut self, target_data: CircuitInstruction<'_>) {
+        self.collapse_z(target_data.targets, 1);
+        for t in target_data.targets.iter() {
+            let q = t.data as usize;
+            self.inv_state.xs.signs.set(q, false);
+            self.inv_state.zs.signs.set(q, false);
+        }
+    }
+
+    pub fn do_I(&mut self, _target_data: CircuitInstruction<'_>) {}
+
+    fn single_qubit<F: Fn(&mut Tableau<L>, usize)>(&mut self, inst: CircuitInstruction<'_>, prepend: F) {
+        for t in inst.targets.iter() {
+            prepend(&mut self.inv_state, t.data as usize);
+        }
+    }
+
+    fn two_qubit<F: Fn(&mut Tableau<L>, usize, usize)>(&mut self, inst: CircuitInstruction<'_>, prepend: F) {
+        assert!(inst.targets.len() & 1 == 0);
+        let mut k = 0;
+        while k < inst.targets.len() {
+            prepend(&mut self.inv_state, inst.targets[k].data as usize, inst.targets[k + 1].data as usize);
+            k += 2;
+        }
+    }
+
+    pub fn do_H_XZ(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_H_XZ(q));
+    }
+
+    pub fn do_H_XY(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_H_XY(q));
+    }
+
+    pub fn do_H_YZ(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_H_YZ(q));
+    }
+
+    pub fn do_H_NXY(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_H_NXY(q));
+    }
+
+    pub fn do_H_NXZ(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_H_NXZ(q));
+    }
+
+    pub fn do_H_NYZ(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_H_NYZ(q));
+    }
+
+    // The gates below that name their inverse do so because the tableau tracked is the inverse one.
+
+    pub fn do_C_XYZ(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_C_ZYX(q));
+    }
+
+    pub fn do_C_NXYZ(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_C_ZYNX(q));
+    }
+
+    pub fn do_C_XNYZ(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_C_ZNYX(q));
+    }
+
+    pub fn do_C_XYNZ(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_C_NZYX(q));
+    }
+
+    pub fn do_C_ZYX(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_C_XYZ(q));
+    }
+
+    pub fn do_C_NZYX(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_C_XYNZ(q));
+    }
+
+    pub fn do_C_ZNYX(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_C_XNYZ(q));
+    }
+
+    pub fn do_C_ZYNX(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_C_NXYZ(q));
+    }
+
+    pub fn do_SQRT_Z(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_SQRT_Z_DAG(q));
+    }
+
+    pub fn do_SQRT_Z_DAG(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_SQRT_Z(q));
+    }
+
+    pub fn do_SQRT_X(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_SQRT_X_DAG(q));
+    }
+
+    pub fn do_SQRT_X_DAG(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_SQRT_X(q));
+    }
+
+    pub fn do_SQRT_Y(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_SQRT_Y_DAG(q));
+    }
+
+    pub fn do_SQRT_Y_DAG(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_SQRT_Y(q));
+    }
+
+    /// The bloch vector of a qubit, or the identity if it is entangled.
+    pub fn peek_bloch(&self, target: usize) -> PauliString<L> {
+        let x = self.inv_state.xs.row(target);
+        let z = self.inv_state.zs.row(target);
+
+        let mut result = PauliString::new(1);
+        if !bits::not_zero(x.xs) {
+            result.sign = x.sign;
+            result.xs.set(0, true);
+        } else if !bits::not_zero(z.xs) {
+            result.sign = z.sign;
+            result.zs.set(0, true);
+        } else if bits::equals(x.xs, z.xs) {
+            result.sign = self.y_sign(target);
+            result.xs.set(0, true);
+            result.zs.set(0, true);
+        }
+
+        result
+    }
+
+    pub fn peek_x(&self, target: usize) -> i8 {
+        let x = self.inv_state.xs.row(target);
+        if bits::not_zero(x.xs) { 0 } else if x.sign { -1 } else { 1 }
+    }
+
+    pub fn peek_y(&self, target: usize) -> i8 {
+        let y = self.inv_state.eval_y_obs(target);
+        if y.xs.not_zero() { 0 } else if y.sign { -1 } else { 1 }
+    }
+
+    pub fn peek_z(&self, target: usize) -> i8 {
+        let z = self.inv_state.zs.row(target);
+        if bits::not_zero(z.xs) { 0 } else if z.sign { -1 } else { 1 }
+    }
+
+    pub fn read_measurement_record(&self, encoded_target: u32) -> bool {
+        if encoded_target & TARGET_SWEEP_BIT != 0 {
+            // Shot-to-shot variation is not supported by the tableau simulator.
+            return false;
+        }
+        assert!(encoded_target & TARGET_RECORD_BIT != 0);
+        self.measurement_record.lookback((encoded_target ^ TARGET_RECORD_BIT) as usize)
+    }
+
+    pub fn single_cx(&mut self, c: u32, t: u32) {
+        let c = c & !TARGET_INVERTED_BIT;
+        let t = t & !TARGET_INVERTED_BIT;
+        if (c | t) & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 {
+            self.inv_state.prepend_ZCX(c as usize, t as usize);
+        } else if t & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) != 0 {
+            panic!("Measurement record editing is not supported.");
+        } else if self.read_measurement_record(c) {
+            self.inv_state.prepend_X(t as usize);
+        }
+    }
+
+    pub fn single_cy(&mut self, c: u32, t: u32) {
+        let c = c & !TARGET_INVERTED_BIT;
+        let t = t & !TARGET_INVERTED_BIT;
+        if (c | t) & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 {
+            self.inv_state.prepend_ZCY(c as usize, t as usize);
+        } else if t & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) != 0 {
+            panic!("Measurement record editing is not supported.");
+        } else if self.read_measurement_record(c) {
+            self.inv_state.prepend_Y(t as usize);
+        }
+    }
+
+    pub fn do_ZCX(&mut self, inst: CircuitInstruction<'_>) {
+        assert!(inst.targets.len() & 1 == 0);
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.single_cx(inst.targets[k].data, inst.targets[k + 1].data);
+            k += 2;
+        }
+    }
+
+    pub fn do_ZCY(&mut self, inst: CircuitInstruction<'_>) {
+        assert!(inst.targets.len() & 1 == 0);
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.single_cy(inst.targets[k].data, inst.targets[k + 1].data);
+            k += 2;
+        }
+    }
+
+    pub fn do_ZCZ(&mut self, inst: CircuitInstruction<'_>) {
+        assert!(inst.targets.len() & 1 == 0);
+        let classical = TARGET_RECORD_BIT | TARGET_SWEEP_BIT;
+        let mut k = 0;
+        while k < inst.targets.len() {
+            let q1 = inst.targets[k].data & !TARGET_INVERTED_BIT;
+            let q2 = inst.targets[k + 1].data & !TARGET_INVERTED_BIT;
+            if (q1 | q2) & classical == 0 {
+                self.inv_state.prepend_ZCZ(q1 as usize, q2 as usize);
+            } else if q2 & classical == 0 {
+                if self.read_measurement_record(q1) {
+                    self.inv_state.prepend_Z(q2 as usize);
+                }
+            } else if q1 & classical == 0 {
+                if self.read_measurement_record(q2) {
+                    self.inv_state.prepend_Z(q1 as usize);
+                }
+            }
+            // Both targets are bits: no effect.
+            k += 2;
+        }
+    }
+
+    pub fn do_XCZ(&mut self, inst: CircuitInstruction<'_>) {
+        assert!(inst.targets.len() & 1 == 0);
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.single_cx(inst.targets[k + 1].data, inst.targets[k].data);
+            k += 2;
+        }
+    }
+
+    pub fn do_YCZ(&mut self, inst: CircuitInstruction<'_>) {
+        assert!(inst.targets.len() & 1 == 0);
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.single_cy(inst.targets[k + 1].data, inst.targets[k].data);
+            k += 2;
+        }
+    }
+
+    pub fn do_SWAP(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_SWAP(a, b));
+    }
+
+    pub fn do_CXSWAP(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| {
+            s.prepend_ZCX(b, a);
+            s.prepend_ZCX(a, b);
+        });
+    }
+
+    pub fn do_CZSWAP(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| {
+            s.prepend_ZCZ(a, b);
+            s.prepend_SWAP(b, a);
+        });
+    }
+
+    pub fn do_SWAPCX(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| {
+            s.prepend_ZCX(a, b);
+            s.prepend_ZCX(b, a);
+        });
+    }
+
+    pub fn do_ISWAP(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_ISWAP_DAG(a, b));
+    }
+
+    pub fn do_ISWAP_DAG(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_ISWAP(a, b));
+    }
+
+    pub fn do_XCX(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_XCX(a, b));
+    }
+
+    pub fn do_XCY(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_XCY(a, b));
+    }
+
+    pub fn do_YCX(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_YCX(a, b));
+    }
+
+    pub fn do_YCY(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_YCY(a, b));
+    }
+
+    pub fn do_SQRT_ZZ(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_SQRT_ZZ_DAG(a, b));
+    }
+
+    pub fn do_SQRT_ZZ_DAG(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_SQRT_ZZ(a, b));
+    }
+
+    pub fn do_SQRT_YY(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_SQRT_YY_DAG(a, b));
+    }
+
+    pub fn do_SQRT_YY_DAG(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_SQRT_YY(a, b));
+    }
+
+    pub fn do_SQRT_XX(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_SQRT_XX_DAG(a, b));
+    }
+
+    pub fn do_SQRT_XX_DAG(&mut self, inst: CircuitInstruction<'_>) {
+        self.two_qubit(inst, |s, a, b| s.prepend_SQRT_XX(a, b));
+    }
+
+    pub fn do_DEPOLARIZE1(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        let inv_state = &mut self.inv_state;
+        RareErrorIterator::for_samples(inst.args[0], targets.len(), &mut self.rng, |s, rng| {
+            let q = targets[s].data as usize;
+            let p = 1 + (rng.next_u64() % 3);
+            xor_sign(&mut inv_state.xs.signs, q, p & 1 != 0);
+            xor_sign(&mut inv_state.zs.signs, q, p & 2 != 0);
+        });
+    }
+
+    pub fn do_DEPOLARIZE2(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        assert!(targets.len() & 1 == 0);
+        let inv_state = &mut self.inv_state;
+        RareErrorIterator::for_samples(inst.args[0], targets.len() >> 1, &mut self.rng, |s, rng| {
+            let p = 1 + (rng.next_u64() % 15);
+            let q1 = targets[s << 1].data as usize;
+            let q2 = targets[1 | (s << 1)].data as usize;
+            xor_sign(&mut inv_state.xs.signs, q1, p & 1 != 0);
+            xor_sign(&mut inv_state.zs.signs, q1, p & 2 != 0);
+            xor_sign(&mut inv_state.xs.signs, q2, p & 4 != 0);
+            xor_sign(&mut inv_state.zs.signs, q2, p & 8 != 0);
+        });
+    }
+
+    /// Records a false result for each target and returns where they start.
+    fn record_heralds(&mut self, count: usize) -> usize {
+        let offset = self.measurement_record.storage.len();
+        for _k in 0..count {
+            self.measurement_record.record_result(false);
+        }
+        offset
+    }
+
+    pub fn do_HERALDED_ERASE(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        let offset = self.record_heralds(targets.len());
+        let inv_state = &mut self.inv_state;
+        let storage = &mut self.measurement_record.storage;
+        let mut rng_buf = 0u64;
+        let mut buf_size = 0u32;
+        RareErrorIterator::for_samples(inst.args[0], targets.len(), &mut self.rng, |target, rng| {
+            let qubit = targets[target].qubit_value() as usize;
+            if buf_size == 0 {
+                rng_buf = rng.next_u64();
+                buf_size = 64;
+            }
+            xor_sign(&mut inv_state.xs.signs, qubit, rng_buf & 1 != 0);
+            xor_sign(&mut inv_state.zs.signs, qubit, rng_buf & 2 != 0);
+            storage[offset + target] = true;
+            rng_buf >>= 2;
+            buf_size -= 2;
+        });
+    }
+
+    pub fn do_HERALDED_PAULI_CHANNEL_1(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        let offset = self.record_heralds(targets.len());
+
+        let hi = inst.args[0];
+        let hx = inst.args[1];
+        let hy = inst.args[2];
+        let hz = inst.args[3];
+        let ht = (hi + hx + hy + hz).min(1.0);
+        let mut conditionals = [hx, hy, hz];
+        if ht != 0.0 {
+            for c in conditionals.iter_mut() {
+                *c /= ht;
+            }
+        }
+        // Each hit applies its Pauli channel at once, between the draws of the hits.
+        if ht == 0.0 {
+            return;
+        }
+        let mut skipper = RareErrorIterator::new(ht as f32);
+        loop {
+            let target = skipper.next(&mut self.rng);
+            if target >= targets.len() {
+                break;
+            }
+            self.measurement_record.storage[offset + target] = true;
+            self.do_PAULI_CHANNEL_1(CircuitInstruction::new(
+                GateType::PAULI_CHANNEL_1,
+                &conditionals,
+                &targets[target..target + 1],
+                "",
+            ));
+        }
+    }
+
+    pub fn do_X_ERROR(&mut self, inst: CircuitInstruction<'_>) {
+        self.pauli_error(inst, false, true);
+    }
+
+    pub fn do_Y_ERROR(&mut self, inst: CircuitInstruction<'_>) {
+        self.pauli_error(inst, true, true);
+    }
+
+    pub fn do_Z_ERROR(&mut self, inst: CircuitInstruction<'_>) {
+        self.pauli_error(inst, true, false);
+    }
+
+    fn pauli_error(&mut self, inst: CircuitInstruction<'_>, flip_x_sign: bool, flip_z_sign: bool) {
+        let targets = inst.targets;
+        let inv_state = &mut self.inv_state;
+        RareErrorIterator::for_samples(inst.args[0], targets.len(), &mut self.rng, |s, _| {
+            let q = targets[s].data as usize;
+            xor_sign(&mut inv_state.xs.signs, q, flip_x_sign);
+            xor_sign(&mut inv_state.zs.signs, q, flip_z_sign);
+        });
+    }
+
+    /// `perform_pauli_errors_via_correlated_errors<q>`.
+    fn pauli_channel(&mut self, inst: CircuitInstruction<'_>, q: usize) {
+        let saved = self.last_correlated_error_occurred;
+        let mut k = 0;
+        while k < inst.targets.len() {
+            self.last_correlated_error_occurred = false;
+            let mut used_probability = 0.0;
+            for pauli in 1..(1usize << (2 * q)) {
+                let p = inst.args[pauli - 1];
+                if p == 0.0 {
+                    continue;
+                }
+                let remaining = 1.0 - used_probability;
+                let conditional = if remaining <= 0.0 {
+                    0.0
+                } else if remaining <= p {
+                    1.0
+                } else {
+                    p / remaining
+                };
+                used_probability += p;
+
+                let mut targets = Vec::new();
+                for j in 0..q {
+                    let mut t = inst.targets[k + j];
+                    let z = (pauli >> (2 * (q - j - 1))) & 2 != 0;
+                    let y = (pauli >> (2 * (q - j - 1))) & 1 != 0;
+                    if z ^ y {
+                        t.data |= TARGET_PAULI_X_BIT;
+                    }
+                    if z {
+                        t.data |= TARGET_PAULI_Z_BIT;
+                    }
+                    targets.push(t);
+                }
+                let args = [conditional];
+                self.do_ELSE_CORRELATED_ERROR(CircuitInstruction::new(GateType::E, &args, &targets, ""));
+            }
+            k += q;
+        }
+        self.last_correlated_error_occurred = saved;
+    }
+
+    pub fn do_PAULI_CHANNEL_1(&mut self, inst: CircuitInstruction<'_>) {
+        self.pauli_channel(inst, 1);
+    }
+
+    pub fn do_PAULI_CHANNEL_2(&mut self, inst: CircuitInstruction<'_>) {
+        self.pauli_channel(inst, 2);
+    }
+
+    pub fn do_CORRELATED_ERROR(&mut self, inst: CircuitInstruction<'_>) {
+        self.last_correlated_error_occurred = false;
+        self.do_ELSE_CORRELATED_ERROR(inst);
+    }
+
+    pub fn do_ELSE_CORRELATED_ERROR(&mut self, inst: CircuitInstruction<'_>) {
+        if self.last_correlated_error_occurred {
+            return;
+        }
+        self.last_correlated_error_occurred = bernoulli(inst.args[0], &mut self.rng);
+        if !self.last_correlated_error_occurred {
+            return;
+        }
+        for qxz in inst.targets.iter() {
+            let q = qxz.qubit_value() as usize;
+            if qxz.data & TARGET_PAULI_X_BIT != 0 {
+                self.inv_state.prepend_X(q);
+            }
+            if qxz.data & TARGET_PAULI_Z_BIT != 0 {
+                self.inv_state.prepend_Z(q);
+            }
+        }
+    }
+
+    pub fn do_X(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_X(q));
+    }
+
+    pub fn do_Y(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_Y(q));
+    }
+
+    pub fn do_Z(&mut self, inst: CircuitInstruction<'_>) {
+        self.single_qubit(inst, |s, q| s.prepend_Z(q));
+    }
+
+    /// The qubits at every `stride`th target that `deterministic` says need collapsing, each once, in the order
+    /// written (rule D1 (docs/DESIGN.md)).
+    fn collapse_list<F: Fn(&Self, usize) -> bool>(&self, targets: &[GateTarget], stride: usize, deterministic: F) -> Vec<GateTarget> {
+        let mut seen = vec![false; self.inv_state.num_qubits];
+        let mut result = Vec::new();
+        let mut k = 0;
+        while k < targets.len() {
+            let q = (targets[k].data & TARGET_VALUE_MASK) as usize;
+            if !deterministic(self, q) && !seen[q] {
+                seen[q] = true;
+                result.push(GateTarget { data: q as u32 });
+            }
+            k += stride;
+        }
+        if self.sign_bias != 0 {
+            result.sort_by_key(|t| t.data);
+        }
+        result
+    }
+
+    fn collapse_all(&mut self, targets: &[GateTarget]) {
+        let mut temp_transposed = TableauTransposedRaii::new(&mut self.inv_state);
+        for t in targets.iter() {
+            TableauSimulator::<L>::collapse_qubit_z(&mut self.rng, self.sign_bias, t.data as usize, &mut temp_transposed);
+        }
+    }
+
+    /// Collapses the qubits into the X basis.
+    pub fn collapse_x(&mut self, targets: &[GateTarget], stride: usize) {
+        let collapse_targets = self.collapse_list(targets, stride, |s, q| s.is_deterministic_x(q));
+        // Only pay the cost of transposing if collapsing is needed.
+        if !collapse_targets.is_empty() {
+            self.do_H_XZ(CircuitInstruction::new(GateType::H, &[], &collapse_targets, ""));
+            self.collapse_all(&collapse_targets);
+            self.do_H_XZ(CircuitInstruction::new(GateType::H, &[], &collapse_targets, ""));
+        }
+    }
+
+    /// Collapses the qubits into the Y basis.
+    pub fn collapse_y(&mut self, targets: &[GateTarget], stride: usize) {
+        let collapse_targets = self.collapse_list(targets, stride, |s, q| s.is_deterministic_y(q));
+        if !collapse_targets.is_empty() {
+            self.do_H_YZ(CircuitInstruction::new(GateType::H_YZ, &[], &collapse_targets, ""));
+            self.collapse_all(&collapse_targets);
+            self.do_H_YZ(CircuitInstruction::new(GateType::H_YZ, &[], &collapse_targets, ""));
+        }
+    }
+
+    /// Collapses the qubits into the Z basis.
+    pub fn collapse_z(&mut self, targets: &[GateTarget], stride: usize) {
+        let mut collapse_targets = Vec::new();
+        let mut k = 0;
+        while k < targets.len() {
+            let q = targets[k].data & TARGET_VALUE_MASK;
+            if !self.is_deterministic_z(q as usize) {
+                collapse_targets.push(GateTarget { data: q });
+            }
+            k += stride;
+        }
+        if !collapse_targets.is_empty() {
+            self.collapse_all(&collapse_targets);
+        }
+    }
+
+    /// Gives a qubit a collapsed Z observable, if it has not one already. Returns the pivot, the start-of-time
+    /// qubit whose X flips the measurement.
+    pub fn collapse_qubit_z(
+        rng: &mut Mt19937_64,
+        sign_bias: i8,
+        target: usize,
+        transposed_raii: &mut TableauTransposedRaii<'_, L>,
+    ) -> Option<usize> {
+        let n = transposed_raii.tableau.num_qubits;
+
+        // Search for any stabilizer generator that anti-commutes with the measurement observable.
+        let mut pivot = 0;
+        while pivot < n && !transposed_raii.tableau.zs.xt.get(pivot, target) {
+            pivot += 1;
+        }
+        if pivot == n {
+            // No anti-commuting stabilizer generator. Measurement is deterministic.
+            return None;
+        }
+
+        // Perform partial Gaussian elimination over the stabilizer generators that anti-commute with the
+        // measurement, by no-effect-because-control-is-zero CNOTs at the beginning of time.
+        for k in pivot + 1..n {
+            if transposed_raii.tableau.zs.xt.get(k, target) {
+                transposed_raii.append_ZCX(pivot, k);
+            }
+        }
+
+        // Swap the now-isolated anti-commuting stabilizer generator for one that commutes with the measurement.
+        if transposed_raii.tableau.zs.zt.get(pivot, target) {
+            transposed_raii.append_H_YZ(pivot);
+        } else {
+            transposed_raii.append_H_XZ(pivot);
+        }
+
+        // Assign a measurement result.
+        let result_if_measured = if sign_bias == 0 { rng.next_u64() & 1 != 0 } else { sign_bias < 0 };
+        if transposed_raii.tableau.zs.signs.get(target) != result_if_measured {
+            transposed_raii.append_X(pivot);
+        }
+
+        Some(pivot)
+    }
+
+    /// Isolates a qubit from the others, so that it can be discarded.
+    pub fn collapse_isolate_qubit_z(
+        rng: &mut Mt19937_64,
+        sign_bias: i8,
+        target: usize,
+        transposed_raii: &mut TableauTransposedRaii<'_, L>,
+    ) {
+        // Force T(Z_target) to be a product of Z operations.
+        TableauSimulator::<L>::collapse_qubit_z(rng, sign_bias, target, transposed_raii);
+
+        // Ensure T(Z_target) is a product of Z operations containing Z_target.
+        let n = transposed_raii.tableau.num_qubits;
+        let mut q = 0;
+        loop {
+            assert!(q < n);
+            if transposed_raii.tableau.zs.zt.get(q, target) {
+                if q != target {
+                    transposed_raii.append_SWAP(q, target);
+                }
+                break;
+            }
+            q += 1;
+        }
+
+        // Ensure T(Z_target) = +-Z_target.
+        for q in 0..n {
+            if q != target && transposed_raii.tableau.zs.zt.get(q, target) {
+                // Cancel Z term on non-target q.
+                transposed_raii.append_ZCX(q, target);
+            }
+        }
+
+        // T(X_target) now contains X_target or Y_target, because it anti-commutes with T(Z_target) = Z_target.
+        // Ensure it contains X_target.
+        if transposed_raii.tableau.xs.zt.get(target, target) {
+            transposed_raii.append_S(target);
+        }
+
+        // Ensure T(X_target) = +-X_target.
+        for q in 0..n {
+            if q != target {
+                let p = transposed_raii.tableau.xs.xt.get(q, target) as u8
+                    + 2 * transposed_raii.tableau.xs.zt.get(q, target) as u8;
+                if p == 1 {
+                    transposed_raii.append_ZCX(target, q);
+                } else if p == 2 {
+                    transposed_raii.append_ZCZ(target, q);
+                } else if p == 3 {
+                    transposed_raii.append_ZCY(target, q);
+                }
+            }
+        }
+    }
+
+    /// The expectation of measuring the observable: +1 or -1 if determined, else 0. The state is not disturbed.
+    pub fn peek_observable_expectation(&self, observable: &PauliString<L>) -> i8 {
+        let mut state = self.clone();
+
+        // Kick the observable onto an ancilla qubit's Z observable.
+        let n = state.inv_state.num_qubits.max(observable.num_qubits);
+        state.ensure_large_enough_for_qubits(n + 1);
+        let anc = [GateTarget { data: n as u32 }];
+        if observable.sign {
+            state.do_X(CircuitInstruction::new(GateType::X, &[], &anc, ""));
+        }
+        let view = observable.view();
+        view.for_each_active_pauli(&mut |q| {
+            let p = view.x(q) as u8 + ((view.z(q) as u8) << 1);
+            let targets = [GateTarget { data: q as u32 }, anc[0]];
+            let inst = CircuitInstruction::new(GateType::CX, &[], &targets, "");
+            if p == 1 {
+                state.do_XCX(inst);
+            } else if p == 3 {
+                state.do_YCX(inst);
+            } else {
+                state.do_ZCX(inst);
+            }
+        });
+
+        // Use simulator features to determine if the measurement is deterministic.
+        if !state.is_deterministic_z(n) {
+            return 0;
+        }
+        state.do_MZ(CircuitInstruction::new(GateType::M, &[], &anc, ""));
+        if state.measurement_record.lookback(1) { -1 } else { 1 }
+    }
+
+    /// Applies all of the Pauli operations of the string to the state.
+    pub fn paulis(&mut self, paulis: &PauliString<L>) {
+        let nw = paulis.xs.num_simd_words();
+        bits::xor_assign(self.inv_state.zs.signs.word_range_mut(0, nw), &paulis.xs.words);
+        bits::xor_assign(self.inv_state.xs.signs.word_range_mut(0, nw), &paulis.zs.words);
+    }
+
+    /// Measures, and returns a Pauli product that flips between the possible states afterwards. It is empty if
+    /// the result was determined.
+    pub fn measure_kickback_z(&mut self, target: GateTarget) -> (bool, PauliString<L>) {
+        let flipped = target.is_inverted_result_target();
+        let q = target.qubit_value() as usize;
+        let mut kickback = PauliString::new(0);
+        let has_kickback = !self.is_deterministic_z(q); // Note: do this before transposing the state!
+
+        let mut temp_transposed = TableauTransposedRaii::new(&mut self.inv_state);
+        if has_kickback {
+            if let Some(pivot) =
+                TableauSimulator::<L>::collapse_qubit_z(&mut self.rng, self.sign_bias, q, &mut temp_transposed)
+            {
+                kickback = temp_transposed.unsigned_x_input(pivot);
+            }
+        }
+        let result = temp_transposed.tableau.zs.signs.get(q) ^ flipped;
+        self.measurement_record.storage.push(result);
+
+        // Prevent later measure_kickback calls from unnecessarily targeting this qubit with a Z gate.
+        TableauSimulator::<L>::collapse_isolate_qubit_z(&mut self.rng, self.sign_bias, q, &mut temp_transposed);
+
+        (result, kickback)
+    }
+
+    pub fn measure_kickback_y(&mut self, target: GateTarget) -> (bool, PauliString<L>) {
+        let targets = [target];
+        self.do_H_YZ(CircuitInstruction::new(GateType::H, &[], &targets, ""));
+        let (result, mut kickback) = self.measure_kickback_z(target);
+        self.do_H_YZ(CircuitInstruction::new(GateType::H, &[], &targets, ""));
+        if kickback.num_qubits != 0 {
+            // Also conjugate the kickback by H_YZ.
+            let q = target.qubit_value() as usize;
+            let v = kickback.xs.get(q) ^ kickback.zs.get(q);
+            kickback.xs.set(q, v);
+        }
+        (result, kickback)
+    }
+
+    pub fn measure_kickback_x(&mut self, target: GateTarget) -> (bool, PauliString<L>) {
+        let targets = [target];
+        self.do_H_XZ(CircuitInstruction::new(GateType::H, &[], &targets, ""));
+        let (result, mut kickback) = self.measure_kickback_z(target);
+        self.do_H_XZ(CircuitInstruction::new(GateType::H, &[], &targets, ""));
+        if kickback.num_qubits != 0 {
+            // Also conjugate the kickback by H_XZ.
+            let q = target.qubit_value() as usize;
+            let x = kickback.xs.get(q);
+            let z = kickback.zs.get(q);
+            kickback.xs.set(q, z);
+            kickback.zs.set(q, x);
+        }
+        (result, kickback)
+    }
+}

@@ -1,0 +1,160 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/graphlike/graph.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/graphlike/graph.{h,cc}`: a node for each detector, an edge for each part of an error that flips
+//! one or two of them.
+//!
+//! Departs from Stim twice, where Stim is wrong. A detector named twice in one part cancels, as it does when the
+//! error happens (Stim counts two symptoms). And with `ignore_ungraphlike_errors` an error is ignored when one of its
+//! parts flips more than two detectors (Stim ignores every error that has a `^` at all).
+
+use crate::dem::dem_instruction::{DemInstruction, DemTarget};
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::mem::sparse_xor_vec::inplace_xor_sort;
+use crate::search::graphlike::edge::{obs_equal, Edge, ObsMask};
+use crate::search::graphlike::ignore_rule::{IgnoreRule, IGNORE_RULE};
+use crate::search::graphlike::node::{Node, NO_NODE_INDEX};
+
+const UNGRAPHLIKE: &str = "The detector error model contained a non-graphlike error mechanism.\n\
+    You can ignore such errors using `ignore_ungraphlike_errors`.\n\
+    You can use `decompose_errors` when converting a circuit into a model to ensure no such errors are present.\n";
+
+/// The detectors a part flips, each once.
+fn part_detectors(targets: &[DemTarget]) -> Vec<u64> {
+    let mut detectors: Vec<u64> = Vec::new();
+    for t in targets.iter() {
+        if t.is_relative_detector_id() {
+            detectors.push(t.raw_id());
+        }
+    }
+    inplace_xor_sort(&mut detectors);
+    detectors
+}
+
+#[derive(Clone)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub num_observables: usize,
+    pub distance_1_error_mask: ObsMask,
+}
+
+impl Graph {
+    pub fn new(node_count: usize, num_observables: usize) -> Graph {
+        Graph {
+            nodes: vec![Node { edges: Vec::new() }; node_count],
+            num_observables,
+            distance_1_error_mask: ObsMask::new(num_observables),
+        }
+    }
+
+    pub fn from_parts(nodes: Vec<Node>, num_observables: usize, distance_1_error_mask: ObsMask) -> Graph {
+        Graph { nodes, num_observables, distance_1_error_mask }
+    }
+
+    pub fn add_outward_edge(&mut self, src: usize, dst: u64, obs_mask: &ObsMask) {
+        let node = &mut self.nodes[src];
+
+        // Don't add duplicate edges. The neighbor list is expected to be short, so this is a linear scan.
+        for e in node.edges.iter() {
+            if e.opposite_node_index == dst && obs_equal(&e.crossing_observable_mask, obs_mask) {
+                return;
+            }
+        }
+
+        node.edges.push(Edge { opposite_node_index: dst, crossing_observable_mask: obs_mask.clone() });
+    }
+
+    pub fn add_edges_from_targets_with_no_separators(
+        &mut self,
+        targets: &[DemTarget],
+        ignore_ungraphlike_errors: bool,
+    ) -> Result<(), String> {
+        let detectors = part_detectors(targets);
+        if detectors.len() > 2 {
+            if ignore_ungraphlike_errors {
+                return Ok(());
+            }
+            return Err(UNGRAPHLIKE.to_string());
+        }
+        let mut obs_mask = ObsMask::new(self.num_observables);
+        for t in targets.iter() {
+            if t.is_observable_id() {
+                let id = t.raw_id() as usize;
+                let value = !obs_mask.get(id);
+                obs_mask.set(id, value);
+            }
+        }
+
+        // Add edges between detector nodes.
+        if detectors.len() == 1 {
+            self.add_outward_edge(detectors[0] as usize, NO_NODE_INDEX, &obs_mask);
+        } else if detectors.len() == 2 {
+            self.add_outward_edge(detectors[0] as usize, detectors[1], &obs_mask);
+            self.add_outward_edge(detectors[1] as usize, detectors[0], &obs_mask);
+        } else if !self.distance_1_error_mask.not_zero() && obs_mask.not_zero() {
+            self.distance_1_error_mask = obs_mask;
+        }
+        Ok(())
+    }
+
+    pub fn add_edges_from_separable_targets(
+        &mut self,
+        targets: &[DemTarget],
+        ignore_ungraphlike_errors: bool,
+    ) -> Result<(), String> {
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        let mut prev = 0;
+        for cur in 0..targets.len() + 1 {
+            if cur == targets.len() || targets[cur].is_separator() {
+                parts.push((prev, cur));
+                prev = cur + 1;
+            }
+        }
+        if ignore_ungraphlike_errors {
+            // Which errors written in parts are skipped is a choice of the build (`ignore_rule.rs`).
+            let skip = match IGNORE_RULE {
+                IgnoreRule::AsStim => parts.len() > 1,
+                IgnoreRule::AsDocumented => parts.iter().any(|&(a, b)| part_detectors(&targets[a..b]).len() > 2),
+            };
+            if skip {
+                return Ok(());
+            }
+        }
+        for &(a, b) in parts.iter() {
+            self.add_edges_from_targets_with_no_separators(&targets[a..b], ignore_ungraphlike_errors)?;
+        }
+        Ok(())
+    }
+
+    pub fn from_dem(model: &DetectorErrorModel, ignore_ungraphlike_errors: bool) -> Result<Graph, String> {
+        let mut result = Graph::new(model.count_detectors() as usize, model.count_observables() as usize);
+        let mut failure: Result<(), String> = Ok(());
+        model.iter_flatten_error_instructions(&mut |e: DemInstruction<'_>| {
+            if failure.is_ok() && e.arg_data[0] != 0.0 {
+                failure = result.add_edges_from_separable_targets(e.target_data, ignore_ungraphlike_errors);
+            }
+        });
+        failure?;
+        Ok(result)
+    }
+
+    pub fn equals(&self, other: &Graph) -> bool {
+        if self.nodes.len() != other.nodes.len() {
+            return false;
+        }
+        for k in 0..self.nodes.len() {
+            if !self.nodes[k].equals(&other.nodes[k]) {
+                return false;
+            }
+        }
+        self.num_observables == other.num_observables
+            && obs_equal(&self.distance_1_error_mask, &other.distance_1_error_mask)
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::new();
+        for k in 0..self.nodes.len() {
+            out.push_str(&format!("{k}:\n{}", self.nodes[k].str()));
+        }
+        out
+    }
+}

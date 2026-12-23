@@ -1,0 +1,301 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/measurements_to_detection_events.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `measurements_to_detection_events.inl`.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitStats;
+use crate::cmd::command_io::Sink;
+use crate::gates::gates::GateDataMap;
+use crate::gates::gate_type::GateType;
+use crate::io::measure_record_reader::{Input, MeasureRecordReader};
+use crate::io::measure_record_writer::MeasureRecordWriter;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::simulators::frame_simulator::FrameSimulator;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+const TARGET_VALUE_MASK: u32 = (1 << 24) - 1;
+
+/// The number of shots converted at a time.
+const NUM_BUFFERED_SHOTS: usize = 1024;
+
+/// Converts a batch of shots. All three tables have the shot as their minor index, and as many shots each.
+/// `out` must be zero on entry.
+pub fn measurements_to_detection_events_helper<const L: usize>(
+    gate_data: &GateDataMap,
+    measurements: &SimdBitTable<L>,
+    sweep_bits: &SimdBitTable<L>,
+    out: &mut SimdBitTable<L>,
+    noiseless_circuit: &Circuit,
+    circuit_stats: CircuitStats,
+    reference_sample: &SimdBits<L>,
+    append_observables: bool,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    // Tables should agree on the batch size.
+    let batch_size = out.num_minor_bits_padded();
+    if measurements.num_minor_bits_padded() != batch_size {
+        return Err("measurements__minor_shot_index.num_minor_bits_padded() != batch_size".to_string());
+    }
+    if sweep_bits.num_minor_bits_padded() != batch_size {
+        return Err("sweep_bits__minor_shot_index.num_minor_bits_padded() != batch_size".to_string());
+    }
+    // Tables should have the right number of bits per shot.
+    let num_detectors = circuit_stats.num_detectors as usize;
+    let num_observables = circuit_stats.num_observables as usize;
+    if out.num_major_bits_padded() < num_detectors + if append_observables { num_observables } else { 0 } {
+        return Err("out_detection_results__minor_shot_index.num_major_bits_padded() < num_detectors + num_observables * append_observables".to_string());
+    }
+    if measurements.num_major_bits_padded() < circuit_stats.num_measurements as usize {
+        return Err("measurements__minor_shot_index.num_major_bits_padded() < num_measurements".to_string());
+    }
+
+    // The frame simulator accounts for the flips that the sweep data makes in the measurement results.
+    let mut frame_sim: FrameSimulator<L> =
+        FrameSimulator::new(gate_data, circuit_stats, batch_size, Mt19937_64::new(0));
+    frame_sim.sweep_table = sweep_bits.clone();
+    frame_sim.guarantee_anticommutation_via_frame_randomization = false;
+    let ones = frame_sim.m_record.shot_mask.clone();
+
+    let mut detector_offset = 0;
+    let mut measure_count_so_far: usize = 0;
+    noiseless_circuit.for_each_operation(&mut |op| {
+        frame_sim.do_gate(op);
+
+        match op.gate_type {
+            GateType::DETECTOR => {
+                let out_row = out.row_mut(detector_offset);
+                detector_offset += 1;
+
+                // Include dependence from gates controlled by sweep bits.
+                bits::xor_assign(out_row, frame_sim.det_record.lookback(1));
+
+                let mut expectation = false;
+                for t in op.targets.iter() {
+                    let lookback = (t.data & TARGET_VALUE_MASK) as usize;
+                    // Include dependence from physical measurement results.
+                    bits::xor_assign(out_row, measurements.row(measure_count_so_far - lookback));
+                    // Include dependence from reference sample expectation.
+                    expectation ^= reference_sample.get(measure_count_so_far - lookback);
+                }
+                if expectation {
+                    bits::xor_assign(out_row, &ones.words);
+                }
+
+                frame_sim.det_record.clear();
+            }
+            GateType::OBSERVABLE_INCLUDE => {
+                let obs_row = frame_sim.obs_record.row_mut(op.args[0] as usize);
+                let mut expectation = false;
+                for t in op.targets.iter() {
+                    // Pauli targets are ignored: the frame simulator has seen to them.
+                    if t.is_classical_bit_target() {
+                        let lookback = (t.data & TARGET_VALUE_MASK) as usize;
+                        bits::xor_assign(obs_row, measurements.row(measure_count_so_far - lookback));
+                        expectation ^= reference_sample.get(measure_count_so_far - lookback);
+                    }
+                }
+                if expectation {
+                    bits::xor_assign(obs_row, &ones.words);
+                }
+            }
+            _ => {
+                measure_count_so_far += op.count_measurement_results(gate_data) as usize;
+            }
+        }
+    });
+    if let Some(why) = frame_sim.refused.take() {
+        return Err(why);
+    }
+
+    if append_observables {
+        for k in 0..num_observables {
+            // Include dependence from gates controlled by sweep bits.
+            bits::xor_assign(out.row_mut(num_detectors + k), frame_sim.obs_record.row(k));
+        }
+    }
+    Ok(())
+}
+
+pub fn measurements_to_detection_events<const L: usize>(
+    gate_data: &GateDataMap,
+    measurements: &SimdBitTable<L>,
+    sweep_bits: &SimdBitTable<L>,
+    circuit: &Circuit,
+    append_observables: bool,
+    skip_reference_sample: bool,
+) -> Result<SimdBitTable<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let circuit_stats = circuit.compute_stats(gate_data);
+    let reference_sample: SimdBits<L> = if skip_reference_sample {
+        SimdBits::new(circuit_stats.num_measurements as usize)
+    } else {
+        TableauSimulator::reference_sample_circuit(gate_data, circuit)?
+    };
+    let num_observables = if append_observables { circuit_stats.num_observables } else { 0 };
+    let mut out = SimdBitTable::new(
+        (circuit_stats.num_detectors + num_observables) as usize,
+        measurements.num_minor_bits_padded(),
+    );
+    measurements_to_detection_events_helper(
+        gate_data,
+        measurements,
+        sweep_bits,
+        &mut out,
+        &circuit.aliased_noiseless_circuit(gate_data),
+        circuit_stats,
+        &reference_sample,
+        append_observables,
+    )?;
+    Ok(out)
+}
+
+/// More bits to a shot than this are refused before anything is allocated.
+const MAX_BITS_PER_SHOT: u64 = 1 << 24;
+
+pub fn stream_measurements_to_detection_events<const L: usize, F: FnMut(&[u8])>(
+    gate_data: &GateDataMap,
+    measurements_in: &mut Input,
+    measurements_in_format: SampleFormat,
+    optional_sweep_bits_in: Option<&mut Input>,
+    sweep_bits_format: SampleFormat,
+    results_out: &mut Sink,
+    results_out_format: SampleFormat,
+    circuit: &Circuit,
+    append_observables: bool,
+    skip_reference_sample: bool,
+    obs_out: Option<&mut Sink>,
+    obs_out_format: SampleFormat,
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let circuit_stats = circuit.compute_stats(gate_data);
+    let num_measurements = circuit_stats.num_measurements as usize;
+    let num_detectors = circuit_stats.num_detectors as usize;
+    let num_observables = circuit_stats.num_observables as usize;
+    if circuit_stats.num_measurements > MAX_BITS_PER_SHOT || circuit_stats.num_detectors > MAX_BITS_PER_SHOT {
+        return Err("too many bits per shot".to_string());
+    }
+    let noiseless_circuit = circuit.aliased_noiseless_circuit(gate_data);
+    let reference_sample: SimdBits<L> = if skip_reference_sample {
+        SimdBits::new(num_measurements)
+    } else {
+        TableauSimulator::reference_sample_circuit(gate_data, circuit)?
+    };
+
+    let internally_append_observables = append_observables || obs_out.is_some();
+    let num_out_bits_including_any_obs =
+        num_detectors + if internally_append_observables { num_observables } else { 0 };
+    let num_sweep_bits_available =
+        if optional_sweep_bits_in.is_none() { 0 } else { circuit_stats.num_sweep_bits as usize };
+
+    // Readers / writers.
+    let mut reader = MeasureRecordReader::make(measurements_in_format, num_measurements, 0, 0);
+    let mut obs_out = obs_out;
+    let mut obs_writer = match obs_out {
+        Some(_) => Some(MeasureRecordWriter::make(obs_out_format)?),
+        None => None,
+    };
+    let mut writer = MeasureRecordWriter::make(results_out_format)?;
+    let mut sweep_bits_in = optional_sweep_bits_in;
+    let mut sweep_data_reader = match sweep_bits_in {
+        Some(_) => {
+            Some(MeasureRecordReader::make(sweep_bits_format, circuit_stats.num_sweep_bits as usize, 0, 0))
+        }
+        None => None,
+    };
+
+    // Buffers and transposed buffers.
+    let mut measurements: SimdBitTable<L> = SimdBitTable::new(num_measurements, NUM_BUFFERED_SHOTS);
+    let mut out: SimdBitTable<L> = SimdBitTable::new(num_out_bits_including_any_obs, NUM_BUFFERED_SHOTS);
+    let mut out_major_shot_index: SimdBitTable<L> =
+        SimdBitTable::new(NUM_BUFFERED_SHOTS, num_out_bits_including_any_obs);
+    let mut sweep_bits: SimdBitTable<L> = SimdBitTable::new(num_sweep_bits_available, NUM_BUFFERED_SHOTS);
+    if reader.expects_empty_serialized_data_for_each_shot() {
+        return Err("Can't tell how many shots are in the measurement data.\nThe circuit has no measurements and the measurement format encodes empty shots into no bytes.".to_string());
+    }
+
+    // Data streaming loop.
+    let mut total_read = 0;
+    loop {
+        // Read measurement data and sweep data for a batch of shots.
+        let record_count = reader.read_records_into(measurements_in, &mut measurements, false, usize::MAX)?;
+        if let (Some(sweep_reader), Some(sweep_in)) = (&mut sweep_data_reader, &mut sweep_bits_in) {
+            let sweep_data_count = sweep_reader.read_records_into(sweep_in, &mut sweep_bits, false, usize::MAX)?;
+            if sweep_data_count != record_count && !sweep_reader.expects_empty_serialized_data_for_each_shot() {
+                let total = record_count + total_read;
+                let but = if sweep_data_count < record_count {
+                    format!("But there was {} sweep records total.", record_count + sweep_data_count)
+                } else {
+                    format!("But there was at least {} sweep records.", record_count + sweep_data_count)
+                };
+                return Err(format!(
+                    "The sweep data contained a different number of shots than the measurement data.\nThere was {total} shot records total.\n{but}"
+                ));
+            }
+        }
+        if record_count == 0 {
+            break;
+        }
+        total_read += record_count;
+
+        // Convert measurement data into detection event data.
+        out.clear();
+        measurements_to_detection_events_helper(
+            gate_data,
+            &measurements,
+            &sweep_bits,
+            &mut out,
+            &noiseless_circuit,
+            circuit_stats,
+            &reference_sample,
+            internally_append_observables,
+        )?;
+        out.transpose_into(&mut out_major_shot_index);
+
+        // Write detection event data.
+        for k in 0..record_count {
+            let row = out_major_shot_index.row(k);
+            writer.begin_result_type(b'D');
+            for k2 in 0..num_detectors {
+                writer.write_bit(bits::get(row, k2));
+            }
+            if append_observables {
+                writer.begin_result_type(b'L');
+                for k2 in 0..num_observables {
+                    writer.write_bit(bits::get(row, num_detectors + k2));
+                }
+            }
+            writer.write_end();
+            results_out.drain(&mut writer.out, write);
+
+            if let (Some(obs_writer), Some(sink)) = (&mut obs_writer, &mut obs_out) {
+                obs_writer.begin_result_type(b'L');
+                for k2 in 0..num_observables {
+                    obs_writer.write_bit(bits::get(row, num_detectors + k2));
+                }
+                obs_writer.write_end();
+                sink.drain(&mut obs_writer.out, write);
+            }
+        }
+    }
+
+    results_out.done(&writer.out, write)?;
+    if let (Some(obs_writer), Some(sink)) = (&obs_writer, &mut obs_out) {
+        sink.done(&obs_writer.out, write)?;
+    }
+    Ok(())
+}

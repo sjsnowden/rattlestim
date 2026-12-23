@@ -1,0 +1,145 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/matched_error.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `matched_error.test.cc`.
+
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_target::GateTarget;
+use crate::dem::dem_instruction::DemTarget;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::matched_error::*;
+use crate::util_bot::test_util::Runner;
+
+fn dt(t: DemTarget, coords: &[f64]) -> DemTargetWithCoords {
+    DemTargetWithCoords { dem_target: t, coords: coords.to_vec() }
+}
+
+fn gt(t: GateTarget, coords: &[f64]) -> GateTargetWithCoords {
+    GateTargetWithCoords { gate_target: t, coords: coords.to_vec() }
+}
+
+fn frame(a: u64, b: u64, c: u64) -> CircuitErrorLocationStackFrame {
+    CircuitErrorLocationStackFrame { instruction_offset: a, iteration_index: b, instruction_repetitions_arg: c }
+}
+
+fn example_targets() -> CircuitTargetsInsideInstruction {
+    CircuitTargetsInsideInstruction {
+        gate_type: GateType::X_ERROR,
+        gate_name: "X_ERROR",
+        gate_tag: String::new(),
+        args: vec![0.125],
+        target_range_start: 11,
+        target_range_end: 17,
+        targets_in_range: vec![
+            gt(GateTarget::qubit(5, false), &[1.0, 2.0, 3.0]),
+            gt(GateTarget::x(6, false), &[]),
+            gt(GateTarget::combiner(), &[]),
+            gt(GateTarget::y(9, false), &[3.0, 4.0]),
+            gt(GateTarget::rec(-5), &[]),
+        ],
+    }
+}
+
+fn example_location() -> CircuitErrorLocation {
+    CircuitErrorLocation {
+        noise_tag: String::new(),
+        tick_offset: 6,
+        flipped_pauli_product: vec![gt(GateTarget::x(3, false), &[11.0, 12.0]), gt(GateTarget::z(5, false), &[])],
+        flipped_measurement: FlippedMeasurement {
+            measurement_record_index: 5,
+            measured_observable: vec![gt(GateTarget::x(3, false), &[]), gt(GateTarget::y(4, false), &[14.0, 15.0])],
+        },
+        instruction_targets: example_targets(),
+        stack_frames: vec![frame(9, 0, 100), frame(13, 15, 0)],
+    }
+}
+
+const LOCATION_TEXT: &str = "CircuitErrorLocation {\n    flipped_pauli_product: X3[coords 11,12]*Z5\n    flipped_measurement.measurement_record_index: 5\n    flipped_measurement.measured_observable: X3*Y4[coords 14,15]\n    Circuit location stack trace:\n        (after 6 TICKs)\n        at instruction #10 (a REPEAT 100 block) in the circuit\n        after 15 completed iterations\n        at instruction #14 (X_ERROR) in the REPEAT block\n        at targets #12 to #17 of the instruction\n        resolving to X_ERROR(0.125) 5[coords 1,2,3] X6*Y9[coords 3,4] rec[-5]\n}";
+
+const ERROR_TEXT: &str = "ExplainedError {\n    dem_error_terms: D5[coords 1,2] L5\n    CircuitErrorLocation {\n        flipped_pauli_product: X3[coords 11,12]*Z5\n        flipped_measurement.measurement_record_index: 5\n        flipped_measurement.measured_observable: X3*Y4[coords 14,15]\n        Circuit location stack trace:\n            (after 6 TICKs)\n            at instruction #10 (a REPEAT 100 block) in the circuit\n            after 15 completed iterations\n            at instruction #14 (X_ERROR) in the REPEAT block\n            at targets #12 to #17 of the instruction\n            resolving to X_ERROR(0.125) 5[coords 1,2,3] X6*Y9[coords 3,4] rec[-5]\n    }\n    CircuitErrorLocation {\n        flipped_pauli_product: X3[coords 11,12]*Z5\n        flipped_measurement.measurement_record_index: 5\n        flipped_measurement.measured_observable: X3*Y4[coords 14,15]\n        Circuit location stack trace:\n            (after 7 TICKs)\n            at instruction #10 (a REPEAT 100 block) in the circuit\n            after 15 completed iterations\n            at instruction #14 (X_ERROR) in the REPEAT block\n            at targets #12 to #17 of the instruction\n            resolving to X_ERROR(0.125) 5[coords 1,2,3] X6*Y9[coords 3,4] rec[-5]\n    }\n}";
+
+pub fn run(t: &mut Runner, data: &GateDataMap) {
+    t.start("matched_error.FlippedMeasurement_basics");
+
+    t.start("matched_error.DemTargetWithCoords_basics");
+    let d5 = DemTarget::relative_detector_id(5);
+    let c = dt(d5, &[1.0, 2.0, 3.0]);
+    let c2 = dt(d5, &[]);
+    assert_eq!(c.str(), "D5[coords 1,2,3]");
+    assert_eq!(c2.str(), "D5");
+    assert!(c2 == dt(d5, &[]) && c != c2 && c == dt(d5, &[1.0, 2.0, 3.0]));
+    assert!(c != dt(d5, &[1.0, 2.0, 4.0]) && c != dt(DemTarget::relative_detector_id(6), &[1.0, 2.0, 3.0]));
+
+    t.start("matched_error.GateTargetWithCoords_basics");
+    let q5 = GateTarget::qubit(5, false);
+    let g = gt(q5, &[1.0, 2.0, 3.0]);
+    let g2 = gt(q5, &[]);
+    let g3 = gt(GateTarget::x(5, false), &[1.0, 2.0, 3.0]);
+    assert_eq!(g.str(), "5[coords 1,2,3]");
+    assert_eq!(g2.str(), "5");
+    assert_eq!(g3.str(), "X5[coords 1,2,3]");
+    assert!(g2 == gt(q5, &[]) && g != g2 && g == gt(q5, &[1.0, 2.0, 3.0]));
+    assert!(g != gt(q5, &[1.0, 2.0, 4.0]) && g != gt(GateTarget::qubit(6, false), &[1.0, 2.0, 3.0]));
+
+    t.start("matched_error.CircuitErrorLocationStackFrame_basics");
+    let f = frame(1, 2, 3);
+    assert_eq!(
+        f.str(),
+        "CircuitErrorLocationStackFrame{instruction_offset=1, iteration_index=2, instruction_repetitions_arg=3}"
+    );
+    assert!(f == frame(1, 2, 3) && f != frame(2, 2, 3) && f != frame(9, 2, 3) && f != frame(1, 9, 3));
+    assert!(f != frame(1, 2, 9));
+
+    t.start("matched_error.CircuitTargetsInsideInstruction_basics");
+    let targets = example_targets();
+    assert_eq!(targets.str(), "X_ERROR(0.125) 5[coords 1,2,3] X6*Y9[coords 3,4] rec[-5]");
+    assert!(targets == targets.clone());
+    let mut targets2 = targets.clone();
+    targets2.target_range_start += 1;
+    assert!(targets != targets2);
+
+    t.start("matched_error.CircuitTargetsInsideInstruction_fill");
+    let mut not_filled = example_targets();
+    not_filled.target_range_start = 2;
+    not_filled.target_range_end = 5;
+    not_filled.targets_in_range = Vec::new();
+    let circuit = Circuit::from_text(data, "X_ERROR(0.125) 0 1 2 3 4 5 6 7 8 9").unwrap();
+    let mut coords: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
+    coords.insert(4, vec![11.0, 13.0]);
+    not_filled.fill_args_and_targets_in_range(&circuit.operations[0].view(), &coords);
+    assert_eq!(not_filled.str(), "X_ERROR(0.125) 2 3 4[coords 11,13]");
+
+    t.start("matched_error.CircuitErrorLocation_basics");
+    let loc = example_location();
+    assert_eq!(loc.str(), LOCATION_TEXT);
+    assert!(loc == loc.clone());
+    let mut loc2 = loc.clone();
+    loc2.tick_offset += 1;
+    assert!(loc != loc2);
+
+    t.start("matched_error.MatchedError_basics");
+    let err = ExplainedError {
+        dem_error_terms: vec![dt(d5, &[1.0, 2.0]), dt(DemTarget::observable_id(5), &[])],
+        circuit_error_locations: vec![loc.clone(), loc2.clone()],
+    };
+    let err2 = ExplainedError {
+        dem_error_terms: vec![dt(d5, &[1.0, 2.0])],
+        circuit_error_locations: vec![loc2, loc],
+    };
+    assert!(err == err.clone() && err != err2);
+    assert_eq!(err.str(), ERROR_TEXT);
+
+    t.start("matched_error.MatchedError_fill");
+    let mut empty = ExplainedError { dem_error_terms: Vec::new(), circuit_error_locations: Vec::new() };
+    let mut dem_coords: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
+    dem_coords.insert(5, vec![11.0, 13.0]);
+    empty.fill_in_dem_targets(&[d5, DemTarget::relative_detector_id(6)], &dem_coords);
+    assert_eq!(
+        empty.str(),
+        "ExplainedError {\n    dem_error_terms: D5[coords 11,13] D6\n    [no single circuit error had these exact symptoms]\n}"
+    );
+}

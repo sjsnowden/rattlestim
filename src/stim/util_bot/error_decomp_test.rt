@@ -1,0 +1,127 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_bot/error_decomp.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! `error_decomp.test.cc`.
+
+use crate::util_bot::error_decomp::*;
+use crate::util_bot::test_util::{independent_test_rng, uniform_real, Runner};
+
+fn near(got: f64, want: f64) {
+    assert!((got - want).abs() <= 1e-6, "{got} is not near {want}");
+}
+
+fn forward(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    independent_to_disjoint_xyz_errors(x, y, z).unwrap()
+}
+
+/// Whether the solution is exact, and the solution.
+fn back(x: f64, y: f64, z: f64) -> (bool, f64, f64, f64) {
+    try_disjoint_to_independent_xyz_errors_approx(x, y, z, 50).unwrap()
+}
+
+fn gives(input: (f64, f64, f64), want: (f64, f64, f64)) {
+    let got = forward(input.0, input.1, input.2);
+    near(got.0, want.0);
+    near(got.1, want.1);
+    near(got.2, want.2);
+}
+
+fn solves(input: (f64, f64, f64), want: (f64, f64, f64)) {
+    let got = back(input.0, input.1, input.2);
+    assert!(got.0);
+    near(got.1, want.0);
+    near(got.2, want.1);
+    near(got.3, want.2);
+}
+
+fn independent_to_disjoint(t: &mut Runner) {
+    t.start("conversions.independent_to_disjoint_xyz_errors");
+    gives((0.5, 0.5, 0.5), (0.25, 0.25, 0.25));
+    gives((0.1, 0.0, 0.0), (0.1, 0.0, 0.0));
+    gives((0.0, 0.2, 0.0), (0.0, 0.2, 0.0));
+    gives((0.0, 0.0, 0.05), (0.0, 0.0, 0.05));
+    gives((0.1, 0.1, 0.0), (0.1 - 0.01, 0.1 - 0.01, 0.01));
+}
+
+fn disjoint_to_independent(t: &mut Runner) {
+    t.start("conversions.disjoint_to_independent_xyz_errors_approx");
+    solves((0.4, 0.0, 0.0), (0.4, 0.0, 0.0));
+    solves((0.5, 0.0, 0.0), (0.5, 0.0, 0.0));
+    solves((0.6, 0.0, 0.0), (0.6, 0.0, 0.0));
+    solves((0.25, 0.25, 0.25), (0.5, 0.5, 0.5));
+    solves((0.1, 0.0, 0.0), (0.1, 0.0, 0.0));
+    solves((0.0, 0.2, 0.0), (0.0, 0.2, 0.0));
+    solves((0.0, 0.0, 0.05), (0.0, 0.0, 0.05));
+    solves((0.1 - 0.01, 0.1 - 0.01, 0.01), (0.1, 0.1, 0.0));
+
+    let got = back(0.2, 0.2, 0.0);
+    assert!(!got.0);
+    let out = forward(got.1, got.2, got.3);
+    near(out.0, 0.2);
+    near(out.1, 0.2);
+    assert!(out.2 < 0.08);
+
+    let got = back(0.2, 0.1, 0.0);
+    assert!(!got.0);
+    let out = forward(got.1, got.2, got.3);
+    near(out.0, 0.2);
+    near(out.1, 0.1);
+    assert!(out.2 < 0.03);
+
+    let got = back(0.3 * 0.6, 0.4 * 0.7, 0.3 * 0.4);
+    assert!(got.0);
+    near(got.1, 0.3);
+    near(got.2, 0.4);
+    near(got.3, 0.0);
+    gives((got.1, got.2, got.3), (0.3 * 0.6, 0.4 * 0.7, 0.3 * 0.4));
+}
+
+fn fuzz_depolarize1(t: &mut Runner) {
+    t.start("conversions.fuzz_depolarize1_consistency");
+    let mut rng = independent_test_rng();
+    for _ in 0..10 {
+        let p = uniform_real(&mut rng) * 0.75;
+        let p2 = depolarize1_probability_to_independent_per_channel_probability(p).unwrap();
+        solves((p / 3.0, p / 3.0, p / 3.0), (p2, p2, p2));
+        let solved = back(p / 3.0, p / 3.0, p / 3.0);
+        gives((solved.1, solved.2, solved.3), (p / 3.0, p / 3.0, p / 3.0));
+        near(independent_per_channel_probability_to_depolarize1_probability(p2), p);
+    }
+}
+
+fn fuzz_depolarize2(t: &mut Runner) {
+    t.start("conversions.fuzz_depolarize2_consistency");
+    let mut rng = independent_test_rng();
+    for _ in 0..10 {
+        let p = uniform_real(&mut rng) * 0.75;
+        let p2 = depolarize2_probability_to_independent_per_channel_probability(p).unwrap();
+        near(independent_per_channel_probability_to_depolarize2_probability(p2), p);
+    }
+}
+
+fn round_trip_fuzz(t: &mut Runner) {
+    t.start("conversions.independent_vs_disjoint_xyz_errors_round_trip_fuzz");
+    let mut rng = independent_test_rng();
+    for _ in 0..25 {
+        let mut x;
+        let mut y;
+        let mut z;
+        loop {
+            x = uniform_real(&mut rng);
+            y = uniform_real(&mut rng);
+            z = uniform_real(&mut rng);
+            if x + y + z < 0.999 {
+                break;
+            }
+        }
+        let out = forward(x, y, z);
+        solves(out, (x, y, z));
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    independent_to_disjoint(t);
+    disjoint_to_independent(t);
+    fuzz_depolarize1(t);
+    fuzz_depolarize2(t);
+    round_trip_fuzz(t);
+}

@@ -1,0 +1,21 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_bot/twiddle.h, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `twiddle.h`.
+
+pub fn is_power_of_2(value: usize) -> bool {
+    value.count_ones() == 1
+}
+
+/// The position of the highest set bit. `value` isn't 0.
+pub fn floor_lg2(value: usize) -> u8 {
+    (usize::BITS - 1 - value.leading_zeros()) as u8
+}
+
+/// The position of the lowest set bit at or above `min_result`.
+pub fn first_set_bit(value: usize, min_result: usize) -> Result<usize, String> {
+    let shifted = value >> min_result;
+    if shifted == 0 {
+        return Err("No matching set bit.".to_string());
+    }
+    Ok(shifted.trailing_zeros() as usize + min_result)
+}

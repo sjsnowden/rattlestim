@@ -1,0 +1,57 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/sparse_shot.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `sparse_shot.test.cc`.
+
+use crate::io::sparse_shot::SparseShot;
+use crate::mem::simd_bits::SimdBits;
+use crate::util_bot::test_util::Runner;
+
+fn obs_mask(v: u64) -> SimdBits<1> {
+    let mut result: SimdBits<1> = SimdBits::new(64);
+    result.set_u64(0, v);
+    result
+}
+
+fn shot(hits: &[u64], mask: u64) -> SparseShot {
+    SparseShot::from(hits.to_vec(), obs_mask(mask))
+}
+
+fn equality() {
+    assert!(SparseShot::new().equals(&SparseShot::new()));
+    assert!(!SparseShot::new().equals(&shot(&[2], 0)));
+    assert!(shot(&[1, 2, 3], 4).equals(&shot(&[1, 2, 3], 4)));
+    assert!(!shot(&[1, 2, 3], 4).equals(&shot(&[1, 2, 3], 5)));
+    assert!(!shot(&[1, 2, 3], 4).equals(&shot(&[1, 2, 4], 4)));
+    assert!(!shot(&[1, 2, 3], 4).equals(&shot(&[1, 2], 4)));
+}
+
+fn str() {
+    assert!(
+        shot(&[1, 2, 3], 4).str()
+            == "SparseShot{{1, 2, 3}, __1_____________________________________________________________}"
+    );
+}
+
+fn obs_mask_as_u64() {
+    let mut s = SparseShot::new();
+    assert!(s.obs_mask_as_u64() == 0);
+    s.obs_mask = SimdBits::new(5);
+    assert!(s.obs_mask_as_u64() == 0);
+    s.obs_mask.set(1, true);
+    assert!(s.obs_mask_as_u64() == 2);
+    s.obs_mask = SimdBits::new(125);
+    assert!(s.obs_mask_as_u64() == 0);
+    s.obs_mask.set(1, true);
+    assert!(s.obs_mask_as_u64() == 2);
+    s.obs_mask.set(64, true);
+    assert!(s.obs_mask_as_u64() == 2);
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("sparse_shot.equality");
+    equality();
+    t.start("sparse_shot.str");
+    str();
+    t.start("spares_shot.obs_mask_as_u64");
+    obs_mask_as_u64();
+}

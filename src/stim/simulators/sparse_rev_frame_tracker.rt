@@ -1,0 +1,976 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/sparse_rev_frame_tracker.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `sparse_rev_frame_tracker.{h,cc}`: which detectors and observables are sensitive to an X
+//! or a Z error on each qubit, found by running the circuit backwards.
+//!
+//! Not here: `undo_tableau` and `current_error_sensitivity_for`, which need tableaus and Pauli
+//! strings.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::Tableau;
+use std::simd::{LaneCount, SupportedLaneCount};
+use crate::gates::gates::GateDataMap;
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_decomposition::{
+    decompose_mpp_operation, decompose_pair_instruction_into_disjoint_segments, decompose_spp_or_spp_dag_operation,
+};
+use crate::circuit::gate_target::*;
+use crate::dem::dem_instruction::DemTarget;
+use crate::gates::gate_type::GateType;
+use crate::mem::sparse_xor_vec::SparseXorVec;
+
+pub type Sensitivity = SparseXorVec<DemTarget>;
+
+/// `items[dst] ^= items[src]`.
+pub fn xor_within(items: &mut [Sensitivity], dst: usize, src: usize) {
+    if dst == src {
+        items[dst].clear();
+    } else if dst < src {
+        let (low, high) = items.split_at_mut(src);
+        low[dst].xor_sorted_items(high[0].range());
+    } else {
+        let (low, high) = items.split_at_mut(dst);
+        high[0].xor_sorted_items(low[src].range());
+    }
+}
+
+pub fn reversed(targets: &[GateTarget]) -> Vec<GateTarget> {
+    let mut out = targets.to_vec();
+    out.reverse();
+    out
+}
+
+/// Puts an instruction into the tracker's message of anticommutation, if it is not there yet.
+fn name_instruction(message: String, inst: &CircuitInstruction<'_>) -> String {
+    if message.contains("INSTRUCTION_HERE") {
+        message.replace("INSTRUCTION_HERE", &inst.str(&GateDataMap::new()))
+    } else {
+        message
+    }
+}
+
+/// A Pauli target as Stim's `operator<<` writes it.
+fn stim_target_name(t: &GateTarget) -> String {
+    let letter = if t.is_x_target() { 'x' } else if t.is_y_target() { 'y' } else { 'z' };
+    format!("stim.target_{letter}({})", t.qubit_value())
+}
+
+#[derive(Clone)]
+pub struct SparseUnsignedRevFrameTracker {
+    /// Per qubit, what terms have X basis dependence on this qubit.
+    pub xs: Vec<Sensitivity>,
+    /// Per qubit, what terms have Z basis dependence on this qubit.
+    pub zs: Vec<Sensitivity>,
+    /// Per classical bit, what terms have dependence on measurement bits.
+    pub rec_bits: BTreeMap<u64, Sensitivity>,
+    /// Number of measurements that have not yet been processed.
+    pub num_measurements_in_past: u64,
+    /// Number of detectors that have not yet been processed.
+    pub num_detectors_in_past: u64,
+    /// If false, anticommuting detectors and observables are stored.
+    /// If true, an error is returned if anticommutation is detected.
+    pub fail_on_anticommute: bool,
+    pub anticommutations: BTreeSet<(DemTarget, GateTarget)>,
+}
+
+impl SparseUnsignedRevFrameTracker {
+    pub fn new(
+        num_qubits: usize,
+        num_measurements_in_past: u64,
+        num_detectors_in_past: u64,
+        fail_on_anticommute: bool,
+    ) -> SparseUnsignedRevFrameTracker {
+        SparseUnsignedRevFrameTracker {
+            xs: vec![SparseXorVec::new(); num_qubits],
+            zs: vec![SparseXorVec::new(); num_qubits],
+            rec_bits: BTreeMap::new(),
+            num_measurements_in_past,
+            num_detectors_in_past,
+            fail_on_anticommute,
+            anticommutations: BTreeSet::new(),
+        }
+    }
+
+    /// Stim's `operator==`.
+    pub fn equals(&self, other: &SparseUnsignedRevFrameTracker) -> bool {
+        self.xs == other.xs
+            && self.zs == other.zs
+            && self.rec_bits == other.rec_bits
+            && self.num_measurements_in_past == other.num_measurements_in_past
+            && self.num_detectors_in_past == other.num_detectors_in_past
+    }
+
+    pub fn undo_gate(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.undo_gate_by_type(inst).map_err(|e| name_instruction(e, inst))
+    }
+
+    fn undo_gate_by_type(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        match inst.gate_type {
+            GateType::DETECTOR => self.undo_detector(inst)?,
+            GateType::OBSERVABLE_INCLUDE => self.undo_observable_include(inst)?,
+            GateType::MX => self.undo_mx(inst)?,
+            GateType::MY => self.undo_my(inst)?,
+            GateType::M => self.undo_mz(inst)?,
+            GateType::MRX => self.undo_mrx(inst)?,
+            GateType::MRY => self.undo_mry(inst)?,
+            GateType::MR => self.undo_mrz(inst)?,
+            GateType::RX => self.undo_rx(inst)?,
+            GateType::RY => self.undo_ry(inst)?,
+            GateType::R => self.undo_rz(inst)?,
+            GateType::MPP => self.undo_mpp(inst)?,
+            GateType::SPP | GateType::SPP_DAG => self.undo_spp(inst)?,
+            GateType::XCX => self.undo_xcx(inst.targets),
+            GateType::XCY => self.undo_xcy(inst.targets),
+            GateType::XCZ => self.undo_xcz(inst.targets)?,
+            GateType::YCX => self.undo_ycx(inst.targets),
+            GateType::YCY => self.undo_ycy(inst.targets),
+            GateType::YCZ => self.undo_ycz(inst.targets)?,
+            GateType::CX => self.undo_zcx(inst.targets)?,
+            GateType::CY => self.undo_zcy(inst.targets)?,
+            GateType::CZ => self.undo_zcz(inst.targets),
+            GateType::C_XYZ | GateType::C_NXYZ | GateType::C_XNYZ | GateType::C_XYNZ => self.undo_c_xyz(inst.targets),
+            GateType::C_ZYX | GateType::C_NZYX | GateType::C_ZNYX | GateType::C_ZYNX => self.undo_c_zyx(inst.targets),
+            GateType::SWAP => self.undo_swap(inst.targets),
+            GateType::CXSWAP => self.undo_cxswap(inst.targets),
+            GateType::CZSWAP => self.undo_czswap(inst.targets),
+            GateType::SWAPCX => self.undo_swapcx(inst.targets),
+            GateType::MXX => self.undo_mxx(inst)?,
+            GateType::MYY => self.undo_myy(inst)?,
+            GateType::MZZ => self.undo_mzz(inst)?,
+            GateType::SQRT_XX | GateType::SQRT_XX_DAG => self.undo_sqrt_xx(inst.targets),
+            GateType::SQRT_YY | GateType::SQRT_YY_DAG => self.undo_sqrt_yy(inst.targets),
+            GateType::SQRT_ZZ | GateType::SQRT_ZZ_DAG => self.undo_sqrt_zz(inst.targets),
+            GateType::SQRT_X | GateType::SQRT_X_DAG | GateType::H_YZ | GateType::H_NYZ => self.undo_h_yz(inst.targets),
+            GateType::SQRT_Y | GateType::SQRT_Y_DAG | GateType::H | GateType::H_NXZ => self.undo_h_xz(inst.targets),
+            GateType::S | GateType::S_DAG | GateType::H_XY | GateType::H_NXY => self.undo_h_xy(inst.targets),
+            GateType::ISWAP | GateType::ISWAP_DAG => self.undo_iswap(inst.targets),
+            GateType::TICK
+            | GateType::QUBIT_COORDS
+            | GateType::SHIFT_COORDS
+            | GateType::REPEAT
+            | GateType::DEPOLARIZE1
+            | GateType::DEPOLARIZE2
+            | GateType::X_ERROR
+            | GateType::Y_ERROR
+            | GateType::Z_ERROR
+            | GateType::PAULI_CHANNEL_1
+            | GateType::PAULI_CHANNEL_2
+            | GateType::E
+            | GateType::ELSE_CORRELATED_ERROR
+            | GateType::X
+            | GateType::Y
+            | GateType::Z
+            | GateType::I
+            | GateType::II
+            | GateType::I_ERROR
+            | GateType::II_ERROR => {}
+            GateType::MPAD | GateType::HERALDED_ERASE | GateType::HERALDED_PAULI_CHANNEL_1 => self.undo_mpad(inst),
+            _ => return Err("Not implemented by SparseUnsignedRevFrameTracker::undo_gate".to_string()),
+        }
+        Ok(())
+    }
+
+    /// The instruction being undone is put in where the message has `INSTRUCTION_HERE`.
+    fn fail_due_to_anticommutation(&self) -> String {
+        let mut out = String::from(
+            "While running backwards through the circuit, during reverse-execution of the instruction\n",
+        );
+        out.push_str("    INSTRUCTION_HERE\nthe following detecting region vs dissipation anticommutations occurred\n");
+        for (d, g) in self.anticommutations.iter() {
+            out.push_str(&format!("    {} vs {}\n", d.text(), stim_target_name(g)));
+        }
+        out.push_str("Therefore invalid detectors/observables are present in the circuit.\n");
+        out
+    }
+
+    fn record_anticommutations(&mut self, items: &[DemTarget], location: GateTarget) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        for &d in items {
+            self.anticommutations.insert((d, location));
+        }
+        if self.fail_on_anticommute {
+            return Err(self.fail_due_to_anticommutation());
+        }
+        Ok(())
+    }
+
+    fn handle_x_gauges(&mut self, targets: &[GateTarget]) -> Result<(), String> {
+        for k in (0..targets.len()).rev() {
+            let q = targets[k].qubit_value();
+            let items = self.xs[q as usize].sorted_items.clone();
+            self.record_anticommutations(&items, GateTarget::x(q, false))?;
+        }
+        Ok(())
+    }
+
+    fn handle_y_gauges(&mut self, targets: &[GateTarget]) -> Result<(), String> {
+        for k in (0..targets.len()).rev() {
+            let q = targets[k].qubit_value();
+            let mut dif = self.xs[q as usize].clone();
+            dif.xor_sorted_items(self.zs[q as usize].range());
+            self.record_anticommutations(dif.range(), GateTarget::y(q, false))?;
+        }
+        Ok(())
+    }
+
+    fn handle_z_gauges(&mut self, targets: &[GateTarget]) -> Result<(), String> {
+        for k in (0..targets.len()).rev() {
+            let q = targets[k].qubit_value();
+            let items = self.zs[q as usize].sorted_items.clone();
+            self.record_anticommutations(&items, GateTarget::z(q, false))?;
+        }
+        Ok(())
+    }
+
+    fn undo_classical_pauli(&mut self, classical_control: GateTarget, target: GateTarget) {
+        if classical_control.is_sweep_bit_target() {
+            // Sweep bits have no effect on error propagation.
+            return;
+        }
+        assert!(classical_control.is_measurement_record_target());
+        // A lookback before the start wraps to a record that nothing reads, as in Stim.
+        let measurement_index = (self.num_measurements_in_past as i64 + classical_control.value() as i64) as u64;
+        let q = target.qubit_value() as usize;
+        let dst = self.rec_bits.entry(measurement_index).or_default();
+        if target.data & TARGET_PAULI_X_BIT != 0 {
+            dst.xor_sorted_items(self.zs[q].range());
+        }
+        if target.data & TARGET_PAULI_Z_BIT != 0 {
+            dst.xor_sorted_items(self.xs[q].range());
+        }
+        if dst.is_empty() {
+            self.rec_bits.remove(&measurement_index);
+        }
+    }
+
+    fn undo_zcx_single(&mut self, c: GateTarget, t: GateTarget) -> Result<(), String> {
+        let cd = c.data & !TARGET_INVERTED_BIT;
+        let td = t.data & !TARGET_INVERTED_BIT;
+        if (cd | td) & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 {
+            // Pure quantum operation.
+            xor_within(&mut self.zs, cd as usize, td as usize);
+            xor_within(&mut self.xs, td as usize, cd as usize);
+        } else if !t.is_qubit_target() {
+            return Err(format!("CX gate had '{}' as its target, but its target must be a qubit.", t.target_str()));
+        } else {
+            self.undo_classical_pauli(c, GateTarget::x(td, false));
+        }
+        Ok(())
+    }
+
+    fn undo_zcy_single(&mut self, c: GateTarget, t: GateTarget) -> Result<(), String> {
+        let cd = c.data & !TARGET_INVERTED_BIT;
+        let td = t.data & !TARGET_INVERTED_BIT;
+        if (cd | td) & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 {
+            // Pure quantum operation.
+            let cu = cd as usize;
+            let tu = td as usize;
+            xor_within(&mut self.zs, cu, tu);
+            self.zs[cu].xor_sorted_items(self.xs[tu].range());
+            xor_within(&mut self.xs, tu, cu);
+            self.zs[tu].xor_sorted_items(self.xs[cu].range());
+        } else if !t.is_qubit_target() {
+            return Err(format!("CY gate had '{}' as its target, but its target must be a qubit.", t.target_str()));
+        } else {
+            self.undo_classical_pauli(c, GateTarget::y(td, false));
+        }
+        Ok(())
+    }
+
+    fn undo_zcz_single(&mut self, c: GateTarget, t: GateTarget) {
+        let cd = c.data & !TARGET_INVERTED_BIT;
+        let td = t.data & !TARGET_INVERTED_BIT;
+        let classical = TARGET_RECORD_BIT | TARGET_SWEEP_BIT;
+        if (cd | td) & classical == 0 {
+            // Pure quantum operation.
+            self.zs[cd as usize].xor_sorted_items(self.xs[td as usize].range());
+            self.zs[td as usize].xor_sorted_items(self.xs[cd as usize].range());
+        } else if td & classical == 0 {
+            self.undo_classical_pauli(c, GateTarget::z(td, false));
+        } else if cd & classical == 0 {
+            self.undo_classical_pauli(t, GateTarget::z(cd, false));
+        }
+        // Otherwise both targets are classical. No effect.
+    }
+
+    fn undo_mpp(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let backwards = reversed(inst.targets);
+        let num_qubits = self.xs.len();
+        let mut result: Result<(), String> = Ok(());
+        let op = CircuitInstruction::new(inst.gate_type, inst.args, &backwards, inst.tag);
+        let decomposed = decompose_mpp_operation(&op, num_qubits, &mut |sub: CircuitInstruction<'_>| {
+            if result.is_err() {
+                return;
+            }
+            result = if sub.gate_type == GateType::M {
+                let measured = reversed(sub.targets);
+                let one = CircuitInstruction::new(GateType::M, sub.args, &measured, sub.tag);
+                self.undo_mz(&one).map_err(|e| name_instruction(e, &one))
+            } else {
+                self.undo_gate(&sub)
+            };
+        });
+        decomposed?;
+        result
+    }
+
+    fn undo_spp(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let backwards = reversed(inst.targets);
+        let num_qubits = self.xs.len();
+        let mut result: Result<(), String> = Ok(());
+        let op = CircuitInstruction::new(inst.gate_type, inst.args, &backwards, inst.tag);
+        let decomposed = decompose_spp_or_spp_dag_operation(&op, num_qubits, false, &mut |sub: CircuitInstruction<'_>| {
+            if result.is_ok() {
+                result = self.undo_gate(&sub);
+            }
+        });
+        decomposed?;
+        result
+    }
+
+    pub fn clear_qubits(&mut self, targets: &[GateTarget]) {
+        for k in (0..targets.len()).rev() {
+            let q = targets[k].qubit_value() as usize;
+            self.xs[q].clear();
+            self.zs[q].clear();
+        }
+    }
+
+    pub fn undo_rx(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.handle_z_gauges(inst.targets)?;
+        self.clear_qubits(inst.targets);
+        Ok(())
+    }
+
+    pub fn undo_ry(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.handle_y_gauges(inst.targets)?;
+        self.clear_qubits(inst.targets);
+        Ok(())
+    }
+
+    pub fn undo_rz(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.handle_x_gauges(inst.targets)?;
+        self.clear_qubits(inst.targets);
+        Ok(())
+    }
+
+    pub fn undo_implicit_rzs_at_start_of_circuit(&mut self) -> Result<(), String> {
+        for q in 0..self.xs.len() {
+            for &d in self.xs[q].sorted_items.iter() {
+                self.anticommutations.insert((d, GateTarget::qubit(q as u32, false)));
+            }
+        }
+        if !self.anticommutations.is_empty() && self.fail_on_anticommute {
+            return Err(self.fail_due_to_anticommutation());
+        }
+        Ok(())
+    }
+
+    pub fn undo_mpad(&mut self, inst: &CircuitInstruction<'_>) {
+        for _k in 0..inst.targets.len() {
+            self.num_measurements_in_past -= 1;
+            self.rec_bits.remove(&self.num_measurements_in_past);
+        }
+    }
+
+    /// One measurement, newest first: the record's sensitivity goes to the chosen bases.
+    fn take_record(&mut self, q: usize, into_x: bool, into_z: bool) {
+        self.num_measurements_in_past -= 1;
+        if let Some(found) = self.rec_bits.remove(&self.num_measurements_in_past) {
+            if into_x {
+                self.xs[q].xor_sorted_items(found.range());
+            }
+            if into_z {
+                self.zs[q].xor_sorted_items(found.range());
+            }
+        }
+    }
+
+    fn measure(&mut self, targets: &[GateTarget], into_x: bool, into_z: bool, reset: bool) {
+        for k in (0..targets.len()).rev() {
+            let q = targets[k].qubit_value() as usize;
+            if reset {
+                self.xs[q].clear();
+                self.zs[q].clear();
+            }
+            self.take_record(q, into_x, into_z);
+        }
+    }
+
+    pub fn undo_mx(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.handle_z_gauges(inst.targets)?;
+        self.measure(inst.targets, true, false, false);
+        Ok(())
+    }
+
+    pub fn undo_my(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.handle_y_gauges(inst.targets)?;
+        self.measure(inst.targets, true, true, false);
+        Ok(())
+    }
+
+    pub fn undo_mz(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.handle_x_gauges(inst.targets)?;
+        self.measure(inst.targets, false, true, false);
+        Ok(())
+    }
+
+    pub fn undo_mrx(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.handle_z_gauges(inst.targets)?;
+        self.measure(inst.targets, true, false, true);
+        Ok(())
+    }
+
+    pub fn undo_mry(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.handle_y_gauges(inst.targets)?;
+        self.measure(inst.targets, true, true, true);
+        Ok(())
+    }
+
+    pub fn undo_mrz(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.handle_x_gauges(inst.targets)?;
+        self.measure(inst.targets, false, true, true);
+        Ok(())
+    }
+
+    fn undo_pair_measurement(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let backwards = reversed(inst.targets);
+        let num_qubits = self.xs.len();
+        let gate = inst.gate_type;
+        let mut result: Result<(), String> = Ok(());
+        let op = CircuitInstruction::new(gate, inst.args, &backwards, "");
+        decompose_pair_instruction_into_disjoint_segments(&op, num_qubits, &mut |segment: CircuitInstruction<'_>| {
+            if result.is_ok() {
+                result = self.undo_disjoint_segment(gate, &segment);
+            }
+        });
+        result
+    }
+
+    /// Stim's `undo_M??_disjoint_segment`: rotates two qubit measurements into single qubit ones.
+    fn undo_disjoint_segment(&mut self, gate: GateType, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.undo_segment_rotation(gate, inst.targets)?;
+        let mut k = 0;
+        while k < inst.targets.len() {
+            let one = [inst.targets[k]];
+            let basis = match gate {
+                GateType::MXX => GateType::MX,
+                GateType::MYY => GateType::MY,
+                _ => GateType::M,
+            };
+            let single = CircuitInstruction::new(basis, inst.args, &one, "");
+            let result = match gate {
+                GateType::MXX => self.undo_mx(&single),
+                GateType::MYY => self.undo_my(&single),
+                _ => self.undo_mz(&single),
+            };
+            result.map_err(|e| name_instruction(e, &single))?;
+            k += 2;
+        }
+        self.undo_segment_rotation(gate, inst.targets)
+    }
+
+    fn undo_segment_rotation(&mut self, gate: GateType, targets: &[GateTarget]) -> Result<(), String> {
+        match gate {
+            GateType::MXX => self.undo_zcx(targets),
+            GateType::MYY => self.undo_zcy(targets),
+            _ => self.undo_xcz(targets),
+        }
+    }
+
+    pub fn undo_mxx(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.undo_pair_measurement(inst)
+    }
+
+    pub fn undo_myy(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.undo_pair_measurement(inst)
+    }
+
+    pub fn undo_mzz(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.undo_pair_measurement(inst)
+    }
+
+    pub fn undo_h_xz(&mut self, targets: &[GateTarget]) {
+        for k in (0..targets.len()).rev() {
+            let q = targets[k].data as usize;
+            std::mem::swap(&mut self.xs[q], &mut self.zs[q]);
+        }
+    }
+
+    pub fn undo_h_xy(&mut self, targets: &[GateTarget]) {
+        for k in (0..targets.len()).rev() {
+            let q = targets[k].data as usize;
+            self.zs[q].xor_sorted_items(self.xs[q].range());
+        }
+    }
+
+    pub fn undo_h_yz(&mut self, targets: &[GateTarget]) {
+        for k in (0..targets.len()).rev() {
+            let q = targets[k].data as usize;
+            self.xs[q].xor_sorted_items(self.zs[q].range());
+        }
+    }
+
+    pub fn undo_c_xyz(&mut self, targets: &[GateTarget]) {
+        for k in (0..targets.len()).rev() {
+            let q = targets[k].data as usize;
+            self.zs[q].xor_sorted_items(self.xs[q].range());
+            self.xs[q].xor_sorted_items(self.zs[q].range());
+        }
+    }
+
+    pub fn undo_c_zyx(&mut self, targets: &[GateTarget]) {
+        for k in (0..targets.len()).rev() {
+            let q = targets[k].data as usize;
+            self.xs[q].xor_sorted_items(self.zs[q].range());
+            self.zs[q].xor_sorted_items(self.xs[q].range());
+        }
+    }
+
+    pub fn undo_xcx(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            let a = targets[k].data as usize;
+            let b = targets[k + 1].data as usize;
+            self.xs[a].xor_sorted_items(self.zs[b].range());
+            self.xs[b].xor_sorted_items(self.zs[a].range());
+        }
+    }
+
+    fn undo_xcy_pair(&mut self, tx: usize, ty: usize) {
+        xor_within(&mut self.xs, tx, ty);
+        self.xs[tx].xor_sorted_items(self.zs[ty].range());
+        self.xs[ty].xor_sorted_items(self.zs[tx].range());
+        xor_within(&mut self.zs, ty, tx);
+    }
+
+    pub fn undo_xcy(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            self.undo_xcy_pair(targets[k].data as usize, targets[k + 1].data as usize);
+        }
+    }
+
+    pub fn undo_ycx(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            self.undo_xcy_pair(targets[k + 1].data as usize, targets[k].data as usize);
+        }
+    }
+
+    pub fn undo_zcy(&mut self, targets: &[GateTarget]) -> Result<(), String> {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            self.undo_zcy_single(targets[k], targets[k + 1])?;
+        }
+        Ok(())
+    }
+
+    pub fn undo_ycz(&mut self, targets: &[GateTarget]) -> Result<(), String> {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            self.undo_zcy_single(targets[k + 1], targets[k])?;
+        }
+        Ok(())
+    }
+
+    pub fn undo_ycy(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            let a = targets[k].data as usize;
+            let b = targets[k + 1].data as usize;
+            self.zs[a].xor_sorted_items(self.xs[b].range());
+            xor_within(&mut self.zs, a, b);
+            xor_within(&mut self.xs, a, b);
+            self.xs[a].xor_sorted_items(self.zs[b].range());
+
+            self.zs[b].xor_sorted_items(self.xs[a].range());
+            xor_within(&mut self.zs, b, a);
+            xor_within(&mut self.xs, b, a);
+            self.xs[b].xor_sorted_items(self.zs[a].range());
+        }
+    }
+
+    pub fn undo_zcx(&mut self, targets: &[GateTarget]) -> Result<(), String> {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            self.undo_zcx_single(targets[k], targets[k + 1])?;
+        }
+        Ok(())
+    }
+
+    pub fn undo_xcz(&mut self, targets: &[GateTarget]) -> Result<(), String> {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            self.undo_zcx_single(targets[k + 1], targets[k])?;
+        }
+        Ok(())
+    }
+
+    pub fn undo_zcz(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            self.undo_zcz_single(targets[k], targets[k + 1]);
+        }
+    }
+
+    pub fn undo_sqrt_xx(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            let a = targets[k].data as usize;
+            let b = targets[k + 1].data as usize;
+            self.xs[a].xor_sorted_items(self.zs[a].range());
+            self.xs[a].xor_sorted_items(self.zs[b].range());
+            self.xs[b].xor_sorted_items(self.zs[a].range());
+            self.xs[b].xor_sorted_items(self.zs[b].range());
+        }
+    }
+
+    pub fn undo_sqrt_yy(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            let a = targets[k].data as usize;
+            let b = targets[k + 1].data as usize;
+            self.zs[a].xor_sorted_items(self.xs[a].range());
+            self.zs[b].xor_sorted_items(self.xs[b].range());
+            self.xs[a].xor_sorted_items(self.zs[a].range());
+            self.xs[a].xor_sorted_items(self.zs[b].range());
+            self.xs[b].xor_sorted_items(self.zs[a].range());
+            self.xs[b].xor_sorted_items(self.zs[b].range());
+            self.zs[a].xor_sorted_items(self.xs[a].range());
+            self.zs[b].xor_sorted_items(self.xs[b].range());
+        }
+    }
+
+    pub fn undo_sqrt_zz(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            let a = targets[k].data as usize;
+            let b = targets[k + 1].data as usize;
+            self.zs[a].xor_sorted_items(self.xs[a].range());
+            self.zs[a].xor_sorted_items(self.xs[b].range());
+            self.zs[b].xor_sorted_items(self.xs[a].range());
+            self.zs[b].xor_sorted_items(self.xs[b].range());
+        }
+    }
+
+    pub fn undo_swap(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            let a = targets[k].data as usize;
+            let b = targets[k + 1].data as usize;
+            self.xs.swap(a, b);
+            self.zs.swap(a, b);
+        }
+    }
+
+    pub fn undo_cxswap(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            let a = targets[k].data as usize;
+            let b = targets[k + 1].data as usize;
+            xor_within(&mut self.zs, a, b);
+            xor_within(&mut self.zs, b, a);
+            xor_within(&mut self.xs, b, a);
+            xor_within(&mut self.xs, a, b);
+        }
+    }
+
+    pub fn undo_czswap(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            let a = targets[k].data as usize;
+            let b = targets[k + 1].data as usize;
+            self.zs[a].xor_sorted_items(self.xs[b].range());
+            self.zs[b].xor_sorted_items(self.xs[a].range());
+            self.xs.swap(a, b);
+            self.zs.swap(a, b);
+        }
+    }
+
+    pub fn undo_swapcx(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            let a = targets[k].data as usize;
+            let b = targets[k + 1].data as usize;
+            xor_within(&mut self.zs, b, a);
+            xor_within(&mut self.zs, a, b);
+            xor_within(&mut self.xs, a, b);
+            xor_within(&mut self.xs, b, a);
+        }
+    }
+
+    pub fn undo_iswap(&mut self, targets: &[GateTarget]) {
+        let mut k = targets.len();
+        while k >= 2 {
+            k -= 2;
+            let a = targets[k].data as usize;
+            let b = targets[k + 1].data as usize;
+            self.zs[a].xor_sorted_items(self.xs[a].range());
+            self.zs[a].xor_sorted_items(self.xs[b].range());
+            self.zs[b].xor_sorted_items(self.xs[a].range());
+            self.zs[b].xor_sorted_items(self.xs[b].range());
+            self.xs.swap(a, b);
+            self.zs.swap(a, b);
+        }
+    }
+
+    pub fn undo_detector(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.num_detectors_in_past -= 1;
+        let det = DemTarget::relative_detector_id(self.num_detectors_in_past);
+        for t in inst.targets.iter() {
+            let index = t.value() as i64 + self.num_measurements_in_past as i64;
+            if index < 0 {
+                return Err("Referred to a measurement result before the beginning of time.".to_string());
+            }
+            self.rec_bits.entry(index as u64).or_default().xor_item(det);
+        }
+        Ok(())
+    }
+
+    pub fn undo_observable_include(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let obs = DemTarget::observable_id(inst.args[0] as u32 as u64);
+        for t in inst.targets.iter() {
+            if t.is_measurement_record_target() {
+                let index = t.value() as i64 + self.num_measurements_in_past as i64;
+                if index < 0 {
+                    return Err("Referred to a measurement result before the beginning of time.".to_string());
+                }
+                self.rec_bits.entry(index as u64).or_default().xor_item(obs);
+            } else if t.is_pauli_target() {
+                let q = t.qubit_value() as usize;
+                if t.data & TARGET_PAULI_X_BIT != 0 {
+                    self.xs[q].xor_item(obs);
+                }
+                if t.data & TARGET_PAULI_Z_BIT != 0 {
+                    self.zs[q].xor_item(obs);
+                }
+            } else {
+                return Err(format!("Unexpected target for OBSERVABLE_INCLUDE: {}", t.target_str()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn undo_circuit(&mut self, circuit: &Circuit) -> Result<(), String> {
+        for k in (0..circuit.operations.len()).rev() {
+            let op = circuit.operations[k].view();
+            if op.gate_type == GateType::REPEAT {
+                self.undo_loop(op.repeat_block_body(circuit), op.repeat_block_rep_count())?;
+            } else {
+                self.undo_gate(&op)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn undo_loop_by_unrolling(&mut self, body: &Circuit, iterations: u64) -> Result<(), String> {
+        for _rep in 0..iterations {
+            self.undo_circuit(body)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_shifted_copy(&self, other: &SparseUnsignedRevFrameTracker) -> bool {
+        let measurement_offset = other.num_measurements_in_past as i64 - self.num_measurements_in_past as i64;
+        let detector_offset = other.num_detectors_in_past as i64 - self.num_detectors_in_past as i64;
+        if self.rec_bits.len() != other.rec_bits.len() {
+            return false;
+        }
+        for (key, value) in self.rec_bits.iter() {
+            match other.rec_bits.get(&((*key as i64 + measurement_offset) as u64)) {
+                Some(found) => {
+                    if !equal_after_shift(value.range(), found.range(), detector_offset) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        all_equal_after_shift(&self.xs, &other.xs, detector_offset)
+            && all_equal_after_shift(&self.zs, &other.zs, detector_offset)
+    }
+
+    pub fn shift(&mut self, measurement_offset: i64, detector_offset: i64) {
+        self.num_measurements_in_past = (self.num_measurements_in_past as i64 + measurement_offset) as u64;
+        self.num_detectors_in_past = (self.num_detectors_in_past as i64 + detector_offset) as u64;
+        let mut shifted = BTreeMap::new();
+        for (key, value) in self.rec_bits.iter() {
+            let mut moved = value.clone();
+            for e in moved.sorted_items.iter_mut() {
+                e.shift_if_detector_id(detector_offset);
+            }
+            shifted.insert((*key as i64 + measurement_offset) as u64, moved);
+        }
+        self.rec_bits = shifted;
+        for x in self.xs.iter_mut() {
+            for e in x.sorted_items.iter_mut() {
+                e.shift_if_detector_id(detector_offset);
+            }
+        }
+        for z in self.zs.iter_mut() {
+            for e in z.sorted_items.iter_mut() {
+                e.shift_if_detector_id(detector_offset);
+            }
+        }
+    }
+
+    pub fn undo_loop(&mut self, body: &Circuit, iterations: u64) -> Result<(), String> {
+        if iterations < 5 {
+            return self.undo_loop_by_unrolling(body, iterations);
+        }
+        let mut tortoise = self.clone();
+        let mut hare_steps: u64 = 0;
+        let mut tortoise_steps: u64 = 0;
+        loop {
+            self.undo_circuit(body)?;
+            hare_steps += 1;
+            if self.is_shifted_copy(&tortoise) {
+                break;
+            }
+            if hare_steps > iterations - hare_steps {
+                return self.undo_loop_by_unrolling(body, iterations - hare_steps);
+            }
+            if hare_steps & 1 == 0 {
+                tortoise.undo_circuit(body)?;
+                tortoise_steps += 1;
+                if self.is_shifted_copy(&tortoise) {
+                    break;
+                }
+            }
+        }
+        let period = hare_steps - tortoise_steps;
+        assert!(period > 0);
+        let skipped = (iterations - hare_steps) / period;
+        let detectors_per_period = tortoise.num_detectors_in_past - self.num_detectors_in_past;
+        let measurements_per_period = tortoise.num_measurements_in_past - self.num_measurements_in_past;
+        self.shift(-((measurements_per_period * skipped) as i64), -((detectors_per_period * skipped) as i64));
+        hare_steps += skipped * period;
+        self.undo_loop_by_unrolling(body, iterations - hare_steps)
+    }
+}
+
+fn equal_after_shift(unshifted: &[DemTarget], expected: &[DemTarget], detector_shift: i64) -> bool {
+    if unshifted.len() != expected.len() {
+        return false;
+    }
+    for k in 0..unshifted.len() {
+        let mut a = unshifted[k];
+        a.shift_if_detector_id(detector_shift);
+        if a != expected[k] {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_equal_after_shift(unshifted: &[Sensitivity], expected: &[Sensitivity], detector_offset: i64) -> bool {
+    if unshifted.len() != expected.len() {
+        return false;
+    }
+    for k in 0..unshifted.len() {
+        if !equal_after_shift(unshifted[k].range(), expected[k].range(), detector_offset) {
+            return false;
+        }
+    }
+    true
+}
+
+impl SparseUnsignedRevFrameTracker {
+    /// The Pauli string whose anticommuting errors flip `target` here.
+    pub fn current_error_sensitivity_for<const L: usize>(&self, target: DemTarget) -> PauliString<L>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let mut result = PauliString::new(self.xs.len());
+        for q in 0..self.xs.len() {
+            result.xs.set(q, self.xs[q].sorted_items.contains(&target));
+            result.zs.set(q, self.zs[q].sorted_items.contains(&target));
+        }
+        result
+    }
+
+    /// Moves the sensitivities back across any Clifford operation on distinct qubits.
+    pub fn undo_tableau<const L: usize>(&mut self, tableau: &Tableau<L>, targets: &[u32]) -> Result<(), String>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let n = tableau.num_qubits;
+        if n != targets.len() {
+            return Err("tableau.num_qubits != targets.size()".to_string());
+        }
+        for k in 0..n {
+            if targets[..k].contains(&targets[k]) {
+                return Err("duplicate target".to_string());
+            }
+        }
+        let mut old_xs = Vec::with_capacity(n);
+        let mut old_zs = Vec::with_capacity(n);
+        for k in 0..n {
+            let q = targets[k] as usize;
+            old_xs.push(self.xs[q].clone());
+            old_zs.push(self.zs[q].clone());
+            self.xs[q].clear();
+            self.zs[q].clear();
+        }
+        for i in 0..n {
+            let q = targets[i] as usize;
+            for j in 0..n {
+                let px = tableau.inverse_x_output_pauli_xyz(j, i)?;
+                if px == 1 || px == 2 {
+                    self.xs[q].xor_sorted_items(&old_xs[j].sorted_items);
+                }
+                if px == 2 || px == 3 {
+                    self.zs[q].xor_sorted_items(&old_xs[j].sorted_items);
+                }
+                let pz = tableau.inverse_z_output_pauli_xyz(j, i)?;
+                if pz == 1 || pz == 2 {
+                    self.xs[q].xor_sorted_items(&old_zs[j].sorted_items);
+                }
+                if pz == 2 || pz == 3 {
+                    self.zs[q].xor_sorted_items(&old_zs[j].sorted_items);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// As Stim prints a tracker.
+    pub fn str(&self) -> String {
+        let mut out = String::from("SparseUnsignedRevFrameTracker {\n");
+        out.push_str(&format!("    num_measurements_in_past={}\n", self.num_measurements_in_past));
+        out.push_str(&format!("    num_detectors_in_past={}\n", self.num_detectors_in_past));
+        for q in 0..self.xs.len() {
+            out.push_str(&format!("    xs[{q}]={}\n", self.xs[q].str()));
+        }
+        for q in 0..self.zs.len() {
+            out.push_str(&format!("    zs[{q}]={}\n", self.zs[q].str()));
+        }
+        for (k, v) in self.rec_bits.iter() {
+            out.push_str(&format!("    rec_bits[{k}]={}\n", v.str()));
+        }
+        out.push('}');
+        out
+    }
+}

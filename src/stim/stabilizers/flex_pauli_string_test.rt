@@ -1,0 +1,75 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/flex_pauli_string.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `flex_pauli_string.test.cc`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::stabilizers::flex_pauli_string::{FlexPauliString, Phase};
+use crate::util_bot::test_util::Runner;
+
+fn flex<const L: usize>(text: &str) -> FlexPauliString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    FlexPauliString::from_text(text).unwrap()
+}
+
+// suite flex_pauli_string
+fn mul_at<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut p1 = flex::<L>("iXYZ");
+    let p2 = flex::<L>("i__Z");
+    p1.mul_assign(&p2);
+    assert!(p1.equals(&flex("-XY_")));
+}
+
+fn check<const L: usize>(text: &str, num_qubits: usize, imag: bool, sign: bool, xs: u64, zs: u64)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let f = flex::<L>(text);
+    assert_eq!(f.value.num_qubits, num_qubits);
+    assert_eq!(f.imag, imag);
+    assert_eq!(f.value.sign, sign);
+    assert_eq!(f.value.xs.as_u64(), Some(xs));
+    assert_eq!(f.value.zs.as_u64(), Some(zs));
+}
+
+fn from_text_at<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check::<L>("-iIXYZ_xyz", 8, true, true, 0b01100110, 0b11001100);
+    check::<L>("iX", 1, true, false, 0b1, 0b0);
+    check::<L>("Y", 1, false, false, 0b1, 0b1);
+    check::<L>("+Z", 1, false, false, 0b0, 0b1);
+    check::<L>("X8", 9, false, false, 0b100000000, 0b000000000);
+    check::<L>("X8*Y2", 9, false, false, 0b100000100, 0b000000100);
+    check::<L>("X8*Y2*X8", 9, false, false, 0b000000100, 0b000000100);
+    check::<L>("X8*Y2*Y8", 9, true, false, 0b000000100, 0b100000100);
+    check::<L>("Y8*Y2*X8", 9, true, true, 0b000000100, 0b100000100);
+    assert!(flex::<L>("X1").equals(&flex("_X")));
+    assert!(flex::<L>("X20*I21").equals(&flex("____________________X_")));
+}
+
+// Plain `TEST`s in Stim, so each runs once under its name; here each goes through the three widths.
+fn p_mul() {
+    mul_at::<1>();
+    mul_at::<2>();
+    mul_at::<4>();
+}
+
+fn p_from_text() {
+    from_text_at::<1>();
+    from_text_at::<2>();
+    from_text_at::<4>();
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("flex_pauli_string.mul");
+    p_mul();
+    t.start("flex_pauli_string.from_text");
+    p_from_text();
+}

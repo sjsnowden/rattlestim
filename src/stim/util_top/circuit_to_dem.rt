@@ -1,0 +1,43 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_to_dem.h, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `util_top/circuit_to_dem.h`.
+
+use crate::circuit::circuit::Circuit;
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::error_analyzer::{ErrorAnalyzer, ErrorAnalyzerOptions};
+
+#[derive(Clone, Copy)]
+pub struct DemOptions {
+    pub decompose_errors: bool,
+    pub flatten_loops: bool,
+    pub allow_gauge_detectors: bool,
+    pub approximate_disjoint_errors_threshold: f64,
+    pub ignore_decomposition_failures: bool,
+    pub block_decomposition_from_introducing_remnant_edges: bool,
+}
+
+impl DemOptions {
+    pub fn default_options() -> DemOptions {
+        DemOptions {
+            decompose_errors: false,
+            flatten_loops: true,
+            allow_gauge_detectors: false,
+            approximate_disjoint_errors_threshold: 0.0,
+            ignore_decomposition_failures: false,
+            block_decomposition_from_introducing_remnant_edges: false,
+        }
+    }
+}
+
+pub fn circuit_to_dem(data: &GateDataMap, circuit: &Circuit, options: DemOptions) -> Result<DetectorErrorModel, String> {
+    let mut analyzer_options = ErrorAnalyzerOptions::default();
+    analyzer_options.decompose_errors = options.decompose_errors;
+    analyzer_options.ignore_decomposition_failures = options.ignore_decomposition_failures;
+    analyzer_options.block_decomposition_from_introducing_remnant_edges =
+        options.block_decomposition_from_introducing_remnant_edges;
+    analyzer_options.fold_loops = !options.flatten_loops;
+    analyzer_options.allow_gauge_detectors = options.allow_gauge_detectors;
+    analyzer_options.approximate_disjoint_errors_threshold = options.approximate_disjoint_errors_threshold;
+    ErrorAnalyzer::circuit_to_detector_error_model(data, circuit, analyzer_options)
+}

@@ -1,0 +1,61 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/circuit/circuit_instruction.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! `circuit_instruction.test.cc`, under Stim's names.
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_test::generate_test_circuit_with_all_operations;
+use crate::circuit::gate_target::*;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::util_bot::test_util::Runner;
+
+fn for_combined_targets(data: &GateDataMap) {
+    let circuit = Circuit::from_text(
+        data,
+        "X\nCX\nS 1\nH 0 2\nTICK\nCX 0 1 2 3\nCY 3 5\nSPP\nMPP X0*X1*Z2 Z7 X5*X9\nSPP Z5\n",
+    )
+    .unwrap();
+    let get = |k: usize| -> Vec<Vec<GateTarget>> {
+        let mut results: Vec<Vec<GateTarget>> = Vec::new();
+        circuit.operations[k]
+            .view()
+            .for_combined_target_groups(data, &mut |group: &[GateTarget]| results.push(group.to_vec()))
+            .unwrap();
+        results
+    };
+    let q = |k: u32| GateTarget::qubit(k, false);
+    let x = |k: u32| GateTarget::x(k, false);
+    let z = |k: u32| GateTarget::z(k, false);
+    let com = GateTarget::combiner();
+    let none: Vec<Vec<GateTarget>> = Vec::new();
+    assert_eq!(get(0), none);
+    assert_eq!(get(1), none);
+    assert_eq!(get(2), vec![vec![q(1)]]);
+    assert_eq!(get(3), vec![vec![q(0)], vec![q(2)]]);
+    assert_eq!(get(4), none);
+    assert_eq!(get(5), vec![vec![q(0), q(1)], vec![q(2), q(3)]]);
+    assert_eq!(get(6), vec![vec![q(3), q(5)]]);
+    assert_eq!(get(7), none);
+    assert_eq!(get(8), vec![vec![x(0), com, x(1), com, z(2)], vec![z(7)], vec![x(5), com, x(9)]]);
+    assert_eq!(get(9), vec![vec![z(5)]]);
+}
+
+fn for_combined_targets_works_on_all(data: &GateDataMap) {
+    let c = generate_test_circuit_with_all_operations(data);
+    let mut count = 0;
+    for op in c.operations.iter() {
+        if op.gate_type == GateType::REPEAT {
+            continue;
+        }
+        op.view().for_combined_target_groups(data, &mut |group: &[GateTarget]| count += group.len()).unwrap();
+    }
+    assert!(count > 0);
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    t.start("circuit_instruction.for_combined_targets");
+    for_combined_targets(&data);
+    t.start("circuit_instruction.for_combined_targets_works_on_all");
+    for_combined_targets_works_on_all(&data);
+}

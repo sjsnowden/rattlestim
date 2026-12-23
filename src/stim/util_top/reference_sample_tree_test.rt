@@ -1,0 +1,508 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/reference_sample_tree.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `reference_sample_tree.test.cc`.
+//!
+//! Reshaped: the surface code circuits are written out below, as `gen_surface_code` is not ported; the text is what
+//! `stim.Circuit.generated("surface_code:rotated_memory_x", ...)` of Stim 1.16.0 prints, with the line
+//! `X 10 11 12 13` added at the end of the loop where the test appends it.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gates::GateDataMap;
+use crate::mem::simd_bits::SimdBits;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::util_bot::test_util::Runner;
+use crate::util_top::reference_sample_tree::{max_feedback_lookback_in_loop, ReferenceSampleTree};
+
+const SURFACE_D5_R10000: &str = "QUBIT_COORDS(1, 1) 1
+QUBIT_COORDS(2, 0) 2
+QUBIT_COORDS(3, 1) 3
+QUBIT_COORDS(5, 1) 5
+QUBIT_COORDS(6, 0) 6
+QUBIT_COORDS(7, 1) 7
+QUBIT_COORDS(9, 1) 9
+QUBIT_COORDS(1, 3) 12
+QUBIT_COORDS(2, 2) 13
+QUBIT_COORDS(3, 3) 14
+QUBIT_COORDS(4, 2) 15
+QUBIT_COORDS(5, 3) 16
+QUBIT_COORDS(6, 2) 17
+QUBIT_COORDS(7, 3) 18
+QUBIT_COORDS(8, 2) 19
+QUBIT_COORDS(9, 3) 20
+QUBIT_COORDS(10, 2) 21
+QUBIT_COORDS(0, 4) 22
+QUBIT_COORDS(1, 5) 23
+QUBIT_COORDS(2, 4) 24
+QUBIT_COORDS(3, 5) 25
+QUBIT_COORDS(4, 4) 26
+QUBIT_COORDS(5, 5) 27
+QUBIT_COORDS(6, 4) 28
+QUBIT_COORDS(7, 5) 29
+QUBIT_COORDS(8, 4) 30
+QUBIT_COORDS(9, 5) 31
+QUBIT_COORDS(1, 7) 34
+QUBIT_COORDS(2, 6) 35
+QUBIT_COORDS(3, 7) 36
+QUBIT_COORDS(4, 6) 37
+QUBIT_COORDS(5, 7) 38
+QUBIT_COORDS(6, 6) 39
+QUBIT_COORDS(7, 7) 40
+QUBIT_COORDS(8, 6) 41
+QUBIT_COORDS(9, 7) 42
+QUBIT_COORDS(10, 6) 43
+QUBIT_COORDS(0, 8) 44
+QUBIT_COORDS(1, 9) 45
+QUBIT_COORDS(2, 8) 46
+QUBIT_COORDS(3, 9) 47
+QUBIT_COORDS(4, 8) 48
+QUBIT_COORDS(5, 9) 49
+QUBIT_COORDS(6, 8) 50
+QUBIT_COORDS(7, 9) 51
+QUBIT_COORDS(8, 8) 52
+QUBIT_COORDS(9, 9) 53
+QUBIT_COORDS(4, 10) 59
+QUBIT_COORDS(8, 10) 63
+RX 1 3 5 7 9 12 14 16 18 20 23 25 27 29 31 34 36 38 40 42 45 47 49 51 53
+R 2 6 13 15 17 19 21 22 24 26 28 30 35 37 39 41 43 44 46 48 50 52 59 63
+TICK
+H 2 6 15 19 24 28 37 41 46 50 59 63
+TICK
+CX 2 3 24 25 46 47 15 16 37 38 6 7 28 29 50 51 19 20 41 42 23 22 45 44 14 13 36 35 27 26 49 48 18 17 40 39 31 30 53 52
+TICK
+CX 2 1 24 23 46 45 15 14 37 36 6 5 28 27 50 49 19 18 41 40 12 22 34 44 3 13 25 35 16 26 38 48 7 17 29 39 20 30 42 52
+TICK
+CX 24 14 46 36 15 5 37 27 59 49 28 18 50 40 19 9 41 31 63 53 12 13 34 35 25 26 47 48 16 17 38 39 29 30 51 52 20 21 42 43
+TICK
+CX 24 12 46 34 15 3 37 25 59 47 28 16 50 38 19 7 41 29 63 51 1 13 23 35 14 26 36 48 5 17 27 39 18 30 40 52 9 21 31 43
+TICK
+H 2 6 15 19 24 28 37 41 46 50 59 63
+TICK
+MR 2 6 13 15 17 19 21 22 24 26 28 30 35 37 39 41 43 44 46 48 50 52 59 63
+DETECTOR(2, 0, 0) rec[-24]
+DETECTOR(2, 4, 0) rec[-16]
+DETECTOR(2, 8, 0) rec[-6]
+DETECTOR(4, 2, 0) rec[-21]
+DETECTOR(4, 6, 0) rec[-11]
+DETECTOR(4, 10, 0) rec[-2]
+DETECTOR(6, 0, 0) rec[-23]
+DETECTOR(6, 4, 0) rec[-14]
+DETECTOR(6, 8, 0) rec[-4]
+DETECTOR(8, 2, 0) rec[-19]
+DETECTOR(8, 6, 0) rec[-9]
+DETECTOR(8, 10, 0) rec[-1]
+REPEAT 9999 {
+    TICK
+    H 2 6 15 19 24 28 37 41 46 50 59 63
+    TICK
+    CX 2 3 24 25 46 47 15 16 37 38 6 7 28 29 50 51 19 20 41 42 23 22 45 44 14 13 36 35 27 26 49 48 18 17 40 39 31 30 53 52
+    TICK
+    CX 2 1 24 23 46 45 15 14 37 36 6 5 28 27 50 49 19 18 41 40 12 22 34 44 3 13 25 35 16 26 38 48 7 17 29 39 20 30 42 52
+    TICK
+    CX 24 14 46 36 15 5 37 27 59 49 28 18 50 40 19 9 41 31 63 53 12 13 34 35 25 26 47 48 16 17 38 39 29 30 51 52 20 21 42 43
+    TICK
+    CX 24 12 46 34 15 3 37 25 59 47 28 16 50 38 19 7 41 29 63 51 1 13 23 35 14 26 36 48 5 17 27 39 18 30 40 52 9 21 31 43
+    TICK
+    H 2 6 15 19 24 28 37 41 46 50 59 63
+    TICK
+    MR 2 6 13 15 17 19 21 22 24 26 28 30 35 37 39 41 43 44 46 48 50 52 59 63
+    SHIFT_COORDS(0, 0, 1)
+    DETECTOR(2, 0, 0) rec[-24] rec[-48]
+    DETECTOR(6, 0, 0) rec[-23] rec[-47]
+    DETECTOR(2, 2, 0) rec[-22] rec[-46]
+    DETECTOR(4, 2, 0) rec[-21] rec[-45]
+    DETECTOR(6, 2, 0) rec[-20] rec[-44]
+    DETECTOR(8, 2, 0) rec[-19] rec[-43]
+    DETECTOR(10, 2, 0) rec[-18] rec[-42]
+    DETECTOR(0, 4, 0) rec[-17] rec[-41]
+    DETECTOR(2, 4, 0) rec[-16] rec[-40]
+    DETECTOR(4, 4, 0) rec[-15] rec[-39]
+    DETECTOR(6, 4, 0) rec[-14] rec[-38]
+    DETECTOR(8, 4, 0) rec[-13] rec[-37]
+    DETECTOR(2, 6, 0) rec[-12] rec[-36]
+    DETECTOR(4, 6, 0) rec[-11] rec[-35]
+    DETECTOR(6, 6, 0) rec[-10] rec[-34]
+    DETECTOR(8, 6, 0) rec[-9] rec[-33]
+    DETECTOR(10, 6, 0) rec[-8] rec[-32]
+    DETECTOR(0, 8, 0) rec[-7] rec[-31]
+    DETECTOR(2, 8, 0) rec[-6] rec[-30]
+    DETECTOR(4, 8, 0) rec[-5] rec[-29]
+    DETECTOR(6, 8, 0) rec[-4] rec[-28]
+    DETECTOR(8, 8, 0) rec[-3] rec[-27]
+    DETECTOR(4, 10, 0) rec[-2] rec[-26]
+    DETECTOR(8, 10, 0) rec[-1] rec[-25]
+}
+MX 1 3 5 7 9 12 14 16 18 20 23 25 27 29 31 34 36 38 40 42 45 47 49 51 53
+DETECTOR(2, 0, 1) rec[-24] rec[-25] rec[-49]
+DETECTOR(2, 4, 1) rec[-14] rec[-15] rec[-19] rec[-20] rec[-41]
+DETECTOR(2, 8, 1) rec[-4] rec[-5] rec[-9] rec[-10] rec[-31]
+DETECTOR(4, 2, 1) rec[-18] rec[-19] rec[-23] rec[-24] rec[-46]
+DETECTOR(4, 6, 1) rec[-8] rec[-9] rec[-13] rec[-14] rec[-36]
+DETECTOR(4, 10, 1) rec[-3] rec[-4] rec[-27]
+DETECTOR(6, 0, 1) rec[-22] rec[-23] rec[-48]
+DETECTOR(6, 4, 1) rec[-12] rec[-13] rec[-17] rec[-18] rec[-39]
+DETECTOR(6, 8, 1) rec[-2] rec[-3] rec[-7] rec[-8] rec[-29]
+DETECTOR(8, 2, 1) rec[-16] rec[-17] rec[-21] rec[-22] rec[-44]
+DETECTOR(8, 6, 1) rec[-6] rec[-7] rec[-11] rec[-12] rec[-34]
+DETECTOR(8, 10, 1) rec[-1] rec[-2] rec[-26]
+OBSERVABLE_INCLUDE(0) rec[-5] rec[-10] rec[-15] rec[-20] rec[-25]\n";
+
+const SURFACE_D3_R10000_PAULI: &str = "QUBIT_COORDS(1, 1) 1
+QUBIT_COORDS(2, 0) 2
+QUBIT_COORDS(3, 1) 3
+QUBIT_COORDS(5, 1) 5
+QUBIT_COORDS(1, 3) 8
+QUBIT_COORDS(2, 2) 9
+QUBIT_COORDS(3, 3) 10
+QUBIT_COORDS(4, 2) 11
+QUBIT_COORDS(5, 3) 12
+QUBIT_COORDS(6, 2) 13
+QUBIT_COORDS(0, 4) 14
+QUBIT_COORDS(1, 5) 15
+QUBIT_COORDS(2, 4) 16
+QUBIT_COORDS(3, 5) 17
+QUBIT_COORDS(4, 4) 18
+QUBIT_COORDS(5, 5) 19
+QUBIT_COORDS(4, 6) 25
+RX 1 3 5 8 10 12 15 17 19
+R 2 9 11 13 14 16 18 25
+TICK
+H 2 11 16 25
+TICK
+CX 2 3 16 17 11 12 15 14 10 9 19 18
+TICK
+CX 2 1 16 15 11 10 8 14 3 9 12 18
+TICK
+CX 16 10 11 5 25 19 8 9 17 18 12 13
+TICK
+CX 16 8 11 3 25 17 1 9 10 18 5 13
+TICK
+H 2 11 16 25
+TICK
+MR 2 9 11 13 14 16 18 25
+DETECTOR(2, 0, 0) rec[-8]
+DETECTOR(2, 4, 0) rec[-3]
+DETECTOR(4, 2, 0) rec[-6]
+DETECTOR(4, 6, 0) rec[-1]
+REPEAT 9999 {
+    TICK
+    H 2 11 16 25
+    TICK
+    CX 2 3 16 17 11 12 15 14 10 9 19 18
+    TICK
+    CX 2 1 16 15 11 10 8 14 3 9 12 18
+    TICK
+    CX 16 10 11 5 25 19 8 9 17 18 12 13
+    TICK
+    CX 16 8 11 3 25 17 1 9 10 18 5 13
+    TICK
+    H 2 11 16 25
+    TICK
+    MR 2 9 11 13 14 16 18 25
+    SHIFT_COORDS(0, 0, 1)
+    DETECTOR(2, 0, 0) rec[-8] rec[-16]
+    DETECTOR(2, 2, 0) rec[-7] rec[-15]
+    DETECTOR(4, 2, 0) rec[-6] rec[-14]
+    DETECTOR(6, 2, 0) rec[-5] rec[-13]
+    DETECTOR(0, 4, 0) rec[-4] rec[-12]
+    DETECTOR(2, 4, 0) rec[-3] rec[-11]
+    DETECTOR(4, 4, 0) rec[-2] rec[-10]
+    DETECTOR(4, 6, 0) rec[-1] rec[-9]
+    X 10 11 12 13
+}
+MX 1 3 5 8 10 12 15 17 19
+DETECTOR(2, 0, 1) rec[-8] rec[-9] rec[-17]
+DETECTOR(2, 4, 1) rec[-2] rec[-3] rec[-5] rec[-6] rec[-12]
+DETECTOR(4, 2, 1) rec[-4] rec[-5] rec[-7] rec[-8] rec[-15]
+DETECTOR(4, 6, 1) rec[-1] rec[-2] rec[-10]
+OBSERVABLE_INCLUDE(0) rec[-3] rec[-6] rec[-9]\n";
+
+const SURFACE_D3_R20_PAULI: &str = "QUBIT_COORDS(1, 1) 1
+QUBIT_COORDS(2, 0) 2
+QUBIT_COORDS(3, 1) 3
+QUBIT_COORDS(5, 1) 5
+QUBIT_COORDS(1, 3) 8
+QUBIT_COORDS(2, 2) 9
+QUBIT_COORDS(3, 3) 10
+QUBIT_COORDS(4, 2) 11
+QUBIT_COORDS(5, 3) 12
+QUBIT_COORDS(6, 2) 13
+QUBIT_COORDS(0, 4) 14
+QUBIT_COORDS(1, 5) 15
+QUBIT_COORDS(2, 4) 16
+QUBIT_COORDS(3, 5) 17
+QUBIT_COORDS(4, 4) 18
+QUBIT_COORDS(5, 5) 19
+QUBIT_COORDS(4, 6) 25
+RX 1 3 5 8 10 12 15 17 19
+R 2 9 11 13 14 16 18 25
+TICK
+H 2 11 16 25
+TICK
+CX 2 3 16 17 11 12 15 14 10 9 19 18
+TICK
+CX 2 1 16 15 11 10 8 14 3 9 12 18
+TICK
+CX 16 10 11 5 25 19 8 9 17 18 12 13
+TICK
+CX 16 8 11 3 25 17 1 9 10 18 5 13
+TICK
+H 2 11 16 25
+TICK
+MR 2 9 11 13 14 16 18 25
+DETECTOR(2, 0, 0) rec[-8]
+DETECTOR(2, 4, 0) rec[-3]
+DETECTOR(4, 2, 0) rec[-6]
+DETECTOR(4, 6, 0) rec[-1]
+REPEAT 19 {
+    TICK
+    H 2 11 16 25
+    TICK
+    CX 2 3 16 17 11 12 15 14 10 9 19 18
+    TICK
+    CX 2 1 16 15 11 10 8 14 3 9 12 18
+    TICK
+    CX 16 10 11 5 25 19 8 9 17 18 12 13
+    TICK
+    CX 16 8 11 3 25 17 1 9 10 18 5 13
+    TICK
+    H 2 11 16 25
+    TICK
+    MR 2 9 11 13 14 16 18 25
+    SHIFT_COORDS(0, 0, 1)
+    DETECTOR(2, 0, 0) rec[-8] rec[-16]
+    DETECTOR(2, 2, 0) rec[-7] rec[-15]
+    DETECTOR(4, 2, 0) rec[-6] rec[-14]
+    DETECTOR(6, 2, 0) rec[-5] rec[-13]
+    DETECTOR(0, 4, 0) rec[-4] rec[-12]
+    DETECTOR(2, 4, 0) rec[-3] rec[-11]
+    DETECTOR(4, 4, 0) rec[-2] rec[-10]
+    DETECTOR(4, 6, 0) rec[-1] rec[-9]
+    X 10 11 12 13
+}
+MX 1 3 5 8 10 12 15 17 19
+DETECTOR(2, 0, 1) rec[-8] rec[-9] rec[-17]
+DETECTOR(2, 4, 1) rec[-2] rec[-3] rec[-5] rec[-6] rec[-12]
+DETECTOR(4, 2, 1) rec[-4] rec[-5] rec[-7] rec[-8] rec[-15]
+DETECTOR(4, 6, 1) rec[-1] rec[-2] rec[-10]
+OBSERVABLE_INCLUDE(0) rec[-3] rec[-6] rec[-9]\n";
+
+fn tree(prefix: &[u8], children: Vec<ReferenceSampleTree>, repetitions: u64) -> ReferenceSampleTree {
+    ReferenceSampleTree::new(prefix.iter().map(|&b| b != 0).collect(), children, repetitions)
+}
+
+fn bit_vec(bits: &[u8]) -> Vec<bool> {
+    bits.iter().map(|&b| b != 0).collect()
+}
+
+fn circuit(data: &GateDataMap, text: &str) -> Circuit {
+    Circuit::from_text(data, text).unwrap()
+}
+
+/// The test circuits are without noise, so the tree is taken from the circuit as it is.
+fn tree_of(data: &GateDataMap, c: &Circuit) -> ReferenceSampleTree {
+    ReferenceSampleTree::from_circuit_reference_sample::<4>(data, c).unwrap()
+}
+
+fn expect_tree_matches_normal_reference_sample_of(data: &GateDataMap, t: &ReferenceSampleTree, c: &Circuit) {
+    let mut decompressed = Vec::new();
+    t.decompress_into(&mut decompressed);
+    let actual: SimdBits<4> = t.decompress_into_bits();
+    let expected: SimdBits<4> = TableauSimulator::reference_sample_circuit(data, c).unwrap();
+    assert!(actual.equals(&expected.words));
+    for index in 0..decompressed.len() {
+        assert_eq!(t.bit(index as u64), decompressed[index], "index: {index}");
+    }
+}
+
+fn expect_bits(t: &ReferenceSampleTree, expected: &[u8]) {
+    let mut result = Vec::new();
+    t.decompress_into(&mut result);
+    assert_eq!(result, bit_vec(expected));
+    for index in 0..expected.len() {
+        assert_eq!(t.bit(index as u64), expected[index] != 0, "index: {index}");
+    }
+}
+
+fn equality(_data: &GateDataMap) {
+    let empty1 = tree(&[], vec![], 0);
+    let empty2 = ReferenceSampleTree::empty_tree();
+    assert_eq!(empty1, empty2);
+
+    assert!(!(empty1 != empty2));
+    assert_ne!(empty1, tree(&[], vec![], 1));
+    assert_ne!(empty1, tree(&[0], vec![], 0));
+    assert_ne!(empty1, tree(&[], vec![ReferenceSampleTree::empty_tree()], 0));
+}
+
+fn str_(_data: &GateDataMap) {
+    assert_eq!(tree(&[], vec![], 0).str(), "0*('')");
+    assert_eq!(tree(&[1, 1, 0, 1], vec![], 0).str(), "0*('1101')");
+    assert_eq!(tree(&[1, 1, 0, 1], vec![], 2).str(), "2*('1101')");
+    assert_eq!(tree(&[1, 1, 0, 1], vec![tree(&[1], vec![], 5)], 2).str(), "2*('1101'+5*('1'))");
+}
+
+fn simplified(_data: &GateDataMap) {
+    let raw = tree(
+        &[],
+        vec![
+            tree(&[], vec![], 1),
+            tree(&[1, 0, 1], vec![ReferenceSampleTree::empty_tree()], 0),
+            tree(&[1, 1, 1], vec![], 2),
+        ],
+        3,
+    );
+    assert_eq!(raw.simplified().str(), "6*('111')");
+}
+
+fn decompress_into(_data: &GateDataMap) {
+    let t = tree(&[1, 1, 0, 1], vec![tree(&[1], vec![], 5)], 2);
+    expect_bits(&t, &[1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1]);
+
+    let t = tree(&[1, 1, 0, 1], vec![tree(&[1, 0, 1], vec![], 8), tree(&[0, 0], vec![], 1)], 1);
+    expect_bits(&t, &[1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 0, 0]);
+}
+
+fn simple_circuit(data: &GateDataMap) {
+    let c = circuit(data, "M 0\nX 0\nM 0\n");
+    let t = tree_of(data, &c);
+    expect_tree_matches_normal_reference_sample_of(data, &t, &c);
+    assert_eq!(t.str(), "1*('01')");
+}
+
+fn simple_loop(data: &GateDataMap) {
+    let c = circuit(data, "REPEAT 50 {\nM 0\nX 0\nM 0\n}\n");
+    let t = tree_of(data, &c);
+    expect_tree_matches_normal_reference_sample_of(data, &t, &c);
+    assert_eq!(t.str(), "25*('0110')");
+}
+
+fn period4_loop(data: &GateDataMap) {
+    let c = circuit(
+        data,
+        "M 0\nX 0\nM 0\nREPEAT 50 {\nCX 0 1 1 2 2 3\nM 0 1 2 3\n}\nX 0\nM 0\nX 2\nM 2 2 2 2 2\nMPAD 1 0 1 0 1 1\n",
+    );
+    let t = tree_of(data, &c);
+    assert_eq!(t.size(), c.compute_stats(data).num_measurements);
+    expect_tree_matches_normal_reference_sample_of(data, &t, &c);
+    assert_eq!(t.str(), "1*('01111110101100100011111010'+11*('1100100011111010')+1*('000000101011'))");
+}
+
+fn feedback(data: &GateDataMap) {
+    let c = circuit(data, "MPAD 0 0 1 0\nREPEAT 200 {\nCX rec[-4] 1\nM 1\n}\n");
+    let t = tree_of(data, &c);
+    assert_eq!(t.size(), c.compute_stats(data).num_measurements);
+    expect_tree_matches_normal_reference_sample_of(data, &t, &c);
+    assert_eq!(t.str(), "1*('0010'+2*('0')+4*('1')+1*('01011001000111')+12*('101011001000111'))");
+}
+
+fn max_feedback_lookback_in_loop_simple(data: &GateDataMap) {
+    let of = |text: &str| max_feedback_lookback_in_loop(data, &circuit(data, text));
+    assert_eq!(of(""), 0);
+    assert_eq!(
+        of("REPEAT 100 {\nREPEAT 100 {\nM 0\nX 0\nM 0\n}\nREPEAT 200 {\nM 0\nDETECTOR rec[-1]\n}\nX 1\nCX 1 0\n}\n"),
+        0
+    );
+    assert_eq!(of("CX rec[-1] 0\n"), 1);
+    assert_eq!(of("CZ 0 rec[-2]\n"), 2);
+    assert_eq!(of("CZ 0 rec[-2]\nCY 0 rec[-3]\n"), 3);
+    assert_eq!(of("CZ 0 rec[-2]\nREPEAT 100 {\nCX rec[-5] 0\n}\n"), 5);
+}
+
+fn nested_loops(data: &GateDataMap) {
+    let c = circuit(
+        data,
+        "REPEAT 100 {\nREPEAT 100 {\nM 0\nX 0\nM 0\n}\nREPEAT 200 {\nM 0\n}\nX 1\nCX 1 0\n}\n",
+    );
+    let t = tree_of(data, &c);
+    expect_tree_matches_normal_reference_sample_of(data, &t, &c);
+    assert_eq!(
+        t.str(),
+        "1*(''+50*('0110')+200*('0')+50*('1001')+200*('1')+50*('1001')+200*('1')+50*('0110')+200*('0')+24*(''+50*('\
+         0110')+200*('0')+50*('1001')+200*('1')+50*('1001')+200*('1')+50*('0110')+200*('0')))"
+    );
+}
+
+fn surface_code(data: &GateDataMap) {
+    let t = tree_of(data, &circuit(data, SURFACE_D5_R10000).aliased_noiseless_circuit(data));
+    assert_eq!(t.str(), "1*(''+10000*('000000000000000000000000')+1*('0000000000000000000000000'))");
+}
+
+fn surface_code_with_pauli(data: &GateDataMap) {
+    let t = tree_of(data, &circuit(data, SURFACE_D3_R10000_PAULI));
+    assert_eq!(t.str(), "1*(''+2*('00000000')+4999*('0110000000110000')+1*('000000000'))");
+}
+
+fn surface_code_with_pauli_vs_normal_reference_sample(data: &GateDataMap) {
+    let c = circuit(data, SURFACE_D3_R20_PAULI);
+    let t = tree_of(data, &c);
+    assert_eq!(t.size(), c.compute_stats(data).num_measurements);
+    expect_tree_matches_normal_reference_sample_of(data, &t, &c);
+}
+
+fn random_access_large_tree(_data: &GateDataMap) {
+    let t = tree(
+        &[1, 1, 0, 1],
+        vec![
+            tree(&[1, 0, 1], vec![], 60_000_000),
+            tree(&[0, 0, 0, 0, 0, 0, 1], vec![tree(&[1, 1, 1, 0, 0, 1], vec![], 42)], 2_000_000_000),
+            tree(&[0, 0, 0, 0, 1], vec![], 999_000_000),
+        ],
+        1_234_000,
+    );
+
+    let expected_beginning = [1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1];
+    for index in 0..expected_beginning.len() {
+        assert_eq!(t.bit(index as u64), expected_beginning[index] != 0, "index: {index}");
+    }
+
+    let whole = t.size();
+    assert_eq!(
+        whole,
+        1_234_000u64 * (4 + (60_000_000u64 * 3) + (2_000_000_000u64 * (7 + (42 * 6))) + (999_000_000u64 * 5))
+    );
+
+    let expected_ending = [0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    let n = expected_ending.len() as u64;
+    for index in 0..n {
+        assert_eq!(t.bit(whole - n + index), expected_ending[index as usize] != 0, "index: {index}");
+    }
+    // Same thing on previous outer iteration.
+    let before = whole - (whole / 1_234_000u64);
+    for index in 0..n {
+        assert_eq!(t.bit(before - n + index), expected_ending[index as usize] != 0, "index: {index}");
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    t.start("ReferenceSampleTree.equality");
+    equality(&data);
+    t.start("ReferenceSampleTree.str");
+    str_(&data);
+    t.start("ReferenceSampleTree.simplified");
+    simplified(&data);
+    t.start("ReferenceSampleTree.decompress_into");
+    decompress_into(&data);
+    t.start("ReferenceSampleTree.simple_circuit");
+    simple_circuit(&data);
+    t.start("ReferenceSampleTree.simple_loop");
+    simple_loop(&data);
+    t.start("ReferenceSampleTree.period4_loop");
+    period4_loop(&data);
+    t.start("ReferenceSampleTree.feedback");
+    feedback(&data);
+    t.start("max_feedback_lookback_in_loop.simple");
+    max_feedback_lookback_in_loop_simple(&data);
+    t.start("ReferenceSampleTree.nested_loops");
+    nested_loops(&data);
+    t.start("ReferenceSampleTree.surface_code");
+    surface_code(&data);
+    t.start("ReferenceSampleTree.surface_code_with_pauli");
+    surface_code_with_pauli(&data);
+    t.start("ReferenceSampleTree.surface_code_with_pauli_vs_normal_reference_sample");
+    surface_code_with_pauli_vs_normal_reference_sample(&data);
+    t.start("ReferenceSampleTree.random_access_large_tree");
+    random_access_large_tree(&data);
+}

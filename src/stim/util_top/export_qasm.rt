@@ -1,0 +1,611 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/export_qasm.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `util_top/export_qasm.{h,cc}`: a circuit written as OpenQASM.
+//!
+//! Where it departs from Stim, which writes a program that is wrong or does not load:
+//! - The angles of a custom single-qubit gate are counted in quarter turns. Stim divides them by pi, not pi/2, and
+//!   eight of its fifteen definitions are another gate (`czyx` and `cnxyz` come out alike).
+//! - Feedback reads `rec`, the register declared (Stim: `ms`), and applies `x`, `y`, `z` (Stim: `X`, `Y`, `Z`,
+//!   which OpenQASM does not define).
+//! - A detector, observable or feedback that looks back before the first measurement is refused (Stim crashes, or
+//!   writes `18446744073709551615` as an index).
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::{CircuitInstruction, CircuitStats};
+use crate::circuit::gate_decomposition::{decompose_mpp_operation, decompose_spp_or_spp_dag_operation};
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::{
+    GateType, GATE_IS_RESET, GATE_IS_SINGLE_QUBIT_GATE, GATE_IS_UNITARY, GATE_PRODUCES_RESULTS, GATE_TARGETS_PAIRS,
+};
+use crate::gates::gates::GateDataMap;
+use crate::mem::simd_bits::SimdBits;
+use crate::simulators::tableau_simulator::TableauSimulator;
+
+struct QasmExporter<'g> {
+    data: &'g GateDataMap,
+    out: String,
+    stats: CircuitStats,
+    open_qasm_version: i32,
+    skip_dets_and_obs: bool,
+    reference_sample: SimdBits<1>,
+    measurement_offset: u64,
+    detector_offset: u64,
+    qasm_names: Vec<(GateType, &'static str)>,
+    used_gates: Vec<GateType>,
+}
+
+impl<'g> QasmExporter<'g> {
+    fn put(&mut self, text: &str) {
+        self.out.push_str(text);
+    }
+
+    fn name_of(&self, g: GateType) -> &'static str {
+        match self.qasm_names.iter().find(|p| p.0 == g) {
+            Some(p) => p.1,
+            None => "",
+        }
+    }
+
+    /// The index of the measurement `lookback` (negative) before now.
+    fn index_of(&self, lookback: i32, inst: &CircuitInstruction<'_>) -> Result<u64, String> {
+        let k = self.measurement_offset as i64 + lookback as i64;
+        if k < 0 {
+            return Err(format!("Referred to measurement before start of time in {}", inst.str(self.data)));
+        }
+        Ok(k as u64)
+    }
+
+    fn output_measurement(&mut self, invert: bool, q_name: &str, m_name: &str) {
+        let measure = format!("measure {} -> {};", q_name, m_name);
+        if !invert {
+            self.put(&measure);
+        } else if self.open_qasm_version == 3 {
+            self.put(&measure);
+            self.put(&format!("{} = {} ^ 1;", m_name, m_name));
+        } else {
+            self.put(&format!("x {};{}x {};", q_name, measure, q_name));
+        }
+    }
+
+    fn output_decomposed_operation(
+        &mut self,
+        invert: bool,
+        g: GateType,
+        q0_name: &str,
+        q1_name: &str,
+        m_name: &str,
+    ) -> Result<(), String> {
+        let text = match self.data.get(g).h_s_cx_m_r_decomposition {
+            Some(text) => text,
+            None => return Err(format!("No decomposition of {}", self.data.get(g).name)),
+        };
+        let circuit = Circuit::from_text(self.data, text)?;
+        let q2n = |t: GateTarget| if t.qubit_value() == 0 { q0_name } else { q1_name };
+        let mut first = true;
+        for op in circuit.operations.iter() {
+            let step = if op.gate_type == GateType::CX { 2 } else { 1 };
+            let mut k = 0;
+            while k < op.targets.len() {
+                if !first {
+                    self.put(" ");
+                }
+                first = false;
+                let t = op.targets[k];
+                match op.gate_type {
+                    GateType::S => self.put(&format!("s {};", q2n(t))),
+                    GateType::H => self.put(&format!("h {};", q2n(t))),
+                    GateType::R => self.put(&format!("reset {};", q2n(t))),
+                    GateType::CX => self.put(&format!("cx {}, {};", q2n(t), q2n(op.targets[k + 1]))),
+                    GateType::M => self.output_measurement(invert, q2n(t), m_name),
+                    _ => return Err(format!("Unhandled: {}", op.view().str(self.data))),
+                }
+                k += step;
+            }
+        }
+        Ok(())
+    }
+
+    fn output_decomposed_mpp_operation(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let shown = format!("// --- begin decomposed {}\n", inst.str(self.data));
+        self.put(&shown);
+        let num_qubits = self.stats.num_qubits as usize;
+        let mut failure: Result<(), String> = Ok(());
+        decompose_mpp_operation(inst, num_qubits, &mut |sub: CircuitInstruction<'_>| {
+            if failure.is_ok() {
+                failure = self.output_instruction(&sub);
+            }
+        })?;
+        failure?;
+        self.put("// --- end decomposed MPP\n");
+        Ok(())
+    }
+
+    fn output_decomposed_spp_or_spp_dag_operation(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let shown = format!("// --- begin decomposed {}\n", inst.str(self.data));
+        self.put(&shown);
+        let num_qubits = self.stats.num_qubits as usize;
+        let mut failure: Result<(), String> = Ok(());
+        decompose_spp_or_spp_dag_operation(inst, num_qubits, false, &mut |sub: CircuitInstruction<'_>| {
+            if failure.is_ok() {
+                failure = self.output_instruction(&sub);
+            }
+        })?;
+        failure?;
+        self.put("// --- end decomposed SPP\n");
+        Ok(())
+    }
+
+    fn output_decomposable_instruction(
+        &mut self,
+        inst: &CircuitInstruction<'_>,
+        decompose_inline: bool,
+    ) -> Result<(), String> {
+        let f = self.data.get(inst.gate_type).flags;
+        let produces = f & GATE_PRODUCES_RESULTS != 0;
+        let step = if f & GATE_TARGETS_PAIRS != 0 { 2 } else { 1 };
+        let mut k = 0;
+        while k < inst.targets.len() {
+            let t0 = inst.targets[k];
+            let t1 = inst.targets[k + step - 1];
+            let mut invert = t0.is_inverted_result_target();
+            if step == 2 {
+                invert ^= t1.is_inverted_result_target();
+            }
+            if decompose_inline {
+                let q0 = format!("q[{}]", t0.qubit_value());
+                let q1 = format!("q[{}]", t1.qubit_value());
+                let mut m = String::new();
+                if produces {
+                    m = format!("rec[{}]", self.measurement_offset);
+                    self.measurement_offset += 1;
+                }
+                self.output_decomposed_operation(invert, inst.gate_type, &q0, &q1, &m)?;
+                let tail = format!(" // decomposed {}\n", self.data.get(inst.gate_type).name);
+                self.put(&tail);
+            } else {
+                if produces {
+                    let head = format!("rec[{}] = ", self.measurement_offset);
+                    self.put(&head);
+                    self.measurement_offset += 1;
+                }
+                let name = self.name_of(inst.gate_type);
+                self.put(&format!("{}(q[{}]", name, t0.qubit_value()));
+                if step == 2 {
+                    self.put(&format!(", q[{}]", t1.qubit_value()));
+                }
+                self.put(")");
+                if produces && invert {
+                    self.put(" ^ 1");
+                }
+                self.put(";\n");
+            }
+            k += step;
+        }
+        Ok(())
+    }
+
+    fn output_two_qubit_unitary_instruction_with_possible_feedback(
+        &mut self,
+        inst: &CircuitInstruction<'_>,
+    ) -> Result<(), String> {
+        let mut k = 0;
+        while k < inst.targets.len() {
+            let t1 = inst.targets[k];
+            let t2 = inst.targets[k + 1];
+            k += 2;
+            if t1.is_qubit_target() && t2.is_qubit_target() {
+                let name = self.name_of(inst.gate_type);
+                self.put(&format!("{} q[{}], q[{}];\n", name, t1.qubit_value(), t2.qubit_value()));
+                continue;
+            }
+            if !t1.is_qubit_target() && !t2.is_qubit_target() {
+                continue;
+            }
+            let unimplemented = format!(
+                "Not implemented in output_two_qubit_unitary_instruction_with_possible_feedback: {}",
+                inst.str(self.data)
+            );
+            let (basis, control, target) = match inst.gate_type {
+                GateType::CX => ('x', t1, t2),
+                GateType::CY => ('y', t1, t2),
+                GateType::CZ => {
+                    if t1.is_qubit_target() {
+                        ('z', t2, t1)
+                    } else {
+                        ('z', t1, t2)
+                    }
+                }
+                GateType::XCZ => ('x', t2, t1),
+                GateType::YCZ => ('y', t2, t1),
+                _ => return Err(unimplemented),
+            };
+
+            self.put("if (");
+            if control.is_measurement_record_target() {
+                if self.open_qasm_version == 2 {
+                    return Err("The circuit contains feedback, but OPENQASM 2 doesn't support feedback.\n\
+                                You can use `stim.Circuit.with_inlined_feedback` to drop feedback operations.\n\
+                                Alternatively, pass the argument `open_qasm_version=3`."
+                        .to_string());
+                }
+                let index = self.index_of(control.value(), inst)?;
+                self.put(&format!("rec[{}]", index));
+            } else if control.is_sweep_bit_target() {
+                if self.open_qasm_version == 2 {
+                    return Err("The circuit contains sweep operation, but OPENQASM 2 doesn't support feedback.\n\
+                                Remove these operations, or pass the argument `open_qasm_version=3`."
+                        .to_string());
+                }
+                self.put(&format!("sweep[{}]", control.value()));
+            } else {
+                return Err(unimplemented);
+            }
+            self.put(&format!(") {{\n    {} q[{}];\n}}\n", basis, target.qubit_value()));
+        }
+        Ok(())
+    }
+
+    fn define_custom_single_qubit_gate(&mut self, g: GateType, name: &'static str) -> Result<(), String> {
+        self.qasm_names.push((g, name));
+        if !self.used_gates.contains(&g) {
+            return Ok(());
+        }
+        let xyz = match self.data.get(g).to_euler_angles() {
+            Some(xyz) => xyz,
+            None => return Err(format!("No euler angles for {}", self.data.get(g).name)),
+        };
+        let angles = ["0", "pi/2", "pi", "-pi/2"];
+        let quarter = 3.14159265359f32 / 2.0;
+        let shown: Vec<&str> = xyz.iter().map(|&a| angles[((a / quarter).round() as i32 & 3) as usize]).collect();
+        self.put(&format!("gate {} q0 {{ U({}) q0; }}\n", name, shown.join(", ")));
+        Ok(())
+    }
+
+    fn define_custom_decomposed_gate(&mut self, g: GateType, name: &'static str) -> Result<(), String> {
+        self.qasm_names.push((g, name));
+        if !self.used_gates.contains(&g) {
+            return Ok(());
+        }
+        let flags = self.data.get(g).flags;
+        let pairs = flags & GATE_TARGETS_PAIRS != 0;
+        let text = match self.data.get(g).h_s_cx_m_r_decomposition {
+            Some(text) => text,
+            None => return Err(format!("No decomposition of {}", self.data.get(g).name)),
+        };
+        let c = Circuit::from_text(self.data, text)?;
+        let is_unitary = c.operations.iter().all(|op| self.data.get(op.gate_type).flags & GATE_IS_UNITARY != 0);
+        let num_measurements = c.compute_stats(self.data).num_measurements;
+        if is_unitary {
+            self.put(&format!("gate {} q0", name));
+            if pairs {
+                self.put(", q1");
+            }
+            self.put(" { ");
+        } else {
+            if self.open_qasm_version == 2 {
+                // Have to decompose inline in the circuit.
+                return Ok(());
+            }
+            self.put(&format!("def {}(qubit q0", name));
+            if pairs {
+                self.put(", qubit q1");
+            }
+            self.put(")");
+            if num_measurements > 1 {
+                return Err("Multiple measurement gates not supported.".to_string());
+            } else if num_measurements == 1 {
+                self.put(" -> bit { bit b; ");
+            } else {
+                self.put(" { ");
+            }
+        }
+
+        self.output_decomposed_operation(false, g, "q0", "q1", "b")?;
+        if num_measurements > 0 {
+            self.put(" return b;");
+        }
+        self.put(" }\n");
+        Ok(())
+    }
+
+    fn collect_used_gates(&mut self, c: &Circuit) {
+        for op in c.operations.iter() {
+            if !self.used_gates.contains(&op.gate_type) {
+                self.used_gates.push(op.gate_type);
+            }
+            if op.gate_type == GateType::REPEAT {
+                self.collect_used_gates(&c.blocks[op.targets[0].data as usize]);
+            }
+        }
+    }
+
+    fn output_header(&mut self) {
+        if self.open_qasm_version == 2 {
+            self.put("OPENQASM 2.0;\n");
+        } else {
+            self.put("OPENQASM 3.0;\n");
+        }
+    }
+
+    fn output_storage_declarations(&mut self) {
+        if self.stats.num_qubits > 0 {
+            let line = format!("qreg q[{}];\n", self.stats.num_qubits);
+            self.put(&line);
+        }
+        if self.stats.num_measurements > 0 {
+            let line = format!("creg rec[{}];\n", self.stats.num_measurements);
+            self.put(&line);
+        }
+        if self.stats.num_detectors > 0 && !self.skip_dets_and_obs {
+            let line = format!("creg dets[{}];\n", self.stats.num_detectors);
+            self.put(&line);
+        }
+        if self.stats.num_observables > 0 && !self.skip_dets_and_obs {
+            let line = format!("creg obs[{}];\n", self.stats.num_observables);
+            self.put(&line);
+        }
+        if self.stats.num_sweep_bits > 0 {
+            let line = format!("creg sweep[{}];\n", self.stats.num_sweep_bits);
+            self.put(&line);
+        }
+        self.put("\n");
+    }
+
+    fn define_all_gates_and_output_gate_declarations(&mut self) -> Result<(), String> {
+        if self.open_qasm_version == 2 {
+            self.put("include \"qelib1.inc\";\n");
+        } else {
+            self.put("include \"stdgates.inc\";\n");
+        }
+        for &(g, name) in [
+            (GateType::I, "id"),
+            (GateType::X, "x"),
+            (GateType::Y, "y"),
+            (GateType::Z, "z"),
+            (GateType::SQRT_X, "sx"),
+            (GateType::SQRT_X_DAG, "sxdg"),
+            (GateType::S, "s"),
+            (GateType::S_DAG, "sdg"),
+            (GateType::CX, "cx"),
+            (GateType::CY, "cy"),
+            (GateType::CZ, "cz"),
+            (GateType::SWAP, "swap"),
+            (GateType::H, "h"),
+        ]
+        .iter()
+        {
+            self.qasm_names.push((g, name));
+        }
+        for &(g, name) in [
+            (GateType::C_XYZ, "cxyz"),
+            (GateType::C_ZYX, "czyx"),
+            (GateType::C_NXYZ, "cnxyz"),
+            (GateType::C_XNYZ, "cxnyz"),
+            (GateType::C_XYNZ, "cxynz"),
+            (GateType::C_NZYX, "cnzyx"),
+            (GateType::C_ZNYX, "cznyx"),
+            (GateType::C_ZYNX, "czynx"),
+            (GateType::H_XY, "hxy"),
+            (GateType::H_YZ, "hyz"),
+            (GateType::H_NXY, "hnxy"),
+            (GateType::H_NXZ, "hnxz"),
+            (GateType::H_NYZ, "hnyz"),
+            (GateType::SQRT_Y, "sy"),
+            (GateType::SQRT_Y_DAG, "sydg"),
+        ]
+        .iter()
+        {
+            self.define_custom_single_qubit_gate(g, name)?;
+        }
+        for &(g, name) in [
+            (GateType::CXSWAP, "cxswap"),
+            (GateType::CZSWAP, "czswap"),
+            (GateType::ISWAP, "iswap"),
+            (GateType::ISWAP_DAG, "iswapdg"),
+            (GateType::SQRT_XX, "sxx"),
+            (GateType::SQRT_XX_DAG, "sxxdg"),
+            (GateType::SQRT_YY, "syy"),
+            (GateType::SQRT_YY_DAG, "syydg"),
+            (GateType::SQRT_ZZ, "szz"),
+            (GateType::SQRT_ZZ_DAG, "szzdg"),
+            (GateType::SWAPCX, "swapcx"),
+            (GateType::XCX, "xcx"),
+            (GateType::XCY, "xcy"),
+            (GateType::XCZ, "xcz"),
+            (GateType::YCX, "ycx"),
+            (GateType::YCY, "ycy"),
+            (GateType::YCZ, "ycz"),
+            (GateType::MR, "mr"),
+            (GateType::MRX, "mrx"),
+            (GateType::MRY, "mry"),
+            (GateType::MX, "mx"),
+            (GateType::MXX, "mxx"),
+            (GateType::MY, "my"),
+            (GateType::MYY, "myy"),
+            (GateType::MZZ, "mzz"),
+            (GateType::RX, "rx"),
+            (GateType::RY, "ry"),
+        ]
+        .iter()
+        {
+            self.define_custom_decomposed_gate(g, name)?;
+        }
+        self.put("\n");
+        Ok(())
+    }
+
+    fn output_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let f = self.data.get(inst.gate_type).flags;
+
+        match inst.gate_type {
+            GateType::QUBIT_COORDS
+            | GateType::SHIFT_COORDS
+            | GateType::II
+            | GateType::I_ERROR
+            | GateType::II_ERROR => return Ok(()),
+
+            GateType::MPAD => {
+                for &t in inst.targets.iter() {
+                    if self.open_qasm_version == 3 {
+                        let line = format!("rec[{}] = {};\n", self.measurement_offset, t.qubit_value());
+                        self.put(&line);
+                    } else if t.qubit_value() != 0 {
+                        return Err("The circuit contains a vacuous measurement with a non-zero result (like MPAD 1 \
+                                    or MPP !X1*X1) but OPENQASM 2 doesn't support classical assignment.\n\
+                                    Pass the argument `open_qasm_version=3` to fix this."
+                            .to_string());
+                    }
+                    self.measurement_offset += 1;
+                }
+                return Ok(());
+            }
+
+            GateType::TICK => {
+                self.put("barrier q;\n\n");
+                return Ok(());
+            }
+
+            GateType::M => {
+                for &t in inst.targets.iter() {
+                    let q = format!("q[{}]", t.qubit_value());
+                    let m = format!("rec[{}]", self.measurement_offset);
+                    self.output_measurement(t.is_inverted_result_target(), &q, &m);
+                    self.put("\n");
+                    self.measurement_offset += 1;
+                }
+                return Ok(());
+            }
+            GateType::R => {
+                for &t in inst.targets.iter() {
+                    self.put(&format!("reset q[{}];\n", t.qubit_value()));
+                }
+                return Ok(());
+            }
+            GateType::DETECTOR | GateType::OBSERVABLE_INCLUDE => {
+                if self.skip_dets_and_obs {
+                    return Ok(());
+                }
+                if self.open_qasm_version == 2 {
+                    return Err("The circuit contains detectors or observables, but OPENQASM 2 doesn't support the \
+                                operations needed for accumulating detector and observable values.\n\
+                                To simply ignore detectors and observables, pass the argument \
+                                `skip_dets_and_obs=True`.\n\
+                                Alternatively, pass the argument `open_qasm_version=3`."
+                        .to_string());
+                }
+                if inst.gate_type == GateType::DETECTOR {
+                    let head = format!("dets[{}] = ", self.detector_offset);
+                    self.put(&head);
+                    self.detector_offset += 1;
+                } else {
+                    let k = inst.args[0] as u64;
+                    self.put(&format!("obs[{}] = obs[{}] ^ ", k, k));
+                }
+
+                let mut ref_value = false;
+                let mut had_paulis = false;
+                for &t in inst.targets.iter() {
+                    if t.is_measurement_record_target() {
+                        let i = self.index_of(t.value(), inst)?;
+                        ref_value ^= self.reference_sample.get(i as usize);
+                        self.put(&format!("rec[{}] ^ ", i));
+                    } else if t.is_pauli_target() {
+                        had_paulis = true;
+                    } else {
+                        return Err("Unexpected target for OBSERVABLE_INCLUDE".to_string());
+                    }
+                }
+                self.put(if ref_value { "1;\n" } else { "0;\n" });
+
+                if had_paulis {
+                    let line = format!("// Warning: ignored pauli terms in {}\n", inst.str(self.data));
+                    self.put(&line);
+                }
+                return Ok(());
+            }
+
+            GateType::DEPOLARIZE1
+            | GateType::DEPOLARIZE2
+            | GateType::X_ERROR
+            | GateType::Y_ERROR
+            | GateType::Z_ERROR
+            | GateType::PAULI_CHANNEL_1
+            | GateType::PAULI_CHANNEL_2
+            | GateType::E
+            | GateType::ELSE_CORRELATED_ERROR
+            | GateType::HERALDED_ERASE
+            | GateType::HERALDED_PAULI_CHANNEL_1 => {
+                return Err("The circuit contains noise, but OPENQASM 2 doesn't support noise operations.\n\
+                            Use `stim.Circuit.without_noise` to get a version of the circuit without noise."
+                    .to_string());
+            }
+
+            GateType::MPP => return self.output_decomposed_mpp_operation(inst),
+            GateType::SPP | GateType::SPP_DAG => return self.output_decomposed_spp_or_spp_dag_operation(inst),
+
+            _ => {}
+        }
+
+        if f & (GATE_IS_RESET | GATE_PRODUCES_RESULTS) != 0 {
+            let inline = self.open_qasm_version == 2;
+            return self.output_decomposable_instruction(inst, inline);
+        }
+
+        if f & GATE_IS_UNITARY != 0 {
+            if f & GATE_IS_SINGLE_QUBIT_GATE != 0 {
+                let name = self.name_of(inst.gate_type);
+                for &t in inst.targets.iter() {
+                    self.put(&format!("{} q[{}];\n", name, t.qubit_value()));
+                }
+                return Ok(());
+            }
+            if f & GATE_TARGETS_PAIRS != 0 {
+                return self.output_two_qubit_unitary_instruction_with_possible_feedback(inst);
+            }
+        }
+
+        Err(format!("Not implemented in QasmExporter::output_instruction: {}", inst.str(self.data)))
+    }
+}
+
+/// The circuit in OpenQASM 2 or 3. With `skip_dets_and_obs`, detectors and observables are left out.
+pub fn export_open_qasm(
+    data: &GateDataMap,
+    circuit: &Circuit,
+    open_qasm_version: i32,
+    skip_dets_and_obs: bool,
+) -> Result<String, String> {
+    if open_qasm_version != 2 && open_qasm_version != 3 {
+        return Err("Only open_qasm_version=2 and open_qasm_version=3 are supported.".to_string());
+    }
+
+    let stats = circuit.compute_stats(data);
+    let mut reference_sample: SimdBits<1> = SimdBits::new(stats.num_measurements as usize);
+    if stats.num_detectors > 0 || stats.num_observables > 0 {
+        reference_sample = TableauSimulator::<1>::reference_sample_circuit(data, circuit)?;
+    }
+    let mut exporter = QasmExporter {
+        data,
+        out: String::new(),
+        stats,
+        open_qasm_version,
+        skip_dets_and_obs,
+        reference_sample,
+        measurement_offset: 0,
+        detector_offset: 0,
+        qasm_names: Vec::new(),
+        used_gates: Vec::new(),
+    };
+    exporter.collect_used_gates(circuit);
+    exporter.output_header();
+    exporter.define_all_gates_and_output_gate_declarations()?;
+    exporter.output_storage_declarations();
+    let mut failure: Result<(), String> = Ok(());
+    circuit.for_each_operation(&mut |inst: CircuitInstruction<'_>| {
+        if failure.is_ok() {
+            failure = exporter.output_instruction(&inst);
+        }
+    });
+    failure?;
+    Ok(exporter.out)
+}

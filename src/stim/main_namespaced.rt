@@ -1,0 +1,155 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/main_namespaced.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `main_namespaced.cc`: chooses the command a command line names. `args` is the command line after the
+//! program's name. `diagram` is not ported and is refused.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::cmd::command_analyze_errors::command_analyze_errors;
+use crate::cmd::command_convert::command_convert;
+use crate::cmd::command_detect::command_detect;
+use crate::cmd::command_explain_errors::command_explain_errors;
+use crate::cmd::command_gen::command_gen;
+use crate::cmd::command_help::{command_help, help_for};
+use crate::cmd::command_io::read_stdin;
+use crate::cmd::command_m2d::command_m2d;
+use crate::cmd::command_sample::{command_repl, command_sample};
+use crate::cmd::command_sample_dem::command_sample_dem;
+use crate::gates::gates::GateDataMap;
+use crate::util_bot::arg_parse::{find_argument, find_bool_argument};
+
+/// Whether a command line asks for the mode of this name: it is the first argument, or for a name that begins with
+/// dashes, it is a flag anywhere or the first argument without its dashes.
+fn is_mode(name: &str, mode: &str, args: &[String]) -> bool {
+    if name.as_bytes()[0] == b'-' {
+        find_argument(name, args).is_some() || mode == &name[2..]
+    } else {
+        mode == name
+    }
+}
+
+const MODE_NAMES: [&str; 10] = [
+    "--repl",
+    "--sample",
+    "sample_dem",
+    "diagram",
+    "--detect",
+    "--analyze_errors",
+    "--gen",
+    "--m2d",
+    "--explain_errors",
+    "--convert",
+];
+
+fn first_word(args: &[String]) -> &str {
+    if args.len() > 0 && !args[0].starts_with("-") {
+        args[0].as_str()
+    } else {
+        ""
+    }
+}
+
+/// Whether Stim finds a command, or help, in this command line.
+pub fn names_a_mode(args: &[String]) -> bool {
+    let mode = first_word(args);
+    if is_mode("--help", mode, args) || find_argument("--detector_hypergraph", args).is_some() {
+        return true;
+    }
+    for name in MODE_NAMES.iter() {
+        if is_mode(name, mode, args) {
+            return true;
+        }
+    }
+    false
+}
+
+fn run<const L: usize, F: FnMut(&[u8])>(
+    args: &[String],
+    write: &mut F,
+    errors: &mut dyn FnMut(&str),
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let mode = first_word(args);
+    if is_mode("--help", mode, args) {
+        return command_help(&data, args, write);
+    }
+    let mut picked: Vec<&str> = Vec::new();
+    for name in MODE_NAMES.iter() {
+        if is_mode(name, mode, args) {
+            picked.push(name);
+        }
+    }
+    if find_bool_argument("--detector_hypergraph", args)? {
+        errors("[DEPRECATION] Use `stim analyze_errors` instead of `--detector_hypergraph`\n");
+        if !is_mode("--analyze_errors", mode, args) {
+            picked.push("--analyze_errors");
+        }
+    }
+    if picked.len() != 1 {
+        let what = if picked.len() > 1 { "More than one mode was specified.\n\n" } else { "No mode was given.\n\n" };
+        let help = match help_for(&data, "") {
+            Some(h) => h,
+            None => String::new(),
+        };
+        return Err(format!("\x00\x1b[31m{what}{help}\x1b[0m"));
+    }
+    let stdin = || read_stdin();
+    match picked[0] {
+        "--gen" => command_gen(&data, args, write),
+        "--repl" => command_repl::<L, F>(&data, args, write),
+        "--sample" => command_sample::<L, F>(&data, args, None, write),
+        "--detect" => command_detect::<L, F>(&data, args, &stdin, write),
+        "--analyze_errors" => command_analyze_errors(&data, args, None, write),
+        "--m2d" => command_m2d::<L, F>(&data, args, &stdin, write),
+        "--explain_errors" => command_explain_errors(&data, args, &stdin, write),
+        "sample_dem" => command_sample_dem::<L, F>(args, &stdin, write),
+        "--convert" => command_convert::<L, F>(&data, args, &stdin, write),
+        _ => Err("`diagram` is not ported to RattleStim.".to_string()),
+    }
+}
+
+/// Messages that Stim throws as something other than `invalid_argument`: its `main` does not catch those, and
+/// `stim.main` hands them on as they are.
+fn thrown_as_another_kind(message: &str) -> bool {
+    message == "Referred to a measurement record before the beginning of time."
+        || message.starts_with("Unrecognized instruction name: ")
+        || message == "Can't combine --prepend_observables, --append_observables, or --obs_out"
+}
+
+/// Runs a command line. What a refusal writes to standard error, and the exit status, are Stim's. An error that
+/// begins with a zero byte is written as it stands; any other in red, on a line of its own.
+pub fn main<const L: usize, F: FnMut(&[u8])>(args: &[String], write: &mut F) -> i32
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    main_with_errors_to::<L, F>(args, write, &mut |text: &str| eprint!("{text}"))
+}
+
+/// `main`, with what it itself writes to standard error handed to `errors`, so that a test can read it. The
+/// deprecation notes of the `sample` and `detect` commands still go to standard error.
+pub fn main_with_errors_to<const L: usize, F: FnMut(&[u8])>(
+    args: &[String],
+    write: &mut F,
+    errors: &mut dyn FnMut(&str),
+) -> i32
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    match run::<L, F>(args, write, errors) {
+        Ok(()) => 0,
+        Err(e) => {
+            if thrown_as_another_kind(&e) {
+                errors(e.as_str());
+            } else if e.starts_with("\x00") {
+                errors(&e[1..]);
+            } else {
+                let end = if e.ends_with("\n") { "" } else { "\n" };
+                errors(format!("\x1b[31m{e}{end}\x1b[0m").as_str());
+            }
+            1
+        }
+    }
+}

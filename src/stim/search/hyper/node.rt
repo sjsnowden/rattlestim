@@ -1,0 +1,32 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/hyper/node.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/hyper/node.{h,cc}`.
+
+use crate::search::hyper::edge::Edge;
+
+#[derive(Clone)]
+pub struct Node {
+    pub edges: Vec<Edge>,
+}
+
+impl Node {
+    pub fn equals(&self, other: &Node) -> bool {
+        if self.edges.len() != other.edges.len() {
+            return false;
+        }
+        for k in 0..self.edges.len() {
+            if !self.edges[k].equals(&other.edges[k]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::new();
+        for e in self.edges.iter() {
+            out.push_str(&format!("    {}\n", e.str()));
+        }
+        out
+    }
+}

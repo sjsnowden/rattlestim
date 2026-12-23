@@ -1,0 +1,600 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+-- `square` as seen lane by lane: it transposes each block of 64 rows and one lane with `block64`, and puts the block
+-- of rows `64 * l ..` and lane `p` at rows `64 * p ..` and lane `l`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, inl, inr, leb, length, refl, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌,
+    ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Simd use replicate, u64, zip_with
+from Rattle.speedups.crate.proofs.Exchange use
+    Every, Exchanged, Outside, Splits, at_high, at_low, exchange_at, exchanged_all, every_exchanged
+from Rattle.speedups.crate.proofs.Facts use clear, rounds_done, whole
+from Rattle.speedups.specs use
+    HasBlock, HasSquare, Shift, Width, Word, block64, exchange_lanes, high_lane, high_row, lanes_exchanged_upto, log_from,
+    low_lane, low_row, pass, pass64, rounds, square, steps
+from RattleTypes.Slice.Masks use get_or-zip_with
+from native.Bits use bit_and-le_right, bit_and-mod-two-pow, bit_and-two-pow, test_bit, test_bit_def, two-pow-pos
+from native.Nat use add_assoc, div-eq-sub-div, div-eq_of_lt, div-lt_iff_lt-mul, lt-div-mul-add, mod-eq_of_lt, mul-le-mul_right
+from native.Decide use ℕ_discrete
+from native.List use get_or, get_or-replicate, length-replicate, length-zip_with
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Which rows have a bit
+
+bit_clear : (e k : ℕ) → k / 2 ^ e % 2 ≡ 0 → bit_and k (2 ^ e) ≡ 0
+bit_clear e k is = go (test_bit k e) refl
+  where
+    go : (b : Bool) → test_bit k e ≡ b → bit_and k (2 ^ e) ≡ 0
+    go true set_ = absurd (grind only (is, set_, test_bit_def k e))
+    go false clear_ = grind only (bit_and-two-pow e k, clear_)
+
+-- The sizes and distances that occur, as cases.
+abbrev pub Fits : (size far : ℕ) → Type 0
+Fits size far = (e : ℕ) × (n : ℕ) × (far ≡ 2 ^ e) × (size ≡ 2 * n * 2 ^ e)
+
+pub splits : (size far : ℕ) → Fits size far → Splits size far
+splits size far (e, n, far_is, size_is) =
+  subst (λ far. Splits size far) (sym far_is) (subst (λ size. Splits size (2 ^ e)) (sym size_is) (record {
+    closed = λ k below low. closes k below (clear e k low);
+    which = λ r. which r (test_bit r e) refl;
+    apart = λ k low high. two_apart k (clear e k low) (clear e (k + d) high);
+  }))
+  where
+    d : ℕ
+    d = 2 ^ e
+    some : 0 < d
+    some = two-pow-pos e
+    after_far : (k : ℕ) → (k + d) / d ≡ k / d + 1
+    after_far k =
+      let back : k + d - d ≡ k = omega in
+      div-eq-sub-div some omega ∙ ap (λ m. m / d + 1) back
+    closes : (k : ℕ) → k < 2 * n * d → k / d % 2 ≡ 0 → k + d < 2 * n * d
+    closes k below even =
+      let quotient : k / d < 2 * n = (div-lt_iff_lt-mul some).1 below in
+      let room : (k / d + 2) * d ≤ 2 * n * d = mul-le-mul_right d (omega only (quotient, even)) in
+      omega only (room, lt-div-mul-add {a = k} some)
+    two_apart : (k : ℕ) → k / d % 2 ≡ 0 → (k + d) / d % 2 ≡ 0 → ⊥
+    two_apart k even also = omega only (even, also, after_far k)
+    which : (r : ℕ) → (b : Bool) → test_bit r e ≡ b
+        → (bit_and r d ≡ 0) ⊎ ((k : ℕ) × (r ≡ k + d) × (bit_and k d ≡ 0))
+    which r false is = inl (grind only (bit_and-two-pow e r, is))
+    which r true is =
+      let odd : r / d % 2 ≢ 0 = λ even. grind only (even, is, test_bit_def r e) in
+      let large : d ≤ r = le_of_quotient r odd in
+      inr (r - d, omega only large, bit_clear e (r - d) (omega only (odd, div-eq-sub-div some large)))
+      where
+        le_of_quotient : (r : ℕ) → r / d % 2 ≢ 0 → d ≤ r
+        le_of_quotient r odd = go (leb d r) refl
+          where
+            go : (b : Bool) → leb d r ≡ b → d ≤ r
+            go true is = grind only is
+            go false is =
+              let less : r < d = grind only is in
+              absurd (odd (ap (λ m. m % 2) (div-eq_of_lt less)))
+
+-- ---- Lanes
+
+-- Lane `l` of the row that is row `q` of the block of rows `64 * p ..`.
+abbrev pub seen : (words : List Word) → (start stride p l q : ℕ) → ℕ
+seen words start stride p l q = get_or (get_or words (start + (64 * p + q) * stride) []) l 0
+
+abbrev pub Wide : ℕ → List Word → Type 0
+Wide L = Every [] λ word. length word ≡ L
+
+shift_fits : (size n shift : ℕ) → size ≡ 64 * n → Shift shift → Fits size shift
+shift_fits size n shift is (inl s) = (0, 32 * n, s, omega only is)
+shift_fits size n shift is (inr (inl s)) = (1, 16 * n, s, omega only is)
+shift_fits size n shift is (inr (inr (inl s))) = (2, 8 * n, s, omega only is)
+shift_fits size n shift is (inr (inr (inr (inl s)))) = (3, 4 * n, s, omega only is)
+shift_fits size n shift is (inr (inr (inr (inr (inl s))))) = (4, 2 * n, s, omega only is)
+shift_fits size n shift is (inr (inr (inr (inr (inr s))))) = (5, n, s, omega only is)
+
+-- The block's number doesn't matter for a bit below 64.
+same_bit : (p q shift : ℕ) → Shift shift → bit_and (64 * p + q) shift ≡ bit_and q shift
+same_bit p q shift kind =
+  small (64 * p + q) ∙ (λ t. bit_and (blocks t) (shift % 2 ^ 6)) ∙ sym (small q)
+  where
+    below : shift < 64
+    below = elim kind [
+      | inl is ↦ omega only is
+      | inr (inl is) ↦ omega only is
+      | inr (inr (inl is)) ↦ omega only is
+      | inr (inr (inr (inl is))) ↦ omega only is
+      | inr (inr (inr (inr (inl is)))) ↦ omega only is
+      | inr (inr (inr (inr (inr is)))) ↦ omega only is
+    ]
+    blocks : (64 * p + q) % 2 ^ 6 ≡ q % 2 ^ 6
+    blocks = omega
+    small : (n : ℕ) → bit_and n shift ≡ bit_and (n % 2 ^ 6) (shift % 2 ^ 6)
+    small n = sym (mod-eq_of_lt (omega only (bit_and-le_right n shift, below))) ∙ bit_and-mod-two-pow 6 n shift
+
+-- Lane `l` of a word of `L` lanes is `n`.
+abbrev pub Lane : (L l : ℕ) → Word → ℕ → Type 0
+Lane L l word n = (get_or word l 0 ≡ n) × (length word ≡ L)
+
+mod _ (L l : ℕ) (below : l < L) where
+  zipped : (f : ℕ → ℕ → ℕ) {x y : Word} {a b : ℕ} → Lane L l x a → Lane L l y b → Lane L l (zip_with f x y) (f a b)
+  zipped f {x} {y} (x_is, long_x) (y_is, long_y) =
+    (get_or-zip_with f x y l 0 0 0 (omega only (long_x, below)) (omega only (long_y, below)) ∙ λ t. f (x_is t) (y_is t),
+      omega only (length-zip_with f x y, long_x, long_y))
+
+  splat : (n : ℕ) → Lane L l (replicate L n) n
+  splat n = (get_or-replicate n 0 L below, length-replicate L n)
+
+  low_lanes : (shift mask : ℕ) {x y : Word} {a b : ℕ}
+      → Lane L l x a → Lane L l y b → Lane L l (low_row L shift mask x y) (low_lane shift mask a b)
+  low_lanes shift mask x y =
+    zipped u64.or (zipped u64.and x (splat mask)) (zipped u64.shl (zipped u64.and y (splat mask)) (splat shift))
+
+  high_lanes : (shift mask : ℕ) {x y : Word} {a b : ℕ}
+      → Lane L l x a → Lane L l y b → Lane L l (high_row L shift mask x y) (high_lane shift mask a b)
+  high_lanes shift mask x y =
+    zipped u64.or
+      (zipped u64.shr (zipped u64.and x (splat (2 ^ 64 - 1 - mask))) (splat shift))
+      (zipped u64.and y (splat (2 ^ 64 - 1 - mask)))
+
+-- ---- One pass
+
+-- What the passes and rounds keep.
+pub record Kept (L start stride : ℕ) (before now : List Word) : Type 0 where
+  pub sizes : length now ≡ length before
+  pub wide : Wide L before → Wide L now
+  pub frame : (p : ℕ) → Outside (64 * L) start stride p → get_or now p [] ≡ get_or before p []
+
+pub then : {L start stride : ℕ} {first second third : List Word}
+    → Kept L start stride first second → Kept L start stride second third → Kept L start stride first third
+then one two = record {
+  sizes = two.sizes ∙ one.sizes;
+  wide = λ wide. two.wide (one.wide wide);
+  frame = λ p out. two.frame p out ∙ one.frame p out;
+}
+
+pub some_lane : (L : ℕ) → Width L → 0 < L
+some_lane L width =
+  elim width [ inl is ↦ omega only is | inr (inl is) ↦ omega only is | inr (inr is) ↦ omega only is ]
+
+mod _ (L start stride : ℕ) (width : Width L) (some : 0 < stride) where
+  pass_splits : (shift : ℕ) → Shift shift → Splits (64 * L) shift
+  pass_splits shift kind = splits (64 * L) shift (shift_fits (64 * L) L shift refl kind)
+
+  row_inside : (words : List Word) → HasSquare L start stride words → (r : ℕ) → r < 64 * L
+      → start + r * stride < length words
+  row_inside words has r below =
+    let most : r * stride ≤ (64 * L - 1) * stride = mul-le-mul_right stride (omega only below) in
+    omega only (most, has)
+
+  pass_kept : (shift mask : ℕ) (words : List Word) → Shift shift → HasSquare L start stride words
+      → Kept L start stride words (pass L start stride shift mask words)
+  pass_kept shift mask words kind has = record {
+    sizes = all.sizes;
+    wide = λ wide. (every_exchanged [] (λ word. length word ≡ L) (low_row L shift mask) (high_row L shift mask) (64 * L)
+      start stride shift (64 * L) words (pass_splits shift kind) has omega
+      (λ x y long_x long_y. (low_lanes L 0 (some_lane L width) shift mask (refl, long_x) (refl, long_y)).1)
+      (λ x y long_x long_y. (high_lanes L 0 (some_lane L width) shift mask (refl, long_x) (refl, long_y)).1) wide).0;
+    frame = all.frame;
+  }
+    where
+      all : Exchanged [] (low_row L shift mask) (high_row L shift mask) (64 * L) start stride shift words
+          (pass L start stride shift mask words)
+      all = exchanged_all [] (low_row L shift mask) (high_row L shift mask) (64 * L) start stride shift words
+        (pass_splits shift kind) some has
+
+  pass_seen : (shift mask : ℕ) (words : List Word) → Shift shift → HasSquare L start stride words → Wide L words
+      → (p l q : ℕ) → p < L → l < L → q < 64
+      → seen (pass L start stride shift mask words) start stride p l q
+        ≡ exchange_at (low_lane shift mask) (high_lane shift mask) shift (seen words start stride p l) q
+  pass_seen shift mask words kind has wide p l q in_p in_l in_q =
+    ap (λ word. get_or word l 0) (all.rows r in_r) ∙ go (ℕ_discrete (bit_and q shift) 0)
+    where
+      r : ℕ
+      r = 64 * p + q
+      in_r : r < 64 * L
+      in_r = omega only (in_p, in_q)
+      f : Word → Word → Word
+      f = low_row L shift mask
+      g : Word → Word → Word
+      g = high_row L shift mask
+      row : ℕ → Word
+      row r = get_or words (start + r * stride) []
+      all : Exchanged [] f g (64 * L) start stride shift words (pass L start stride shift mask words)
+      all = exchanged_all [] f g (64 * L) start stride shift words (pass_splits shift kind) some has
+      lane : (r : ℕ) → r < 64 * L → Lane L l (row r) (get_or (row r) l 0)
+      lane r below = (refl, wide _ (row_inside words has r below))
+      go : Dec (bit_and q shift ≡ 0)
+          → get_or (exchange_at f g shift row r) l 0
+            ≡ exchange_at (low_lane shift mask) (high_lane shift mask) shift (seen words start stride p l) q
+      go (yes low) =
+        let low' : bit_and r shift ≡ 0 = same_bit p q shift kind ∙ low in
+        ap (λ word. get_or word l 0) (at_low f g shift row r low')
+        ∙ (low_lanes L l in_l shift mask (lane r in_r)
+            (lane (r + shift) ((pass_splits shift kind).closed r in_r low'))).0
+        ∙ ap (λ r. low_lane shift mask (get_or (row (64 * p + q)) l 0) (get_or (row r) l 0)) (add_assoc (64 * p) q shift)
+        ∙ sym (at_low (low_lane shift mask) (high_lane shift mask) shift (seen words start stride p l) q low)
+      go (no high) =
+        let high' : bit_and r shift ≢ 0 = λ low. high (sym (same_bit p q shift kind) ∙ low) in
+        ap (λ word. get_or word l 0) (at_high f g shift row r high')
+        ∙ (high_lanes L l in_l shift mask (lane (r - shift) (omega only in_r)) (lane r in_r)).0
+        ∙ ap (λ r. high_lane shift mask (get_or (row r) l 0) (get_or (row (64 * p + q)) l 0))
+          (moved (large q high))
+        ∙ sym (at_high (low_lane shift mask) (high_lane shift mask) shift (seen words start stride p l) q high)
+        where
+          large : (q : ℕ) → bit_and q shift ≢ 0 → shift ≤ q
+          large q high = elim ((pass_splits shift kind).which q) [
+            | inl low ↦ absurd (high low)
+            | inr (_, is, _) ↦ omega only is
+          ]
+          moved : shift ≤ q → 64 * p + q - shift ≡ 64 * p + (q - shift)
+          moved large = omega only large
+
+-- ---- The six passes against `block64`
+
+abbrev pub item : (block : List ℕ) → (stride q : ℕ) → ℕ
+item block stride q = get_or block (0 + q * stride) 0
+
+same_exchange : {A : Type 0} (f g : A → A → A) (far : ℕ) (one two : ℕ → A) → Splits 64 far
+    → ((q : ℕ) → q < 64 → one q ≡ two q) → (q : ℕ) → q < 64 → exchange_at f g far one q ≡ exchange_at f g far two q
+same_exchange f g far one two splits same q below = go (ℕ_discrete (bit_and q far) 0)
+  where
+    go : Dec (bit_and q far ≡ 0) → exchange_at f g far one q ≡ exchange_at f g far two q
+    go (yes low) =
+      at_low f g far one q low
+      ∙ (λ t. f (same q below t) (same (q + far) (splits.closed q below low) t))
+      ∙ sym (at_low f g far two q low)
+    go (no high) =
+      at_high f g far one q high
+      ∙ (λ t. g (same (q - far) (omega only below) t) (same q below t))
+      ∙ sym (at_high f g far two q high)
+
+mod _ (L start stride p l narrow : ℕ) (width : Width L) (some : 0 < stride) (some' : 0 < narrow)
+    (in_p : p < L) (in_l : l < L) where
+  -- The block that is seen in the words is the block in the array, and both are well formed.
+  pub record Agree (words : List Word) (block : List ℕ) : Type 0 where
+    pub has : HasSquare L start stride words
+    pub wide : Wide L words
+    pub has' : HasBlock narrow block
+    pub same : (q : ℕ) → q < 64 → seen words start stride p l q ≡ item block narrow q
+
+  still : (shift mask : ℕ) (words : List Word) (block : List ℕ) → Shift shift → Agree words block
+      → Agree (pass L start stride shift mask words) (pass64 narrow shift mask block)
+  still shift mask words block kind agree = record {
+    has = subst (λ size. start + (64 * L - 1) * stride < size) (sym kept.sizes) agree.has;
+    wide = kept.wide agree.wide;
+    has' = subst (λ size. 0 + (64 - 1) * narrow < size) (sym all.sizes) agree.has';
+    same = λ q below.
+      pass_seen L start stride width some shift mask words kind agree.has agree.wide p l q in_p in_l below
+      ∙ same_exchange (low_lane shift mask) (high_lane shift mask) shift (seen words start stride p l)
+        (item block narrow) far agree.same q below
+      ∙ sym (all.rows q below);
+  }
+    where
+      far : Splits 64 shift
+      far = splits 64 shift (shift_fits 64 1 shift refl kind)
+      kept : Kept L start stride words (pass L start stride shift mask words)
+      kept = pass_kept L start stride width some shift mask words kind agree.has
+      all : Exchanged 0 (low_lane shift mask) (high_lane shift mask) 64 0 narrow shift block
+          (pass64 narrow shift mask block)
+      all = exchanged_all 0 (low_lane shift mask) (high_lane shift mask) 64 0 narrow shift block far some' agree.has'
+
+abbrev pub passes : (L start stride : ℕ) → List Word → List Word
+passes L start stride words =
+  pass L start stride 32 0x00000000FFFFFFFF
+    (pass L start stride 16 0x0000FFFF0000FFFF
+      (pass L start stride 8 0x00FF00FF00FF00FF
+        (pass L start stride 4 0x0F0F0F0F0F0F0F0F
+          (pass L start stride 2 0x3333333333333333 (pass L start stride 1 0x5555555555555555 words)))))
+
+passes_agree : (L start stride p l narrow : ℕ) → (width : Width L) → (some : 0 < stride) → (some' : 0 < narrow)
+    → (in_p : p < L) → (in_l : l < L) → (words : List Word) (block : List ℕ)
+    → Agree L start stride p l narrow width some some' in_p in_l words block
+    → Agree L start stride p l narrow width some some' in_p in_l (passes L start stride words) (block64 narrow block)
+passes_agree L start stride p l narrow width some some' in_p in_l words block agree =
+  next 32 0x00000000FFFFFFFF _ _ (inr (inr (inr (inr (inr refl)))))
+    (next 16 0x0000FFFF0000FFFF _ _ (inr (inr (inr (inr (inl refl)))))
+      (next 8 0x00FF00FF00FF00FF _ _ (inr (inr (inr (inl refl))))
+        (next 4 0x0F0F0F0F0F0F0F0F _ _ (inr (inr (inl refl)))
+          (next 2 0x3333333333333333 _ _ (inr (inl refl)) (next 1 0x5555555555555555 _ _ (inl refl) agree)))))
+  where
+    next : (shift mask : ℕ) (words : List Word) (block : List ℕ) → Shift shift
+        → Agree L start stride p l narrow width some some' in_p in_l words block
+        → Agree L start stride p l narrow width some some' in_p in_l (pass L start stride shift mask words)
+          (pass64 narrow shift mask block)
+    next = still L start stride p l narrow width some some' in_p in_l
+
+passes_kept : (L start stride : ℕ) → Width L → 0 < stride → (words : List Word) → HasSquare L start stride words
+    → Kept L start stride words (passes L start stride words)
+passes_kept L start stride width some words has =
+  (next 32 0x00000000FFFFFFFF _ (inr (inr (inr (inr (inr refl)))))
+    (next 16 0x0000FFFF0000FFFF _ (inr (inr (inr (inr (inl refl)))))
+      (next 8 0x00FF00FF00FF00FF _ (inr (inr (inr (inl refl))))
+        (next 4 0x0F0F0F0F0F0F0F0F _ (inr (inr (inl refl)))
+          (next 2 0x3333333333333333 _ (inr (inl refl)) (next 1 0x5555555555555555 _ (inl refl) first)))))).1
+  where
+    So_far : List Word → Type 0
+    So_far now = HasSquare L start stride now × Kept L start stride words now
+    first : So_far words
+    first = (has, record { sizes = refl; wide = λ wide. wide; frame = λ _ _. refl; })
+    next : (shift mask : ℕ) (now : List Word) → Shift shift → So_far now → So_far (pass L start stride shift mask now)
+    next shift mask now kind (has, kept) =
+      let one : Kept L start stride now (pass L start stride shift mask now) =
+        pass_kept L start stride width some shift mask now kind has in
+      (subst (λ size. start + (64 * L - 1) * stride < size) (sym one.sizes) has, then kept one)
+
+-- ---- Rounds: exchanges of whole lanes
+
+abbrev pub first_of : (L b : ℕ) → Word → Word → Word
+first_of L b x y = (lanes_exchanged_upto L b x y).0
+
+abbrev pub second_of : (L b : ℕ) → Word → Word → Word
+second_of L b x y = (lanes_exchanged_upto L b x y).1
+
+abbrev pub round : (L start stride b : ℕ) → List Word → List Word
+round L start stride b = steps (exchange_lanes L start stride b) (64 * L)
+
+two_lanes : (x : Word) → length x ≡ 2 → x ≡ [ get_or x 0 0, get_or x 1 0 ]
+two_lanes [] long = absurd (omega only long)
+two_lanes (_ ∷ []) long = absurd (omega only long)
+two_lanes (_ ∷ _ ∷ []) long = refl
+two_lanes (_ ∷ _ ∷ _ ∷ _) long = absurd (omega only long)
+
+four_lanes : (x : Word) → length x ≡ 4 → x ≡ [ get_or x 0 0, get_or x 1 0, get_or x 2 0, get_or x 3 0 ]
+four_lanes [] long = absurd (omega only long)
+four_lanes (_ ∷ []) long = absurd (omega only long)
+four_lanes (_ ∷ _ ∷ []) long = absurd (omega only long)
+four_lanes (_ ∷ _ ∷ _ ∷ []) long = absurd (omega only long)
+four_lanes (_ ∷ _ ∷ _ ∷ _ ∷ []) long = refl
+four_lanes (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) long = absurd (omega only long)
+
+round_2_1 : (x y : Word) → length x ≡ 2 → length y ≡ 2
+    → lanes_exchanged_upto 2 1 x y ≡ ([ get_or x 0 0, get_or y 0 0 ], [ get_or x 1 0, get_or y 1 0 ])
+round_2_1 x y long_x long_y = λ t. lanes_exchanged_upto 2 1 (two_lanes x long_x t) (two_lanes y long_y t)
+
+round_4_1 : (x y : Word) → length x ≡ 4 → length y ≡ 4
+    → lanes_exchanged_upto 4 1 x y
+      ≡ ([ get_or x 0 0, get_or y 0 0, get_or x 2 0, get_or y 2 0 ],
+        [ get_or x 1 0, get_or y 1 0, get_or x 3 0, get_or y 3 0 ])
+round_4_1 x y long_x long_y = λ t. lanes_exchanged_upto 4 1 (four_lanes x long_x t) (four_lanes y long_y t)
+
+round_4_2 : (x y : Word) → length x ≡ 4 → length y ≡ 4
+    → lanes_exchanged_upto 4 2 x y
+      ≡ ([ get_or x 0 0, get_or x 1 0, get_or y 0 0, get_or y 1 0 ],
+        [ get_or x 2 0, get_or x 3 0, get_or y 2 0, get_or y 3 0 ])
+round_4_2 x y long_x long_y = λ t. lanes_exchanged_upto 4 2 (four_lanes x long_x t) (four_lanes y long_y t)
+
+-- What one round does, for the three pairs of width and distance.
+mod _ (L b start stride : ℕ) (fits : Fits (64 * L) (64 * b)) (some : 0 < stride)
+    (keeps : (x y : Word) → length x ≡ L → length y ≡ L
+      → (length (first_of L b x y) ≡ L) × (length (second_of L b x y) ≡ L)) (words : List Word)
+    (has : HasSquare L start stride words) where
+  round_all : Exchanged [] (first_of L b) (second_of L b) (64 * L) start stride (64 * b) words
+      (round L start stride b words)
+  round_all = exchanged_all [] (first_of L b) (second_of L b) (64 * L) start stride (64 * b) words
+    (splits (64 * L) (64 * b) fits) some has
+
+  round_kept : Kept L start stride words (round L start stride b words)
+  round_kept = record {
+    sizes = round_all.sizes;
+    wide = λ wide. (every_exchanged [] (λ word. length word ≡ L) (first_of L b) (second_of L b) (64 * L) start stride
+      (64 * b) (64 * L) words (splits (64 * L) (64 * b) fits) has omega (λ x y long_x long_y. (keeps x y long_x long_y).0)
+      (λ x y long_x long_y. (keeps x y long_x long_y).1) wide).0;
+    frame = round_all.frame;
+  }
+
+  -- Row `q` of the block of rows `64 * p ..`.
+  abbrev block_row : List Word → (p q : ℕ) → Word
+  block_row words p q = get_or words (start + (64 * p + q) * stride) []
+
+  round_low : (p q : ℕ) → 64 * p + q < 64 * L → bit_and (64 * p + q) (64 * b) ≡ 0
+      → block_row (round L start stride b words) p q ≡ first_of L b (block_row words p q) (block_row words (p + b) q)
+  round_low p q below low =
+    round_all.rows (64 * p + q) below
+    ∙ at_low (first_of L b) (second_of L b) (64 * b) (λ r. get_or words (start + r * stride) []) (64 * p + q) low
+    ∙ ap (λ r. first_of L b (get_or words (start + (64 * p + q) * stride) []) (get_or words (start + r * stride) []))
+      omega
+
+  round_high : (p q : ℕ) → b ≤ p → 64 * p + q < 64 * L → bit_and (64 * p + q) (64 * b) ≢ 0
+      → block_row (round L start stride b words) p q ≡ second_of L b (block_row words (p - b) q) (block_row words p q)
+  round_high p q large below high =
+    round_all.rows (64 * p + q) below
+    ∙ at_high (first_of L b) (second_of L b) (64 * b) (λ r. get_or words (start + r * stride) []) (64 * p + q) high
+    ∙ ap (λ r. second_of L b (get_or words (start + r * stride) []) (get_or words (start + (64 * p + q) * stride) []))
+      (omega only large)
+
+-- Lane `l` of block `p` was lane `p` of block `l`.
+abbrev pub Turned : (L start stride : ℕ) → (before now : List Word) → Type 0
+Turned L start stride before now =
+  (p l q : ℕ) → p < L → l < L → q < 64 → seen now start stride p l q ≡ seen before start stride l p q
+
+mod _ (start stride : ℕ) (some : 0 < stride) (words : List Word) where
+  abbrev row : List Word → (p q : ℕ) → Word
+  row words p q = get_or words (start + (64 * p + q) * stride) []
+
+  two_rounds : HasSquare 2 start stride words → Wide 2 words
+      → Kept 2 start stride words (rounds 2 start stride (log_from 2 0 2) words)
+        × Turned 2 start stride words (rounds 2 start stride (log_from 2 0 2) words)
+  two_rounds has wide = (kept, turned)
+    where
+      fits : Fits (64 * 2) (64 * 1)
+      fits = (6, 1, refl, refl)
+      keeps : (x y : Word) → length x ≡ 2 → length y ≡ 2
+          → (length (first_of 2 1 x y) ≡ 2) × (length (second_of 2 1 x y) ≡ 2)
+      keeps x y long_x long_y = (ap (λ both. length (both.0)) (round_2_1 x y long_x long_y),
+        ap (λ both. length (both.1)) (round_2_1 x y long_x long_y))
+      kept : Kept 2 start stride words (round 2 start stride 1 words)
+      kept = round_kept 2 1 start stride fits some keeps words has
+      long : (p q : ℕ) → p < 2 → q < 64 → length (row words p q) ≡ 2
+      long p q in_p in_q = wide _ (row_inside 2 start stride (inr (inl refl)) some words has (64 * p + q)
+        (omega only (in_p, in_q)))
+      zeroth : (q : ℕ) → q < 64 → row (round 2 start stride 1 words) 0 q
+          ≡ [ get_or (row words 0 q) 0 0, get_or (row words 1 q) 0 0 ]
+      zeroth q in_q =
+        round_low 2 1 start stride fits some keeps words has 0 q (omega only in_q) (bit_clear 6 (64 * 0 + q) (omega only in_q))
+        ∙ ap (λ both. both.0) (round_2_1 _ _ (long 0 q omega in_q) (long 1 q omega in_q))
+      first : (q : ℕ) → q < 64 → row (round 2 start stride 1 words) 1 q
+          ≡ [ get_or (row words 0 q) 1 0, get_or (row words 1 q) 1 0 ]
+      first q in_q =
+        round_high 2 1 start stride fits some keeps words has 1 q omega (omega only in_q)
+          (λ low. omega only (clear 6 (64 * 1 + q) low, in_q))
+        ∙ ap (λ both. both.1) (round_2_1 _ _ (long 0 q omega in_q) (long 1 q omega in_q))
+      turned : Turned 2 start stride words (round 2 start stride 1 words)
+      turned zero zero q _ _ in_q = ap (λ x. get_or x 0 0) (zeroth q in_q)
+      turned zero (suc zero) q _ _ in_q = ap (λ x. get_or x 1 0) (zeroth q in_q)
+      turned (suc zero) zero q _ _ in_q = ap (λ x. get_or x 0 0) (first q in_q)
+      turned (suc zero) (suc zero) q _ _ in_q = ap (λ x. get_or x 1 0) (first q in_q)
+      turned (suc (suc _)) _ q bad _ _ = absurd (omega only bad)
+      turned _ (suc (suc _)) q _ bad _ = absurd (omega only bad)
+
+  four_rounds : HasSquare 4 start stride words → Wide 4 words
+      → Kept 4 start stride words (rounds 4 start stride (log_from 4 0 4) words)
+        × Turned 4 start stride words (rounds 4 start stride (log_from 4 0 4) words)
+  four_rounds has wide = (then kept_1 kept_2, turned)
+    where
+      width : Width 4
+      width = inr (inr refl)
+      keeps_1 : (x y : Word) → length x ≡ 4 → length y ≡ 4
+          → (length (first_of 4 1 x y) ≡ 4) × (length (second_of 4 1 x y) ≡ 4)
+      keeps_1 x y long_x long_y = (ap (λ both. length (both.0)) (round_4_1 x y long_x long_y),
+        ap (λ both. length (both.1)) (round_4_1 x y long_x long_y))
+      keeps_2 : (x y : Word) → length x ≡ 4 → length y ≡ 4
+          → (length (first_of 4 2 x y) ≡ 4) × (length (second_of 4 2 x y) ≡ 4)
+      keeps_2 x y long_x long_y = (ap (λ both. length (both.0)) (round_4_2 x y long_x long_y),
+        ap (λ both. length (both.1)) (round_4_2 x y long_x long_y))
+      middle : List Word
+      middle = round 4 start stride 1 words
+      kept_1 : Kept 4 start stride words middle
+      kept_1 = round_kept 4 1 start stride (6, 2, refl, refl) some keeps_1 words has
+      has_middle : HasSquare 4 start stride middle
+      has_middle = subst (λ size. start + (64 * 4 - 1) * stride < size) (sym kept_1.sizes) has
+      kept_2 : Kept 4 start stride middle (round 4 start stride 2 middle)
+      kept_2 = round_kept 4 2 start stride (7, 1, refl, refl) some keeps_2 middle has_middle
+      long : (p q : ℕ) → p < 4 → q < 64 → length (row words p q) ≡ 4
+      long p q in_p in_q = wide _ (row_inside 4 start stride width some words has (64 * p + q)
+        (omega only (in_p, in_q)))
+      long_middle : (p q : ℕ) → p < 4 → q < 64 → length (row middle p q) ≡ 4
+      long_middle p q in_p in_q = kept_1.wide wide _ (row_inside 4 start stride width some middle has_middle (64 * p + q)
+        (omega only (in_p, in_q)))
+      one_0 : (q : ℕ) → q < 64 → row middle 0 q
+          ≡ [ get_or (row words 0 q) 0 0, get_or (row words 1 q) 0 0, get_or (row words 0 q) 2 0, get_or (row words 1 q) 2 0 ]
+      one_0 q in_q =
+        round_low 4 1 start stride (6, 2, refl, refl) some keeps_1 words has 0 q (omega only in_q)
+          (bit_clear 6 (64 * 0 + q) (omega only in_q))
+        ∙ ap (λ both. both.0) (round_4_1 _ _ (long 0 q omega in_q) (long 1 q omega in_q))
+      one_1 : (q : ℕ) → q < 64 → row middle 1 q
+          ≡ [ get_or (row words 0 q) 1 0, get_or (row words 1 q) 1 0, get_or (row words 0 q) 3 0, get_or (row words 1 q) 3 0 ]
+      one_1 q in_q =
+        round_high 4 1 start stride (6, 2, refl, refl) some keeps_1 words has 1 q omega (omega only in_q)
+          (λ low. omega only (clear 6 (64 * 1 + q) low, in_q))
+        ∙ ap (λ both. both.1) (round_4_1 _ _ (long 0 q omega in_q) (long 1 q omega in_q))
+      one_2 : (q : ℕ) → q < 64 → row middle 2 q
+          ≡ [ get_or (row words 2 q) 0 0, get_or (row words 3 q) 0 0, get_or (row words 2 q) 2 0, get_or (row words 3 q) 2 0 ]
+      one_2 q in_q =
+        round_low 4 1 start stride (6, 2, refl, refl) some keeps_1 words has 2 q (omega only in_q)
+          (bit_clear 6 (64 * 2 + q) (omega only in_q))
+        ∙ ap (λ both. both.0) (round_4_1 _ _ (long 2 q omega in_q) (long 3 q omega in_q))
+      one_3 : (q : ℕ) → q < 64 → row middle 3 q
+          ≡ [ get_or (row words 2 q) 1 0, get_or (row words 3 q) 1 0, get_or (row words 2 q) 3 0, get_or (row words 3 q) 3 0 ]
+      one_3 q in_q =
+        round_high 4 1 start stride (6, 2, refl, refl) some keeps_1 words has 3 q omega (omega only in_q)
+          (λ low. omega only (clear 6 (64 * 3 + q) low, in_q))
+        ∙ ap (λ both. both.1) (round_4_1 _ _ (long 2 q omega in_q) (long 3 q omega in_q))
+      two_0 : (q : ℕ) → q < 64 → row (round 4 start stride 2 middle) 0 q
+          ≡ [ get_or (row words 0 q) 0 0, get_or (row words 1 q) 0 0, get_or (row words 2 q) 0 0, get_or (row words 3 q) 0 0 ]
+      two_0 q in_q =
+        round_low 4 2 start stride (7, 1, refl, refl) some keeps_2 middle has_middle 0 q (omega only in_q)
+          (bit_clear 7 (64 * 0 + q) (omega only in_q))
+        ∙ ap (λ both. both.0) (round_4_2 _ _ (long_middle 0 q omega in_q) (long_middle 2 q omega in_q))
+        ∙ (λ t. [ get_or (one_0 q in_q t) 0 0, get_or (one_0 q in_q t) 1 0, get_or (one_2 q in_q t) 0 0,
+          get_or (one_2 q in_q t) 1 0 ])
+      two_1 : (q : ℕ) → q < 64 → row (round 4 start stride 2 middle) 1 q
+          ≡ [ get_or (row words 0 q) 1 0, get_or (row words 1 q) 1 0, get_or (row words 2 q) 1 0, get_or (row words 3 q) 1 0 ]
+      two_1 q in_q =
+        round_low 4 2 start stride (7, 1, refl, refl) some keeps_2 middle has_middle 1 q (omega only in_q)
+          (bit_clear 7 (64 * 1 + q) (omega only in_q))
+        ∙ ap (λ both. both.0) (round_4_2 _ _ (long_middle 1 q omega in_q) (long_middle 3 q omega in_q))
+        ∙ (λ t. [ get_or (one_1 q in_q t) 0 0, get_or (one_1 q in_q t) 1 0, get_or (one_3 q in_q t) 0 0,
+          get_or (one_3 q in_q t) 1 0 ])
+      two_2 : (q : ℕ) → q < 64 → row (round 4 start stride 2 middle) 2 q
+          ≡ [ get_or (row words 0 q) 2 0, get_or (row words 1 q) 2 0, get_or (row words 2 q) 2 0, get_or (row words 3 q) 2 0 ]
+      two_2 q in_q =
+        round_high 4 2 start stride (7, 1, refl, refl) some keeps_2 middle has_middle 2 q omega (omega only in_q)
+          (λ low. omega only (clear 7 (64 * 2 + q) low, in_q))
+        ∙ ap (λ both. both.1) (round_4_2 _ _ (long_middle 0 q omega in_q) (long_middle 2 q omega in_q))
+        ∙ (λ t. [ get_or (one_0 q in_q t) 2 0, get_or (one_0 q in_q t) 3 0, get_or (one_2 q in_q t) 2 0,
+          get_or (one_2 q in_q t) 3 0 ])
+      two_3 : (q : ℕ) → q < 64 → row (round 4 start stride 2 middle) 3 q
+          ≡ [ get_or (row words 0 q) 3 0, get_or (row words 1 q) 3 0, get_or (row words 2 q) 3 0, get_or (row words 3 q) 3 0 ]
+      two_3 q in_q =
+        round_high 4 2 start stride (7, 1, refl, refl) some keeps_2 middle has_middle 3 q omega (omega only in_q)
+          (λ low. omega only (clear 7 (64 * 3 + q) low, in_q))
+        ∙ ap (λ both. both.1) (round_4_2 _ _ (long_middle 1 q omega in_q) (long_middle 3 q omega in_q))
+        ∙ (λ t. [ get_or (one_1 q in_q t) 2 0, get_or (one_1 q in_q t) 3 0, get_or (one_3 q in_q t) 2 0,
+          get_or (one_3 q in_q t) 3 0 ])
+      turned : Turned 4 start stride words (round 4 start stride 2 middle)
+      turned zero zero q _ _ in_q = ap (λ x. get_or x 0 0) (two_0 q in_q)
+      turned zero (suc zero) q _ _ in_q = ap (λ x. get_or x 1 0) (two_0 q in_q)
+      turned zero (suc (suc zero)) q _ _ in_q = ap (λ x. get_or x 2 0) (two_0 q in_q)
+      turned zero (suc (suc (suc zero))) q _ _ in_q = ap (λ x. get_or x 3 0) (two_0 q in_q)
+      turned (suc zero) zero q _ _ in_q = ap (λ x. get_or x 0 0) (two_1 q in_q)
+      turned (suc zero) (suc zero) q _ _ in_q = ap (λ x. get_or x 1 0) (two_1 q in_q)
+      turned (suc zero) (suc (suc zero)) q _ _ in_q = ap (λ x. get_or x 2 0) (two_1 q in_q)
+      turned (suc zero) (suc (suc (suc zero))) q _ _ in_q = ap (λ x. get_or x 3 0) (two_1 q in_q)
+      turned (suc (suc zero)) zero q _ _ in_q = ap (λ x. get_or x 0 0) (two_2 q in_q)
+      turned (suc (suc zero)) (suc zero) q _ _ in_q = ap (λ x. get_or x 1 0) (two_2 q in_q)
+      turned (suc (suc zero)) (suc (suc zero)) q _ _ in_q = ap (λ x. get_or x 2 0) (two_2 q in_q)
+      turned (suc (suc zero)) (suc (suc (suc zero))) q _ _ in_q = ap (λ x. get_or x 3 0) (two_2 q in_q)
+      turned (suc (suc (suc zero))) zero q _ _ in_q = ap (λ x. get_or x 0 0) (two_3 q in_q)
+      turned (suc (suc (suc zero))) (suc zero) q _ _ in_q = ap (λ x. get_or x 1 0) (two_3 q in_q)
+      turned (suc (suc (suc zero))) (suc (suc zero)) q _ _ in_q = ap (λ x. get_or x 2 0) (two_3 q in_q)
+      turned (suc (suc (suc zero))) (suc (suc (suc zero))) q _ _ in_q = ap (λ x. get_or x 3 0) (two_3 q in_q)
+      turned (suc (suc (suc (suc _)))) _ q bad _ _ = absurd (omega only bad)
+      turned _ (suc (suc (suc (suc _)))) q _ bad _ = absurd (omega only bad)
+
+  one_round : Kept 1 start stride words (rounds 1 start stride (log_from 1 0 1) words)
+      × Turned 1 start stride words (rounds 1 start stride (log_from 1 0 1) words)
+  one_round = (record { sizes = refl; wide = λ wide. wide; frame = λ _ _. refl; }, turned)
+    where
+      turned : Turned 1 start stride words words
+      turned zero zero q _ _ _ = refl
+      turned (suc _) _ q bad _ _ = absurd (omega only bad)
+      turned _ (suc _) q _ bad _ = absurd (omega only bad)
+
+-- ---- The whole square
+
+all_rounds : (L start stride : ℕ) → Width L → 0 < stride → (words : List Word) → HasSquare L start stride words
+    → Wide L words
+    → Kept L start stride words (rounds L start stride (log_from L 0 L) words)
+      × Turned L start stride words (rounds L start stride (log_from L 0 L) words)
+all_rounds L start stride width some words has wide = elim width [
+  | inl is ↦ subst Goal (sym is) (λ _ _. one_round start stride some words) has wide
+  | inr (inl is) ↦ subst Goal (sym is) (two_rounds start stride some words) has wide
+  | inr (inr is) ↦ subst Goal (sym is) (four_rounds start stride some words) has wide
+]
+  where
+    Goal : ℕ → Type 0
+    Goal L = HasSquare L start stride words → Wide L words
+      → Kept L start stride words (rounds L start stride (log_from L 0 L) words)
+        × Turned L start stride words (rounds L start stride (log_from L 0 L) words)
+
+pub square_kept : (L start stride : ℕ) → Width L → 0 < stride → (words : List Word) → HasSquare L start stride words
+    → Wide L words → Kept L start stride words (square L start stride words)
+square_kept L start stride width some words has wide =
+  let one : Kept L start stride words (passes L start stride words) = passes_kept L start stride width some words has in
+  then one (all_rounds L start stride width some (passes L start stride words)
+    (subst (λ size. start + (64 * L - 1) * stride < size) (sym one.sizes) has) (one.wide wide)).0
+
+-- Lane `l` of block `p` becomes `block64` of lane `p` of block `l`, which is given as an array.
+pub square_seen : (L start stride narrow : ℕ) → Width L → 0 < stride → 0 < narrow → (words : List Word)
+    → HasSquare L start stride words → Wide L words → (block : List ℕ) → HasBlock narrow block
+    → (p l q : ℕ) → p < L → l < L → q < 64
+    → ((q : ℕ) → q < 64 → seen words start stride l p q ≡ item block narrow q)
+    → seen (square L start stride words) start stride p l q ≡ item (block64 narrow block) narrow q
+square_seen L start stride narrow width some some' words has wide block has' p l q in_p in_l in_q same =
+  let one : Kept L start stride words (passes L start stride words) = passes_kept L start stride width some words has in
+  (all_rounds L start stride width some (passes L start stride words)
+    (subst (λ size. start + (64 * L - 1) * stride < size) (sym one.sizes) has) (one.wide wide)).1 p l q in_p in_l in_q
+  ∙ (passes_agree L start stride l p narrow width some some' in_l in_p words block (record {
+      has = has;
+      wide = wide;
+      has' = has';
+      same = same;
+    })).same q in_q

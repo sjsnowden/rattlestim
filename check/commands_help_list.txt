@@ -1,0 +1,41 @@
+
+Commands of RattleStim's own, for what Stim offers only through Python.
+Each reads --in (default: standard input) and writes --out (default: standard output).
+
+  Change a circuit:
+    rattlestim simplify            # Rewrite a circuit using only H, S, CX, M, R and noise.
+    rattlestim inverse             # The inverse of a unitary circuit.
+    rattlestim remove_noise        # Take the noise out of a circuit.
+    rattlestim inline_feedback     # Replace classically controlled Paulis by changes to detectors.
+    rattlestim flatten             # Unroll the loops of a circuit or an error model.
+    rattlestim remove_tags         # Take the tags out of a circuit or an error model.
+    rattlestim time_reverse        # Reverse a QEC circuit in time, keeping its flows.
+
+  Understand a circuit:
+    rattlestim stats               # Count qubits, measurements, detectors and more.
+    rattlestim flows               # Generators of the stabilizer flows.
+    rattlestim has_flow            # Whether a circuit has given stabilizer flows.
+    rattlestim missing_detectors   # Detectors the circuit has not declared.
+    rattlestim detecting_regions   # Where each detector and observable is sensitive, tick by tick.
+    rattlestim count_determined    # How many measurements have determined results.
+    rattlestim coordinates         # Coordinates of the qubits and detectors.
+
+  Find weak spots:
+    rattlestim shortest_error      # A shortest graphlike logical error.
+    rattlestim undetectable_errors # Search for a logical error among all errors.
+    rattlestim sat_problem         # The search for a logical error as a MaxSAT problem.
+
+  Export and convert:
+    rattlestim export              # To OpenQASM, a Quirk link or a Crumble link.
+    rattlestim tableau             # Between circuits, tableaus, stabilizers, state vectors and unitaries.
+    rattlestim stabilizers         # Stabilizers of the state a circuit prepares.
+    rattlestim state_vector        # The state vector a circuit prepares.
+    rattlestim propagate           # Move a Pauli string through a circuit.
+
+  More that Stim does not have:
+    rattlestim noise               # Put noise into a circuit of your own.
+    rattlestim reference_sample    # The noiseless sample that flips are measured against.
+    rattlestim dem                 # Read an error model and write it back.
+    rattlestim width               # The word width of this build, in bits.
+
+`rattlestim help NAME` explains one of them, with an example.

@@ -1,0 +1,280 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+-- `exchanged` as seen lane by lane: each square on its own.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, [], inl, inr, length, refl, ℕ, ⊤, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.speedups.crate.proofs.Blocks use Kept, Wide, item, seen, some_lane, square_kept, square_seen, then
+from Rattle.speedups.crate.proofs.Copying use Copied, from_place, one_place
+from Rattle.speedups.crate.proofs.Exchange use Outside
+from Rattle.speedups.specs use
+    HasSquare, Width, Word, block64, cell, exchanged_row, exchanged_rows, gathered, square, turned
+from native.Decide use ℕ_discrete
+from native.List use get_or, get_or-append, get_or-append_right, length-append
+from native.Nat use lt_of_mul-lt-mul_right, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub length_gathered : (f : ℕ → ℕ) (count : ℕ) → length (gathered f count) ≡ count
+length_gathered f zero = refl
+length_gathered f (suc count) = omega only (length-append (gathered f count) [ f count ], length_gathered f count)
+
+pub get_gathered : (f : ℕ → ℕ) (count i : ℕ) → i < count → get_or (gathered f count) i 0 ≡ f i
+get_gathered f zero i below = absurd (omega only below)
+get_gathered f (suc count) i below = go (get_gathered f count i) (omega only below)
+  where
+    long : length (gathered f count) ≡ count
+    long = length_gathered f count
+    go : (i < count → get_or (gathered f count) i 0 ≡ f i) → (i < count) ⊎ (i ≡ count)
+        → get_or (gathered f count ++ [ f count ]) i 0 ≡ f i
+    go rest (inl less) =
+      get_or-append (gathered f count) [ f count ] 0 i (omega only (less, long)) ∙ rest less
+    go _ (inr same) =
+      get_or-append_right (gathered f count) [ f count ] 0 i (omega only (same, long))
+      ∙ ap (λ k. get_or [ f count ] k 0) {y = 0} (omega only (same, long))
+      ∙ ap f (sym same)
+
+pub gathered_same : (f g : ℕ → ℕ) (count : ℕ) → ((i : ℕ) → i < count → f i ≡ g i) → gathered f count ≡ gathered g count
+gathered_same f g zero same = refl
+gathered_same f g (suc count) same =
+  λ t. gathered_same f g count (λ i below. same i (omega only below)) t ++ [ same count omega t ]
+
+-- Row 0 of the square at row `high` and column `low` of the table of words.
+abbrev pub corner : (L n high low : ℕ) → ℕ
+corner L n high low = (high * 64 * L + 0) * n + low
+
+-- What the square leaves in it.
+abbrev pub answer : (L n : ℕ) → List Word → (high low p l q : ℕ) → ℕ
+answer L n words high low p l q =
+  get_or (block64 1 (gathered (λ q. seen words (corner L n high low) n l p q) 64)) q 0
+
+pub row_whole : (L n : ℕ) → Width L → (64 * L - 1) * n + n ≡ 64 * L * n
+row_whole L n width = omega only (ap (λ m. m * n) back)
+  where
+    back : 64 * L - 1 + 1 ≡ 64 * L
+    back = elim width [ inl is ↦ omega only is | inr (inl is) ↦ omega only is | inr (inr is) ↦ omega only is ]
+
+mod _ (L n : ℕ) (width : Width L) where
+  abbrev pub Off_row : (high count place : ℕ) → Type 0
+  Off_row high count place = (low r : ℕ) → low < count → r < 64 * L → place ≢ corner L n high low + r * n
+
+  -- After the first `count` squares of a row of squares.
+  record Row_done (high count : ℕ) (before now : List Word) : Type 0 where
+    sizes : length now ≡ length before
+    wide : Wide L now
+    done : (low p l q : ℕ) → low < count → p < L → l < L → q < 64
+        → seen now (corner L n high low) n p l q ≡ answer L n before high low p l q
+    others : (place : ℕ) → Off_row high count place → get_or now place [] ≡ get_or before place []
+
+  -- Two different squares share no row.
+  apart : (high low r high' low' r' : ℕ) → low < n → low' < n → r < 64 * L → r' < 64 * L
+      → (high ≢ high') ⊎ (low ≢ low')
+      → corner L n high low + r * n ≢ corner L n high' low' + r' * n
+  apart high low r high' low' r' in_low in_low' in_r in_r' differ same = elim differ [
+    | inl highs ↦ highs (high_same).0
+    | inr lows ↦ lows place.1
+  ]
+    where
+      place : (high * (64 * L) + r ≡ high' * (64 * L) + r') × (low ≡ low')
+      place = one_place n (high * (64 * L) + r) (high' * (64 * L) + r') low low' in_low in_low' (omega only same)
+      high_same : (high ≡ high') × (r ≡ r')
+      high_same = one_place (64 * L) high high' r r' in_r in_r' place.0
+
+  has_corner : (majors high low size : ℕ) → high < majors → low < n → majors * (64 * L) * n ≤ size
+      → corner L n high low + (64 * L - 1) * n < size
+  has_corner majors high low size in_high in_low whole =
+    let row : (64 * L - 1) * n + n ≡ 64 * L * n = row_whole L n width in
+    let square : (high + 1) * (64 * L * n) ≤ majors * (64 * L * n) = 
+      mul-le-mul_right (64 * L * n) (omega only in_high) in
+    omega only (row, square, whole, in_low)
+
+  row_step : (majors high count : ℕ) (before now : List Word) → high < majors → count < n
+      → majors * (64 * L) * n ≤ length before → Row_done high count before now
+      → Row_done high (suc count) before (square L (corner L n high count) n now)
+  row_step majors high count before now in_high most whole was = record {
+    sizes = kept.sizes ∙ was.sizes;
+    wide = kept.wide was.wide;
+    done = λ low p l q in_low in_p in_l in_q. done low p l q in_low in_p in_l in_q (omega only in_low);
+    others = λ place off.
+      kept.frame place (λ r in_r. off count r omega in_r)
+      ∙ was.others place (λ low r in_low in_r. off low r (omega only in_low) in_r);
+  }
+    where
+      some : 0 < n
+      some = omega only most
+      has : HasSquare L (corner L n high count) n now
+      has = has_corner majors high count (length now) in_high most (subst (λ size. majors * (64 * L) * n ≤ size) (sym was.sizes) whole)
+      kept : Kept L (corner L n high count) n now (square L (corner L n high count) n now)
+      kept = square_kept L (corner L n high count) n width some now has was.wide
+      in_block : (p q : ℕ) → p < L → q < 64 → 64 * p + q < 64 * L
+      in_block p q in_p in_q = omega only (in_p, in_q)
+      done : (low p l q : ℕ) → low < suc count → p < L → l < L → q < 64 → (low < count) ⊎ (low ≡ count)
+          → seen (square L (corner L n high count) n now) (corner L n high low) n p l q
+            ≡ answer L n before high low p l q
+      done low p l q in_low in_p in_l in_q (inl less) =
+        ap (λ word. get_or word l 0) (kept.frame _ (λ r in_r.
+          apart high low (64 * p + q) high count r (omega only (in_low, most)) most (in_block p q in_p in_q) in_r
+            (inr (λ same. omega only (same, less)))))
+        ∙ was.done low p l q less in_p in_l in_q
+      done low p l q in_low in_p in_l in_q (inr same) =
+        subst (λ low. seen (square L (corner L n high count) n now) (corner L n high low) n p l q
+            ≡ answer L n before high low p l q) (sym same) (
+          square_seen L (corner L n high count) n 1 width some omega now has was.wide block
+            (omega only (length_gathered cells 64)) p l q in_p in_l in_q
+            (λ q in_q.
+              ap (λ word. get_or word p 0) (was.others _ (λ low r in_low in_r.
+                apart high count (64 * l + q) high low r most (omega only (in_low, most)) (in_block l q in_l in_q) in_r
+                  (inr (λ same. omega only (same, in_low)))))
+              ∙ sym (get_gathered cells 64 q in_q)
+              ∙ ap (λ q. get_or block q 0) {x = q} {y = 0 + q * 1} omega)
+          ∙ ap (λ q. get_or (block64 1 block) q 0) {x = 0 + q * 1} {y = q} omega)
+        where
+          cells : ℕ → ℕ
+          cells q = seen before (corner L n high count) n l p q
+          block : List ℕ
+          block = gathered cells 64
+
+  row_done : (majors high count : ℕ) (before : List Word) → high < majors → count ≤ n
+      → majors * (64 * L) * n ≤ length before → Wide L before
+      → Row_done high count before (exchanged_row L n high count before)
+  row_done majors high zero before in_high most whole wide = record {
+    sizes = refl;
+    wide = wide;
+    done = λ _ _ _ _ none _ _ _. absurd (omega only none);
+    others = λ _ _. refl;
+  }
+  row_done majors high (suc count) before in_high most whole wide =
+    row_step majors high count before _ in_high most whole
+      (row_done majors high count before in_high (omega only most) whole wide)
+
+  abbrev pub Off_table : (count place : ℕ) → Type 0
+  Off_table count place =
+    (high low r : ℕ) → high < count → low < n → r < 64 * L → place ≢ corner L n high low + r * n
+
+  -- After the first `count` rows of squares.
+  pub record Table_done (count : ℕ) (before now : List Word) : Type 0 where
+    pub sizes : length now ≡ length before
+    pub wide : Wide L now
+    pub done : (high low p l q : ℕ) → high < count → low < n → p < L → l < L → q < 64
+        → seen now (corner L n high low) n p l q ≡ answer L n before high low p l q
+    pub others : (place : ℕ) → Off_table count place → get_or now place [] ≡ get_or before place []
+
+  table_step : (majors count : ℕ) (before now : List Word) → count < majors
+      → majors * (64 * L) * n ≤ length before → Table_done count before now
+      → Table_done (suc count) before (exchanged_row L n count n now)
+  table_step majors count before now most whole was = record {
+    sizes = row.sizes ∙ was.sizes;
+    wide = row.wide;
+    done = λ high low p l q in_high in_low in_p in_l in_q. go high low p l q in_low in_p in_l in_q (omega only in_high);
+    others = λ place off.
+      row.others place (λ low r in_low in_r. off count low r omega in_low in_r)
+      ∙ was.others place (λ high low r in_high in_low in_r. off high low r (omega only in_high) in_low in_r);
+  }
+    where
+      row : Row_done count n now (exchanged_row L n count n now)
+      row = row_done majors count n now most omega
+        (subst (λ size. majors * (64 * L) * n ≤ size) (sym was.sizes) whole) was.wide
+      go : (high low p l q : ℕ) → low < n → p < L → l < L → q < 64 → (high < count) ⊎ (high ≡ count)
+          → seen (exchanged_row L n count n now) (corner L n high low) n p l q ≡ answer L n before high low p l q
+      go high low p l q in_low in_p in_l in_q (inl less) =
+        ap (λ word. get_or word l 0) (row.others _ (λ low' r in_low' in_r.
+          apart high low (64 * p + q) count low' r in_low in_low' (omega only (in_p, in_q)) in_r
+            (inl (λ same. omega only (same, less)))))
+        ∙ was.done high low p l q less in_low in_p in_l in_q
+      go high low p l q in_low in_p in_l in_q (inr same) =
+        subst (λ high. seen (exchanged_row L n count n now) (corner L n high low) n p l q
+            ≡ answer L n before high low p l q) (sym same) (
+          row.done low p l q in_low in_p in_l in_q
+          ∙ ap (λ block. get_or (block64 1 block) q 0) (gathered_same _ _ 64 (λ q in_q.
+            ap (λ word. get_or word p 0) (was.others _ (λ high low' r in_high in_low' in_r.
+              apart count low (64 * l + q) high low' r in_low in_low' (omega only (in_l, in_q)) in_r
+                (inl (λ same. omega only (same, in_high))))))))
+
+  pub table_done : (majors count : ℕ) (before : List Word) → count ≤ majors
+      → majors * (64 * L) * n ≤ length before → Wide L before
+      → Table_done count before (exchanged_rows L n count before)
+  table_done majors zero before most whole wide = record {
+    sizes = refl;
+    wide = wide;
+    done = λ _ _ _ _ _ none _ _ _ _. absurd (omega only none);
+    others = λ _ _. refl;
+  }
+  table_done majors (suc count) before most whole wide =
+    table_step majors count before _ most whole (table_done majors count before (omega only most) whole wide)
+
+-- ---- `transpose_into`, cell by cell
+
+-- The digits of a bit's number: its word, its lane and its place in the lane.
+pub digits : (L : ℕ) → Width L → (r : ℕ)
+    → (r ≡ r / 64 / L * (64 * L) + (64 * (r / 64 % L) + r % 64)) × (r / 64 % L < L)
+digits L width r = elim width [
+  | inl is ↦ subst Goal (sym is) (omega, omega)
+  | inr (inl is) ↦ subst Goal (sym is) (omega, omega)
+  | inr (inr is) ↦ subst Goal (sym is) (omega, omega)
+]
+  where
+    Goal : ℕ → Type 0
+    Goal L = (r ≡ r / 64 / L * (64 * L) + (64 * (r / 64 % L) + r % 64)) × (r / 64 % L < L)
+
+pub lane_digits : (L : ℕ) → Width L → (u : ℕ) → (u ≡ u / L * L + u % L) × (u % L < L)
+lane_digits L width u = elim width [
+  | inl is ↦ subst Goal (sym is) (omega, omega)
+  | inr (inl is) ↦ subst Goal (sym is) (omega, omega)
+  | inr (inr is) ↦ subst Goal (sym is) (omega, omega)
+]
+  where
+    Goal : ℕ → Type 0
+    Goal L = (u ≡ u / L * L + u % L) × (u % L < L)
+
+pub below_quotient : (a b size count : ℕ) → a * size ≤ b → b < count * size → a < count
+below_quotient a b size count low high = lt_of_mul-lt-mul_right size (omega only (low, high))
+
+pub turned_table : (L majors n : ℕ) → Width L → (before middle : List Word)
+    → Copied L majors n before majors 0 0 middle → n * (64 * L) * majors ≤ length middle → Wide L middle
+    → (r u : ℕ) → r < n * (64 * L) → u < majors * L
+    → cell L majors (exchanged_rows L majors n middle) r u ≡ turned L n before r u
+turned_table L majors n width before middle copied whole wide r u in_r in_u =
+  ap (λ place. get_or (get_or after place []) l 0) (place_is r_is.0)
+  ∙ all.done high low p l q in_high in_low r_is.1 u_is.1 omega
+  ∙ ap (λ block. get_or (block64 1 block) q 0) (gathered_same _ _ 64 (λ q' in_q.
+    ap (λ place. get_or (get_or middle place []) p 0) (from_corner q')
+    ∙ ap (λ word. get_or word p 0) (copied low high (64 * l + q') in_low in_high (omega only (u_is.1, in_q)) (inl in_low)).0
+    ∙ ap (λ place. get_or (get_or before place []) p 0) (to_cell q' u_is.0)))
+  where
+    after : List Word
+    after = exchanged_rows L majors n middle
+    high : ℕ
+    high = r / 64 / L
+    p : ℕ
+    p = r / 64 % L
+    q : ℕ
+    q = r % 64
+    low : ℕ
+    low = u / L
+    l : ℕ
+    l = u % L
+    r_is : (r ≡ high * (64 * L) + (64 * p + q)) × (p < L)
+    r_is = digits L width r
+    u_is : (u ≡ low * L + l) × (l < L)
+    u_is = lane_digits L width u
+    in_high : high < n
+    in_high = below_quotient high r (64 * L) n (omega only r_is.0) in_r
+    in_low : low < majors
+    in_low = below_quotient low u L majors (omega only u_is.0) in_u
+    all : Table_done L majors width n middle after
+    all = table_done L majors width n n middle omega whole wide
+    place_is : r ≡ high * (64 * L) + (64 * p + q) → r * majors + low ≡ corner L majors high low + (64 * p + q) * majors
+    place_is is = ap (λ r. r * majors + low) is ∙ omega
+    from_corner : (q : ℕ) → corner L majors high low + (64 * l + q) * majors ≡ from_place L majors high low (64 * l + q)
+    from_corner q = omega
+    to_cell : (q : ℕ) → u ≡ low * L + l → from_place L n low high (64 * l + q) ≡ (64 * u + q) * n + high
+    to_cell q is = omega ∙ ap (λ u. (64 * u + q) * n + high) (sym is)
+
+pub all_there : (L majors n : ℕ) → Width L → (before middle : List Word) → Copied L majors n before majors 0 0 middle
+    → majors * (64 * L) * n ≤ length before
+all_there L zero n width before middle copied = omega
+all_there L (suc m) zero width before middle copied = omega
+all_there L (suc m) (suc c) width before middle copied =
+  let last : from_place L (suc c) m c (64 * L - 1) < length before =
+    (copied m c (64 * L - 1) omega omega (omega only (some_lane L width)) (inl omega)).1 in
+  let whole : (64 * L - 1) * suc c + suc c ≡ 64 * L * suc c = row_whole L (suc c) width in
+  omega only (last, whole)

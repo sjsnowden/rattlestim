@@ -1,0 +1,287 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/tableau_iter.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `tableau_iter.{h,inl}`: all the Pauli strings that commute and anticommute as asked, and all the
+//! tableaus of a size.
+//!
+//! Stim's iterators hold references to the columns of the tableau being built, which changes under them. Here
+//! the tableau iterator keeps the columns and hands them to the string iterator of a level when it asks for more.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::Tableau;
+
+#[derive(Clone)]
+pub struct CommutingPauliStringIterator<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_qubits: usize,
+    pub cur_desired_commutators: Vec<PauliString<L>>,
+    pub cur_desired_anticommutators: Vec<PauliString<L>>,
+    /// The Pauli string being considered.
+    pub current: PauliString<L>,
+    /// The next entry of the buffer to return.
+    pub next_output_index: usize,
+    /// The number of entries of the buffer in use.
+    pub filled_output: usize,
+    pub output_buf: Vec<PauliString<L>>,
+}
+
+impl<const L: usize> CommutingPauliStringIterator<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(num_qubits: usize) -> Result<CommutingPauliStringIterator<L>, String> {
+        if num_qubits < 1 {
+            return Err("Too few qubits (num_qubits < 1).".to_string());
+        }
+        if num_qubits >= 64 {
+            return Err("Too many qubits to iterate tableaus (num_qubits > 64).".to_string());
+        }
+        let mut output_buf = Vec::new();
+        for _k in 0..64 {
+            output_buf.push(PauliString::new(num_qubits));
+        }
+        Ok(CommutingPauliStringIterator {
+            num_qubits,
+            cur_desired_commutators: Vec::new(),
+            cur_desired_anticommutators: Vec::new(),
+            current: PauliString::new(num_qubits),
+            next_output_index: 0,
+            filled_output: 0,
+            output_buf,
+        })
+    }
+
+    /// Whether `versus` commutes with each of the 64 variants of `current` made by varying its first three
+    /// Paulis, which are I in `current`. Bit k of the result is for the variant whose x0, x1, x2, z0, z1, z2
+    /// are the bits of k from the lowest.
+    pub fn mass_anticommute_check(&self, versus: &PauliString<L>) -> u64 {
+        let x0 = 0xAAAAAAAAAAAAAAAAu64;
+        let x1 = 0xCCCCCCCCCCCCCCCCu64;
+        let x2 = 0xF0F0F0F0F0F0F0F0u64;
+        let z0 = 0xFF00FF00FF00FF00u64;
+        let z1 = 0xFFFF0000FFFF0000u64;
+        let z2 = 0xFFFFFFFF00000000u64;
+
+        let mut result = 0u64;
+        if versus.zs.get(0) {
+            result ^= x0;
+        }
+        if versus.zs.get(1) {
+            result ^= x1;
+        }
+        if versus.zs.get(2) {
+            result ^= x2;
+        }
+        if versus.xs.get(0) {
+            result ^= z0;
+        }
+        if versus.xs.get(1) {
+            result ^= z1;
+        }
+        if versus.xs.get(2) {
+            result ^= z2;
+        }
+        if versus.num_qubits > 3 && !versus.view().commutes(self.current.view()) {
+            result ^= u64::MAX;
+        }
+        result
+    }
+
+    pub fn restart_iter_same_constraints(&mut self) {
+        self.current.xs.set_u64(0, 0);
+        self.current.zs.set_u64(0, 0);
+        self.next_output_index = 0;
+        self.filled_output = 0;
+    }
+
+    /// Restarts, with other strings to commute and to anticommute with.
+    pub fn restart_iter(&mut self, commutators: &[PauliString<L>], anticommutators: &[PauliString<L>]) {
+        self.restart_iter_same_constraints();
+        self.cur_desired_commutators.clear();
+        for p in commutators {
+            self.cur_desired_commutators.push(p.clone());
+        }
+        self.cur_desired_anticommutators.clear();
+        for p in anticommutators {
+            self.cur_desired_anticommutators.push(p.clone());
+        }
+    }
+
+    /// The next Pauli string, or `None` when the iteration is over.
+    pub fn iter_next(&mut self) -> Option<PauliString<L>> {
+        let commutators = self.cur_desired_commutators.clone();
+        let anticommutators = self.cur_desired_anticommutators.clone();
+        self.iter_next_against(&commutators, &anticommutators)
+    }
+
+    /// `iter_next` with the constraints given here instead of the stored ones. They must not change between
+    /// one restart and the next.
+    pub fn iter_next_against(
+        &mut self,
+        commutators: &[PauliString<L>],
+        anticommutators: &[PauliString<L>],
+    ) -> Option<PauliString<L>> {
+        if self.next_output_index >= self.filled_output {
+            self.load_more(commutators, anticommutators);
+        }
+        if self.next_output_index >= self.filled_output {
+            return None;
+        }
+        self.next_output_index += 1;
+        Some(self.output_buf[self.next_output_index - 1].clone())
+    }
+
+    fn load_more(&mut self, commutators: &[PauliString<L>], anticommutators: &[PauliString<L>]) {
+        self.next_output_index = 0;
+        self.filled_output = 0;
+
+        let mut start_pass_mask = u64::MAX;
+        if self.num_qubits < 2 {
+            // Drop the variants where x2, z2, x1 or z1 are set.
+            start_pass_mask &= 0x0000000000000303;
+        } else if self.num_qubits < 3 {
+            // Drop the variants where x2 or z2 are set.
+            start_pass_mask &= 0x000000000F0F0F0F;
+        }
+
+        let num_bit_strings = 1u64 << self.num_qubits;
+        while self.filled_output == 0 && self.current.zs.u64_at(0) < num_bit_strings {
+            let mut pass_mask = start_pass_mask;
+            if self.current.xs.u64_at(0) == 0 && self.current.zs.u64_at(0) == 0 {
+                pass_mask &= !1; // Don't search the identity.
+            }
+            for p in commutators {
+                pass_mask &= !self.mass_anticommute_check(p);
+            }
+            for p in anticommutators {
+                pass_mask &= self.mass_anticommute_check(p);
+            }
+            if pass_mask != 0 {
+                for b in 0..64u64 {
+                    if (pass_mask >> b) & 1 != 0 {
+                        let mut out = self.current.clone();
+                        out.xs.set_u64(0, out.xs.u64_at(0) | (b & 7));
+                        out.zs.set_u64(0, out.zs.u64_at(0) | ((b >> 3) & 7));
+                        self.output_buf[self.filled_output] = out;
+                        self.filled_output += 1;
+                    }
+                }
+            }
+
+            self.current.xs.set_u64(0, self.current.xs.u64_at(0) + 8);
+            if self.current.xs.u64_at(0) >= num_bit_strings {
+                self.current.xs.set_u64(0, 0);
+                self.current.zs.set_u64(0, self.current.zs.u64_at(0) + 8);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TableauIterator<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    /// Without it only unsigned tableaus are yielded.
+    pub also_iter_signs: bool,
+    /// When `iter_next` returns true, the result is here.
+    pub result: Tableau<L>,
+    /// The columns chosen so far: the image of X_k at 2k, of Z_k at 2k+1.
+    pub columns: Vec<PauliString<L>>,
+    pub cur_k: usize,
+    pub pauli_string_iterators: Vec<CommutingPauliStringIterator<L>>,
+}
+
+impl<const L: usize> TableauIterator<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(num_qubits: usize, also_iter_signs: bool) -> Result<TableauIterator<L>, String> {
+        let mut pauli_string_iterators = Vec::new();
+        let mut columns = Vec::new();
+        for _k in 0..2 * num_qubits {
+            pauli_string_iterators.push(CommutingPauliStringIterator::new(num_qubits)?);
+            columns.push(PauliString::new(num_qubits));
+        }
+        Ok(TableauIterator {
+            also_iter_signs,
+            result: Tableau::new(num_qubits),
+            columns,
+            cur_k: 0,
+            pauli_string_iterators,
+        })
+    }
+
+    pub fn iter_next(&mut self) -> bool {
+        let n = self.result.num_qubits;
+        if n == 0 {
+            if self.cur_k == 0 {
+                self.cur_k = 1;
+                return true;
+            }
+            return false;
+        }
+
+        if self.result.xs.signs.u64_at(0) > 0 {
+            let v = self.result.xs.signs.u64_at(0) - 1;
+            self.result.xs.signs.set_u64(0, v);
+            return true;
+        }
+        if self.result.zs.signs.u64_at(0) > 0 {
+            let v = self.result.zs.signs.u64_at(0) - 1;
+            self.result.zs.signs.set_u64(0, v);
+            self.result.xs.signs.set_u64(0, (1u64 << n) - 1);
+            return true;
+        }
+
+        while self.cur_k != usize::MAX {
+            // A column commutes with all before it, but a Z column anticommutes with its X column.
+            let k = self.cur_k;
+            let (commutators, anticommutators) = if k & 1 != 0 {
+                (&self.columns[..k - 1], &self.columns[k - 1..k])
+            } else {
+                (&self.columns[..k], &self.columns[k..k])
+            };
+            let out = self.pauli_string_iterators[k].iter_next_against(commutators, anticommutators);
+            let out = match out {
+                Some(p) => p,
+                None => {
+                    // Exhausted this level; go back one. From 0 this wraps and ends the loop.
+                    self.cur_k = k.wrapping_sub(1);
+                    continue;
+                }
+            };
+
+            if k % 2 == 0 {
+                self.result.xs.set_row(k / 2, &out);
+            } else {
+                self.result.zs.set_row(k / 2, &out);
+            }
+            self.columns[k] = out;
+            self.cur_k = k + 1;
+            if self.cur_k == 2 * n {
+                self.cur_k -= 1;
+                if self.also_iter_signs {
+                    // As in Stim, past 64 qubits not all signs would be explored, and no one gets that far.
+                    self.result.xs.signs.set_u64(0, (1u64 << n) - 1);
+                    self.result.zs.signs.set_u64(0, (1u64 << n) - 1);
+                }
+                return true;
+            }
+
+            self.pauli_string_iterators[self.cur_k].restart_iter_same_constraints();
+        }
+
+        false
+    }
+
+    pub fn restart(&mut self) {
+        self.cur_k = 0;
+        self.pauli_string_iterators[0].restart_iter(&[], &[]);
+        self.result.xs.signs.clear();
+        self.result.zs.signs.clear();
+    }
+}

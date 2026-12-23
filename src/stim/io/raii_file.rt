@@ -1,0 +1,40 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/raii_file.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `raii_file.{h,cc}`: a file that is closed when its owner goes, for writing. (Inputs are read whole, into
+//! an `Input`.)
+
+use std::io::Write;
+
+pub struct RaiiFile {
+    pub file: Option<std::fs::File>,
+}
+
+impl RaiiFile {
+    /// No path, no file.
+    pub fn create(optional_path: Option<&str>) -> Result<RaiiFile, String> {
+        let file = match optional_path {
+            None => None,
+            Some("") => None,
+            Some(path) => match std::fs::File::create(path) {
+                Ok(f) => Some(f),
+                Err(_) => return Err(format!("Failed to open '{path}'")),
+            },
+        };
+        Ok(RaiiFile { file })
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        match &mut self.file {
+            Some(f) => f.write_all(bytes).map_err(|_| "can't write a file".to_string()),
+            None => Ok(()),
+        }
+    }
+
+    pub fn done(&mut self) {
+        self.file = None;
+    }
+}

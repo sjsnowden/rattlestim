@@ -1,0 +1,365 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_bot/arg_parse.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! The part of Stim's `arg_parse.{h,cc}` that the ported commands use: command line flags as Stim reads them,
+//! with its refusals. `args[0]` is the command (Stim's `argv` has the program's name before it).
+
+use crate::circuit::circuit_instruction::format_g6;
+use crate::io::stim_data_formats::{format_from_name, SampleFormat};
+
+fn is_digit_byte(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+/// The value of a flag: `Some("")` if it is there without one.
+pub fn find_argument<'a>(name: &str, args: &'a [String]) -> Option<&'a str> {
+    // "--" ends the flags.
+    let mut count = 0;
+    while count < args.len() && args[count] != "--" {
+        count += 1;
+    }
+    let n = name.len();
+    for i in 0..count {
+        let arg = args[i].as_str();
+        if !arg.starts_with(name) || (arg.len() > n && arg.as_bytes()[n] != b'=') {
+            continue;
+        }
+        if arg.len() == n {
+            if i == args.len() - 1 {
+                return Some("");
+            }
+            let next = args[i + 1].as_bytes();
+            if next.len() > 0 && next[0] == b'-' && !(next.len() > 1 && is_digit_byte(next[1])) {
+                return Some("");
+            }
+            return Some(args[i + 1].as_str());
+        }
+        return Some(&arg[n + 1..]);
+    }
+    None
+}
+
+pub fn check_for_unknown_arguments(known: &[&str], deprecated: &[&str], mode: &str, args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        if i == 0 && args[i] == mode {
+            i += 1;
+            continue;
+        }
+        if args[i] == "--" {
+            break;
+        }
+        let arg = args[i].as_str();
+        let mut matched = false;
+        let lists: [&[&str]; 2] = [known, deprecated];
+        for list in lists.iter() {
+            for k in list.iter() {
+                let n = k.len();
+                if arg.starts_with(k) && (arg.len() == n || arg.as_bytes()[n] == b'=') {
+                    // Skip words that are values for a flag.
+                    if arg.len() == n && i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                        i += 1;
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+        if !matched {
+            let mut message = format!("Unrecognized command line argument {arg} for `stim {mode}`.\n");
+            message.push_str(&format!("Recognized command line arguments for `stim {mode}`:\n"));
+            let mut sorted: Vec<&str> = Vec::new();
+            for k in known.iter() {
+                let mut at = 0;
+                while at < sorted.len() && sorted[at] < *k {
+                    at += 1;
+                }
+                if at == sorted.len() || sorted[at] != *k {
+                    sorted.insert(at, *k);
+                }
+            }
+            for k in sorted.iter() {
+                message.push_str(&format!("    {k}\n"));
+            }
+            return Err(message);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn find_bool_argument(name: &str, args: &[String]) -> Result<bool, String> {
+    match find_argument(name, args) {
+        None => Ok(false),
+        Some("") => Ok(true),
+        Some(text) => Err(format!("Got non-empty value '{text}' for boolean flag '{name}'.")),
+    }
+}
+
+/// `parse_int64`.
+pub fn parse_int64(data: &str) -> Option<i64> {
+    let bytes = data.as_bytes();
+    if bytes.len() == 0 {
+        return None;
+    }
+    let mut start = 0;
+    let negate = bytes[0] == b'-';
+    if negate || bytes[0] == b'+' {
+        start = 1;
+    }
+    let mut value = 0u64;
+    for k in start..bytes.len() {
+        let c = bytes[k];
+        if !is_digit_byte(c) {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+    }
+    if negate {
+        if value <= i64::MAX as u64 {
+            return Some(-(value as i64));
+        }
+        if value == i64::MAX as u64 + 1 {
+            return Some(i64::MIN);
+        }
+        return None;
+    }
+    if value <= i64::MAX as u64 { Some(value as i64) } else { None }
+}
+
+pub fn find_int64_argument(name: &str, default_value: i64, min_value: i64, max_value: i64, args: &[String]) -> Result<i64, String> {
+    let text = match find_argument(name, args) {
+        Some(t) if t != "" => t,
+        _ => {
+            if default_value < min_value || default_value > max_value {
+                return Err(format!("Must specify a value for int flag '{name}'."));
+            }
+            return Ok(default_value);
+        }
+    };
+    let value = match parse_int64(text) {
+        Some(v) => v,
+        None => return Err(format!("Got non-int64 value '{text}' for int64 flag '{name}'.")),
+    };
+    if value < min_value || value > max_value {
+        return Err(format!(
+            "Integer value '{text}' for flag '{name}' doesn't satisfy {min_value} <= {value} <= {max_value}."
+        ));
+    }
+    Ok(value)
+}
+
+/// The result formats, in the order of Stim's map of their names.
+const FORMAT_NAMES: [&str; 6] = ["01", "b8", "dets", "hits", "ptb64", "r8"];
+
+/// `find_enum_argument`: the flag's value if it is one of `names`, which are in Stim's order. No default means the
+/// flag must be there.
+pub fn find_enum_argument<'a>(
+    name: &str,
+    default_key: Option<&'a str>,
+    names: &[&str],
+    args: &'a [String],
+) -> Result<&'a str, String> {
+    let text = match find_argument(name, args) {
+        Some(text) => text,
+        None => {
+            return match default_key {
+                Some(key) => Ok(key),
+                None => Err(format!("\x1b[31mMust specify a value for enum flag '{name}'.\n")),
+            };
+        }
+    };
+    for known in names.iter() {
+        if *known == text {
+            return Ok(text);
+        }
+    }
+    let mut message = format!("\x1b[31mUnrecognized value '{text}' for enum flag '{name}'.\nRecognized values are:\n");
+    for known in names.iter() {
+        message.push_str(&format!("    '{known}'"));
+        if default_key == Some(*known) {
+            message.push_str(" (default)");
+        }
+        message.push('\n');
+    }
+    message.push_str("\x1b[0m");
+    Err(message)
+}
+
+/// `find_enum_argument` over the names of the result formats. No default means the flag must be there.
+pub fn find_format_argument(name: &str, default_value: Option<SampleFormat>, args: &[String]) -> Result<SampleFormat, String> {
+    // Every command of Stim's that has a default has "01".
+    let default_key = match default_value {
+        Some(_) => Some("01"),
+        None => None,
+    };
+    let text = find_enum_argument(name, default_key, &FORMAT_NAMES, args)?;
+    format_from_name(text).ok_or_else(|| format!("no such format: {text}"))
+}
+
+/// `require_find_argument`.
+pub fn require_find_argument<'a>(name: &str, args: &'a [String]) -> Result<&'a str, String> {
+    find_argument(name, args).ok_or_else(|| format!("\x1b[31mMissing command line argument: '{name}'"))
+}
+
+/// The path of `find_open_file_argument`, if the flag is there.
+pub fn find_path_argument<'a>(name: &str, args: &'a [String]) -> Result<Option<&'a str>, String> {
+    match find_argument(name, args) {
+        None => Ok(None),
+        Some("") => Err(format!("Command line argument '{name}' can't be empty. It's supposed to be a file path.")),
+        Some(path) => Ok(Some(path)),
+    }
+}
+
+/// A number as C++'s streams print a `float`.
+pub fn c_float(f: f32) -> String {
+    if f != f {
+        return (if f.is_sign_negative() { "-nan" } else { "nan" }).to_string();
+    }
+    if f == f32::INFINITY {
+        return "inf".to_string();
+    }
+    if f == f32::NEG_INFINITY {
+        return "-inf".to_string();
+    }
+    if f == 0.0 && f.is_sign_negative() {
+        return "-0".to_string();
+    }
+    format_g6(f as f64)
+}
+
+fn hex_digit(c: u8) -> Option<u32> {
+    (c as char).to_digit(16)
+}
+
+/// A hexadecimal number as `strtof` reads one, after its sign: digits, a point, and a power of two after `p`.
+fn parse_hex_float(text: &str) -> Option<f64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'0' || (bytes[1] != b'x' && bytes[1] != b'X') {
+        return None;
+    }
+    let mut k = 2;
+    let mut value = 0.0f64;
+    let mut scale = 1.0f64;
+    let mut digits = 0;
+    let mut point = false;
+    while k < bytes.len() {
+        if bytes[k] == b'.' && !point {
+            point = true;
+        } else if let Some(d) = hex_digit(bytes[k]) {
+            value = value * 16.0 + d as f64;
+            digits += 1;
+            if point {
+                scale *= 16.0;
+            }
+        } else {
+            break;
+        }
+        k += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    value /= scale;
+    if k < bytes.len() {
+        if bytes[k] != b'p' && bytes[k] != b'P' {
+            return None;
+        }
+        let power = parse_int64(&text[k + 1..])?;
+        let mut n = power.clamp(-2000, 2000);
+        while n > 0 {
+            value *= 2.0;
+            n -= 1;
+        }
+        while n < 0 {
+            value /= 2.0;
+            n += 1;
+        }
+    }
+    Some(value)
+}
+
+/// `strtof` of a whole text: leading space and a sign are taken. `None` if anything is left over.
+fn strtof(text: &str) -> Option<f32> {
+    if text.is_empty() {
+        return Some(0.0);
+    }
+    let rest = text.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let negative = rest.starts_with("-");
+    let unsigned = if negative || rest.starts_with("+") { &rest[1..] } else { rest };
+    if let Some(v) = parse_hex_float(unsigned) {
+        return Some(if negative { -v } else { v } as f32);
+    }
+    rest.parse::<f32>().ok()
+}
+
+/// A finite double with nothing before or after it, as `strtod` reads one. Stim uses it only for `diagram`'s
+/// filters, which are not ported.
+pub fn parse_exact_double_from_string(text: &str) -> Result<f64, String> {
+    let negative = text.starts_with("-");
+    let unsigned = if negative || text.starts_with("+") { &text[1..] } else { text };
+    let value = match parse_hex_float(unsigned) {
+        Some(v) => Some(if negative { -v } else { v }),
+        None => text.parse::<f64>().ok(),
+    };
+    match value {
+        Some(v) if v.is_finite() => Ok(v),
+        _ => Err(format!("Not an exact finite double: '{text}'")),
+    }
+}
+
+/// Digits, with `+` before them or nothing. Stim uses it only for `diagram`'s arguments, which are not ported.
+pub fn parse_exact_uint64_t_from_string(text: &str) -> Result<u64, String> {
+    let refused = || format!("Not an exact integer that can be stored in a uint64_t: '{text}'");
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return Err(refused());
+    }
+    let start = if bytes[0] == b'+' { 1 } else { 0 };
+    let mut value = 0u64;
+    for k in start..bytes.len() {
+        let c = bytes[k];
+        if !is_digit_byte(c) {
+            return Err(refused());
+        }
+        value = value.checked_mul(10).and_then(|v| v.checked_add((c - b'0') as u64)).ok_or_else(refused)?;
+    }
+    Ok(value)
+}
+
+/// `find_float_argument`: a `float` of C, so the value is rounded to single precision.
+pub fn find_float_argument(
+    name: &str,
+    default_value: f32,
+    min_value: f32,
+    max_value: f32,
+    args: &[String],
+) -> Result<f32, String> {
+    let text = match find_argument(name, args) {
+        None => {
+            if default_value < min_value || default_value > max_value {
+                return Err(format!("Must specify a value for float flag '{name}'."));
+            }
+            return Ok(default_value);
+        }
+        Some(text) => text,
+    };
+    let f = match strtof(text) {
+        Some(f) => f,
+        None => return Err(format!("Got non-float value '{text}' for float flag '{name}'.")),
+    };
+    if f < min_value || f > max_value || f != f {
+        return Err(format!(
+            "Float value '{text}' for flag '{name}' doesn't satisfy {} <= {} <= {}.",
+            c_float(min_value),
+            c_float(f),
+            c_float(max_value)
+        ));
+    }
+    Ok(f)
+}

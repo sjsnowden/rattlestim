@@ -1,0 +1,541 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Puts a noise function's noise into a noiseless circuit.
+//!
+//! **Rounds.** A round is `ticks_per_round` TICKs, the first of which begins it: the number of TICKs in the circuit's
+//! repeated block, or the count given. Rounds are counted from 1, and what stands before the first TICK is in round 1.
+//!
+//! **Data qubits.** Noise at the start of a round goes on the qubits that hold data, which a finished circuit does
+//! not say. How they are known is a typed choice, `DataQubits`.
+//!
+//! **Idling.** A layer is what stands between two TICKs. With a time table a layer lasts as long as the busiest
+//! qubit's operations, and each qubit idles for what is left. Without one, a qubit that nothing is done to idles for
+//! one step. The idle noise goes at the end of the layer.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::{write_tag_escaped_string_to, CircuitInstruction};
+use crate::circuit::gate_target::{targets_str, GateTarget};
+use crate::gates::gate_type::{GateType, GATE_IS_RESET, GATE_IS_UNITARY, GATE_PRODUCES_RESULTS};
+use crate::gates::gates::GateDataMap;
+use crate::noise::function::{checked_rate, Noise, NoiseFunction, Place, PlaceKind};
+use crate::simulators::frame_simulator_pooled::rate_of;
+
+/// Above this many instructions a circuit is not written out in full.
+const MAX_WRITTEN_OUT: u64 = 1 << 22;
+
+/// How the data qubits are known (rule D2 (docs/DESIGN.md)). Without a choice it is `ByRule`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DataQubits {
+    /// These.
+    Named(Vec<u32>),
+    /// The qubits that no instruction inside the repeated block measures or resets by itself (`M`, `R`, `MR` and their
+    /// X and Y forms; a joint measurement such as `MXX` or `MPP` does not count).
+    ByRule,
+    /// No roles. Noise at the start of rounds then has nowhere to go and is refused; a qubit that waits gets idle noise.
+    Idle,
+}
+
+/// Adds to `out` the qubits that an instruction of the circuit, its blocks included, measures or resets by itself.
+fn measured_or_reset(circuit: &Circuit, out: &mut BTreeSet<u32>) {
+    for op in circuit.operations.iter() {
+        if op.gate_type == GateType::REPEAT {
+            measured_or_reset(op.view().repeat_block_body(circuit), out);
+        } else if matches!(
+            op.gate_type,
+            GateType::M
+                | GateType::MX
+                | GateType::MY
+                | GateType::R
+                | GateType::RX
+                | GateType::RY
+                | GateType::MR
+                | GateType::MRX
+                | GateType::MRY
+        ) {
+            for t in op.targets.iter() {
+                out.insert(t.qubit_value());
+            }
+        }
+    }
+}
+
+/// The data qubits by rule, of a circuit whose qubits are `all`.
+fn by_rule(circuit: &Circuit, all: &BTreeSet<u32>) -> Result<BTreeSet<u32>, String> {
+    let mut found: Option<BTreeSet<u32>> = None;
+    let mut number = 0;
+    for op in circuit.operations.iter() {
+        if op.gate_type != GateType::REPEAT {
+            continue;
+        }
+        number += 1;
+        let mut checking = BTreeSet::new();
+        measured_or_reset(op.view().repeat_block_body(circuit), &mut checking);
+        let data: BTreeSet<u32> = all.difference(&checking).copied().collect();
+        match &found {
+            Some(first) if *first != data => {
+                return Err(format!(
+                    "the repeated blocks 1 and {number} give different data qubits: name them with --data_qubits"
+                ));
+            }
+            _ => found = Some(data),
+        }
+    }
+    match found {
+        Some(data) => Ok(data),
+        None => Err("there is no repeated block to tell the data qubits by: name them with --data_qubits".to_string()),
+    }
+}
+
+/// How long each operation takes.
+pub struct Times {
+    of: BTreeMap<u8, f64>,
+}
+
+impl Times {
+    /// A CSV table with the header `operation,duration`, a gate's name and a time of at least 0 on each line.
+    pub fn from_csv(data: &GateDataMap, text: &str) -> Result<Times, String> {
+        let mut of = BTreeMap::new();
+        let mut lines = text.lines().enumerate();
+        match lines.next() {
+            Some((_, header)) if header.trim() == "operation,duration" => {}
+            _ => return Err("the time table's line 1 must be the header operation,duration".to_string()),
+        }
+        for (k, line) in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let refuse = |what: &str| format!("the time table's line {}: {what}", k + 1);
+            let (name, duration) = match line.split_once(',') {
+                Some(x) => x,
+                None => return Err(refuse("expected operation,duration")),
+            };
+            let gate = match Circuit::from_text(data, name.trim()) {
+                Ok(c) if c.operations.len() == 1 => c.operations[0].gate_type,
+                _ => return Err(refuse("not an operation")),
+            };
+            let t = match duration.trim().parse::<f64>() {
+                Ok(t) if t >= 0.0 && t.is_finite() => t,
+                _ => return Err(refuse("not a duration")),
+            };
+            if of.insert(gate as u8, t).is_some() {
+                return Err(refuse("a second line for the same operation"));
+            }
+        }
+        Ok(Times { of })
+    }
+}
+
+struct Applier<'a> {
+    data: &'a GateDataMap,
+    function: &'a dyn NoiseFunction,
+    times: Option<&'a Times>,
+    ticks_per_round: Option<u64>,
+    /// The qubits of the circuit, and those that hold data where there is noise at the start of rounds.
+    qubits: BTreeSet<u32>,
+    data_qubits: BTreeSet<u32>,
+    ticks: u64,
+    /// The time each qubit has been busy in the present layer, and whether the layer has any operation.
+    busy: BTreeMap<u32, f64>,
+    written: u64,
+}
+
+fn walk(circuit: &Circuit, qubits: &mut BTreeSet<u32>) {
+    for op in circuit.operations.iter() {
+        if op.gate_type == GateType::REPEAT {
+            continue;
+        }
+        if matches!(op.gate_type, GateType::QUBIT_COORDS | GateType::MPAD | GateType::DETECTOR | GateType::OBSERVABLE_INCLUDE) {
+            continue;
+        }
+        for t in op.targets.iter() {
+            if t.has_qubit_value() && !t.is_classical_bit_target() {
+                qubits.insert(t.qubit_value());
+            }
+        }
+    }
+    for block in circuit.blocks.iter() {
+        walk(block, qubits);
+    }
+}
+
+/// The TICKs one pass of the circuit meets.
+fn count_ticks(circuit: &Circuit) -> u64 {
+    let mut n: u64 = 0;
+    for op in circuit.operations.iter() {
+        if op.gate_type == GateType::REPEAT {
+            let inner = count_ticks(op.view().repeat_block_body(circuit));
+            n = n.saturating_add(inner.saturating_mul(op.view().repeat_block_rep_count()));
+        } else if op.gate_type == GateType::TICK {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn has_noise(circuit: &Circuit) -> bool {
+    circuit.operations.iter().any(|op| {
+        matches!(rate_of(&op.view()), Some(p) if p > 0.0)
+            || matches!(op.gate_type, GateType::HERALDED_ERASE | GateType::HERALDED_PAULI_CHANNEL_1)
+    }) || circuit.blocks.iter().any(has_noise)
+}
+
+impl<'a> Applier<'a> {
+    fn round(&self) -> u64 {
+        match self.ticks_per_round {
+            Some(k) if self.ticks > 0 => 1 + (self.ticks - 1) / k,
+            _ => 1,
+        }
+    }
+
+    fn ask(&self, kind: PlaceKind, gate: GateType, qubits: &[u32], duration: f64) -> Result<Vec<Noise>, String> {
+        let place = Place { kind, gate, qubits, round: self.round(), duration };
+        let noise = self.function.noise(&place)?;
+        for n in noise.iter() {
+            for &p in n.args.iter() {
+                checked_rate(p)?;
+            }
+        }
+        Ok(noise)
+    }
+
+    fn push(
+        &mut self,
+        out: &mut Circuit,
+        gate: GateType,
+        args: &[f64],
+        targets: &[GateTarget],
+        tag: &str,
+    ) -> Result<(), String> {
+        self.written += 1;
+        if self.written > MAX_WRITTEN_OUT {
+            return Err("the circuit is too long to write out in full".to_string());
+        }
+        out.safe_append(self.data, CircuitInstruction::new(gate, args, targets, tag))
+    }
+
+    fn put_noise(&mut self, out: &mut Circuit, noise: &[Noise], qubits: &[u32]) -> Result<(), String> {
+        let targets: Vec<GateTarget> = qubits.iter().map(|&q| GateTarget::qubit(q, false)).collect();
+        for n in noise.iter() {
+            self.push(out, n.gate, &n.args, &targets, "")?;
+        }
+        Ok(())
+    }
+
+    /// Ends the present layer: the idle noise of each qubit.
+    fn end_layer(&mut self, out: &mut Circuit) -> Result<(), String> {
+        if self.function.idles() {
+            let mut longest = 0.0f64;
+            for &t in self.busy.values() {
+                longest = longest.max(t);
+            }
+            let all: Vec<u32> = self.qubits.iter().copied().collect();
+            for q in all {
+                let busy = self.busy.get(&q).copied();
+                let wait = match (self.times, busy) {
+                    (Some(_), b) => longest - b.unwrap_or(0.0),
+                    (None, None) => 1.0,
+                    (None, Some(_)) => 0.0,
+                };
+                if wait > 0.0 {
+                    let noise = self.ask(PlaceKind::Idle, GateType::TICK, &[q], wait)?;
+                    self.put_noise(out, &noise, &[q])?;
+                }
+            }
+        }
+        self.busy.clear();
+        Ok(())
+    }
+
+    fn keep_busy(&mut self, gate: GateType, qubits: &[u32]) -> Result<(), String> {
+        if !self.function.idles() {
+            return Ok(());
+        }
+        let t = match self.times {
+            None => 1.0,
+            Some(times) => match times.of.get(&(gate as u8)) {
+                Some(&t) => t,
+                None => return Err(format!("the time table has no duration for {}", self.data.get(gate).name)),
+            },
+        };
+        for &q in qubits.iter() {
+            *self.busy.entry(q).or_insert(0.0) += t;
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self, out: &mut Circuit, op: CircuitInstruction<'_>) -> Result<(), String> {
+        self.end_layer(out)?;
+        self.ticks += 1;
+        self.push(out, op.gate_type, op.args, op.targets, op.tag)?;
+        if let Some(k) = self.ticks_per_round {
+            if (self.ticks - 1) % k == 0 && self.function.round_start_noise() {
+                let data: Vec<u32> = self.data_qubits.iter().copied().collect();
+                for q in data {
+                    let noise = self.ask(PlaceKind::BeforeRound, GateType::TICK, &[q], 1.0)?;
+                    self.put_noise(out, &noise, &[q])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One instruction that acts on qubits, with its noise around it.
+    fn operation(&mut self, out: &mut Circuit, op: CircuitInstruction<'_>) -> Result<(), String> {
+        let gate = self.data.get(op.gate_type);
+        let flags = gate.flags;
+        let measures = flags & GATE_PRODUCES_RESULTS != 0;
+        let resets = flags & GATE_IS_RESET != 0;
+        let unitary = flags & GATE_IS_UNITARY != 0 && !matches!(op.gate_type, GateType::I | GateType::II);
+        if !measures && !resets && !unitary {
+            return self.push(out, op.gate_type, op.args, op.targets, op.tag);
+        }
+        let mut groups: Vec<Vec<GateTarget>> = Vec::new();
+        op.for_combined_target_groups(self.data, &mut |g| groups.push(g.to_vec()))?;
+
+        // What stands before the instruction, what each group's flip probability is, and what stands after.
+        let mut before: Vec<(Vec<Noise>, Vec<u32>)> = Vec::new();
+        let mut after: Vec<(Vec<Noise>, Vec<u32>)> = Vec::new();
+        let mut flips: Vec<f64> = Vec::new();
+        let mut seen: BTreeSet<u32> = BTreeSet::new();
+        let mut repeats = false;
+        for group in groups.iter() {
+            // A gate controlled by a bit is classical.
+            if group.iter().any(|t| t.is_classical_bit_target()) {
+                flips.push(0.0);
+                continue;
+            }
+            let qubits: Vec<u32> = group.iter().filter(|t| !t.is_combiner()).map(|t| t.qubit_value()).collect();
+            for &q in qubits.iter() {
+                repeats |= !seen.insert(q);
+            }
+            self.keep_busy(op.gate_type, &qubits)?;
+            let mut flip = 0.0;
+            if measures {
+                // A product of one Pauli is that one-qubit measurement, and takes the flip its basis does not absorb.
+                let asked = match op.gate_type {
+                    GateType::MPP if qubits.len() == 1 && group[0].is_x_target() => GateType::MX,
+                    GateType::MPP if qubits.len() == 1 && group[0].is_y_target() => GateType::MY,
+                    GateType::MPP if qubits.len() == 1 && group[0].is_z_target() => GateType::M,
+                    other => other,
+                };
+                let noise = self.ask(PlaceKind::BeforeMeasure, asked, &qubits, 1.0)?;
+                if qubits.len() == 1 {
+                    before.push((noise, qubits.clone()));
+                } else if !noise.is_empty() {
+                    if noise.len() != 1 || noise[0].gate != GateType::X_ERROR {
+                        return Err("a pair or product measurement takes one flip probability".to_string());
+                    }
+                    flip = noise[0].args[0];
+                }
+            }
+            flips.push(flip);
+            if resets {
+                after.push((self.ask(PlaceKind::AfterReset, op.gate_type, &qubits, 1.0)?, qubits));
+            } else if unitary {
+                after.push((self.ask(PlaceKind::AfterGate, op.gate_type, &qubits, 1.0)?, qubits));
+            }
+        }
+
+        let noisy = before.iter().any(|x| !x.0.is_empty())
+            || after.iter().any(|x| !x.0.is_empty())
+            || flips.iter().any(|&p| p > 0.0);
+        // Group by group where the noise of one must stand between two of the instruction's own operations.
+        let split = (repeats && noisy) || flips.iter().any(|&p| p > 0.0);
+        if split {
+            let mut b = 0;
+            let mut a = 0;
+            for (k, group) in groups.iter().enumerate() {
+                let classical = group.iter().any(|t| t.is_classical_bit_target());
+                let qubits: Vec<u32> = group.iter().filter(|t| !t.is_combiner() && t.has_qubit_value()).map(|t| t.qubit_value()).collect();
+                if !classical && measures && qubits.len() == 1 {
+                    let (noise, q) = (&before[b].0, &before[b].1);
+                    self.put_noise(out, noise, q)?;
+                    b += 1;
+                }
+                let args: Vec<f64> = if flips[k] > 0.0 { vec![flips[k]] } else { op.args.to_vec() };
+                self.push(out, op.gate_type, &args, group, op.tag)?;
+                if !classical && (resets || unitary) {
+                    self.put_noise(out, &after[a].0, &after[a].1)?;
+                    a += 1;
+                }
+            }
+        } else {
+            for (noise, qubits) in before.iter() {
+                self.put_noise(out, noise, qubits)?;
+            }
+            self.push(out, op.gate_type, op.args, op.targets, op.tag)?;
+            for (noise, qubits) in after.iter() {
+                self.put_noise(out, noise, qubits)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn circuit(&mut self, circuit: &Circuit, out: &mut Circuit) -> Result<(), String> {
+        for op in circuit.operations.iter() {
+            if op.gate_type == GateType::REPEAT {
+                let body = op.view().repeat_block_body(circuit);
+                let reps = op.view().repeat_block_rep_count();
+                let inside = count_ticks(body);
+                let same_each_time = !self.function.differs_by_round()
+                    && !self.function.idles()
+                    && self.ticks_per_round.map_or(true, |k| inside % k == 0);
+                if same_each_time {
+                    let start = self.ticks;
+                    let mut noisy = Circuit::new();
+                    self.circuit(body, &mut noisy)?;
+                    self.ticks = start.saturating_add(inside.saturating_mul(reps));
+                    out.append_repeat_block(reps, noisy, &op.tag)?;
+                } else {
+                    for _k in 0..reps {
+                        self.circuit(body, out)?;
+                        if self.written > MAX_WRITTEN_OUT {
+                            return Err("the circuit is too long to write out in full".to_string());
+                        }
+                        self.written += 1;
+                    }
+                }
+            } else if op.gate_type == GateType::TICK {
+                self.tick(out, op.view())?;
+            } else if self.data.get(op.gate_type).flags & (GATE_IS_UNITARY | GATE_IS_RESET | GATE_PRODUCES_RESULTS) != 0
+                && op.gate_type != GateType::MPAD
+            {
+                self.operation(out, op.view())?;
+            } else {
+                self.push(out, op.gate_type, &op.args, &op.targets, &op.tag)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The circuit in Stim's format with every argument written in full, so that reading it gives the same rates:
+/// `Circuit::str` writes six digits, as Stim does.
+pub fn exact_text(data: &GateDataMap, circuit: &Circuit) -> String {
+    let mut out = String::new();
+    write_exact(data, circuit, 0, &mut out);
+    out
+}
+
+fn write_exact(data: &GateDataMap, circuit: &Circuit, indentation: usize, out: &mut String) {
+    for op in circuit.operations.iter() {
+        for _k in 0..indentation {
+            out.push(' ');
+        }
+        if op.gate_type == GateType::REPEAT {
+            out.push_str("REPEAT");
+        } else {
+            out.push_str(data.get(op.gate_type).name);
+        }
+        if !op.tag.is_empty() {
+            out.push('[');
+            write_tag_escaped_string_to(&op.tag, out);
+            out.push(']');
+        }
+        if op.gate_type == GateType::REPEAT {
+            out.push_str(&format!(" {} {{\n", op.view().repeat_block_rep_count()));
+            write_exact(data, op.view().repeat_block_body(circuit), indentation + 4, out);
+            for _k in 0..indentation {
+                out.push(' ');
+            }
+            out.push_str("}\n");
+            continue;
+        }
+        if !op.args.is_empty() {
+            out.push('(');
+            for (k, a) in op.args.iter().enumerate() {
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("{a}"));
+            }
+            out.push(')');
+        }
+        out.push_str(&targets_str(&op.targets));
+        out.push('\n');
+    }
+}
+
+/// The TICKs of the circuit's repeated blocks, if it has blocks at its top level and they agree.
+fn ticks_of_blocks(circuit: &Circuit) -> Option<u64> {
+    let mut found = None;
+    for op in circuit.operations.iter() {
+        if op.gate_type == GateType::REPEAT {
+            let n = count_ticks(op.view().repeat_block_body(circuit));
+            if n == 0 || found.map_or(false, |f| f != n) {
+                return None;
+            }
+            found = Some(n);
+        }
+    }
+    found
+}
+
+/// A noisy circuit, and the data qubits its noise at the start of rounds went on, if it has any.
+pub struct Applied {
+    pub circuit: Circuit,
+    pub data_qubits: Option<Vec<u32>>,
+}
+
+/// The noisy circuit that `function` makes of `circuit`, which has no noise. `ticks_per_round` is needed only where
+/// the circuit has no repeated block to say it and the function uses rounds; `data_qubits` matters only where the
+/// function has noise at the start of rounds.
+pub fn apply_noise(
+    data: &GateDataMap,
+    circuit: &Circuit,
+    function: &dyn NoiseFunction,
+    times: Option<&Times>,
+    ticks_per_round: Option<u64>,
+    data_qubits: &DataQubits,
+) -> Result<Applied, String> {
+    if has_noise(circuit) {
+        return Err("the circuit already has noise".to_string());
+    }
+    if ticks_per_round == Some(0) {
+        return Err("a round takes at least one TICK".to_string());
+    }
+    let mut qubits = BTreeSet::new();
+    walk(circuit, &mut qubits);
+    // A name that is no qubit is refused whether or not there is noise to put on it.
+    if let DataQubits::Named(named) = data_qubits {
+        for q in named.iter() {
+            if !qubits.contains(q) {
+                return Err(format!("--data_qubits names qubit {q}, which the circuit does not have"));
+            }
+        }
+    }
+    let mut holding = None;
+    if function.round_start_noise() {
+        holding = Some(match data_qubits {
+            DataQubits::Named(named) => named.iter().copied().collect(),
+            DataQubits::ByRule => by_rule(circuit, &qubits)?,
+            DataQubits::Idle => {
+                return Err("noise at the start of rounds goes on data qubits, and `idle` names none: give it as idle \
+                            noise (--idle_depolarization)"
+                    .to_string());
+            }
+        });
+    }
+    let ticks_per_round = ticks_per_round.or_else(|| ticks_of_blocks(circuit));
+    if (function.round_start_noise() || function.differs_by_round()) && ticks_per_round.is_none() {
+        return Err("the noise depends on rounds, and no repeated block says what a round is: give --ticks_per_round"
+            .to_string());
+    }
+    let listed = holding.as_ref().map(|h: &BTreeSet<u32>| h.iter().copied().collect());
+    let mut applier = Applier {
+        data,
+        function,
+        times,
+        ticks_per_round,
+        qubits,
+        data_qubits: holding.unwrap_or_default(),
+        ticks: 0,
+        busy: BTreeMap::new(),
+        written: 0,
+    };
+    let mut out = Circuit::new();
+    applier.circuit(circuit, &mut out)?;
+    applier.end_layer(&mut out)?;
+    Ok(Applied { circuit: out, data_qubits: listed })
+}

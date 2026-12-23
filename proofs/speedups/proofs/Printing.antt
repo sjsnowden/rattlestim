@@ -1,0 +1,204 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+mod Printing where
+
+-- What `write_table_data` writes, loop by loop. A table's lanes are given by a function here, so that both versions'
+-- tables can be compared by the lanes that are read.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Result, [], bit_and, eqb, not, ◌^◌, bit_xor, cond, drop, inl, inr, length, min, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌,
+    ◌⊎◌
+from Rattle.speedups.crate.proofs.Facts use get_inside, one_more
+from Rattle.speedups.crate.proofs.Turning use below_quotient, lane_digits
+from Rattle.speedups.specs use
+    FlippedTurns, HasRow, Made, Width, Word, Writer, begun, bit_of, bits_written, byte_of, bytes_written, cell, ended, first_prefix, fresh, lane, lanes_for, ptb_lane,
+    ptb_row, ptb_rows, row, shot_lane, shot_written, shots_written, split_at, steps, table_bytes, table_result, wrote_bit, wrote_byte
+from Rattle.speedups.types use
+    Format01, FormatB8, FormatDets, FormatHits, FormatPtb64, FormatR8, memory-SimdBits, memory-SimdBitTable, writer-SampleFormat
+from Rattle.core.specs.Numbers.Bits use little_endian
+from native.List use get_or, length-drop, length-take
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub one_bit : (f : ℕ → ℕ) (start m next : ℕ) (b : Bool) (first w after : Writer)
+    → start ≤ m → w ≡ bits_written f start (m - start) first → b ≡ bit_of f m → after ≡ wrote_bit w b → next ≡ m + 1
+    → after ≡ bits_written f start (next - start) first
+one_bit f start m next b first w after from so_far b_is after_is next_is =
+  let count : next - start ≡ (m - start) + 1 = omega only (from, next_is) in
+  let place : start + (m - start) ≡ m = omega only from in
+  after_is
+  ∙ (λ t. wrote_bit (so_far t) ((b_is ∙ ap (bit_of f) (sym place)) t))
+  ∙ sym (one_more (λ i w. wrote_bit w (bit_of f (start + i))) (m - start) first)
+  ∙ ap (λ count. bits_written f start count first) (sym count)
+
+pub bit_inside : (L m size next : ℕ) → Width L → m / 64 / L < size → next ≡ m + 1 → next ≤ size * (64 * L)
+bit_inside L m size next (inl one) inside next_is = omega only (ap (λ L. m / 64 / L) one, ap (λ L. size * (64 * L)) one, inside, next_is)
+bit_inside L m size next (inr (inl two)) inside next_is = omega only (ap (λ L. m / 64 / L) two, ap (λ L. size * (64 * L)) two, inside, next_is)
+bit_inside L m size next (inr (inr four)) inside next_is = omega only (ap (λ L. m / 64 / L) four, ap (λ L. size * (64 * L)) four, inside, next_is)
+
+-- A shot, from its three loops.
+pub whole_shot : (f : ℕ → ℕ) (rows split first second j start m2 m3 : ℕ) (w0 w1 wj w2 w3 w4 after : Writer)
+    → w1 ≡ begun w0 first → wj ≡ bytes_written f j w1 → j ≡ split / 2 ^ 3 → start ≡ split / 2 ^ 3 * 2 ^ 3
+    → w2 ≡ bits_written f start (m2 - start) wj → m2 ≡ split → w3 ≡ begun w2 second
+    → w4 ≡ bits_written f m2 (m3 - m2) w3 → m3 ≡ rows → after ≡ ended w4
+    → after ≡ shot_written rows split first second f w0
+whole_shot f rows split first second j start m2 m3 w0 w1 wj w2 w3 w4 after w1_is wj_is j_is start_is w2_is m2_is w3_is w4_is m3_is
+    after_is =
+  let at_j : wj ≡ bytes_written f (split / 2 ^ 3) (begun w0 first) = wj_is ∙ (λ t. bytes_written f (j_is t) (w1_is t)) in
+  let at_2 : w2 ≡ bits_written f (split / 2 ^ 3 * 2 ^ 3) (split - split / 2 ^ 3 * 2 ^ 3)
+        (bytes_written f (split / 2 ^ 3) (begun w0 first)) =
+    w2_is ∙ (λ t. bits_written f (start_is t) (m2_is t - start_is t) (at_j t)) in
+  after_is ∙ ap ended (w4_is ∙ (λ t. bits_written f (m2_is t) (m3_is t - m2_is t) ((w3_is ∙ ap (λ w. begun w second) at_2) t)))
+
+bits_same : (f g : ℕ → ℕ) (from count : ℕ) (w : Writer) → ((i : ℕ) → i < count → f ((from + i) / 64) ≡ g ((from + i) / 64))
+    → bits_written f from count w ≡ bits_written g from count w
+bits_same f g from zero w _ = refl
+bits_same f g from (suc count) w same = λ t.
+  wrote_bit (bits_same f g from count w (λ i below. same i (omega only below)) t)
+    (not (eqb (bit_and (same count omega t / 2 ^ bit_and (from + count) 63) 1) 0))
+
+bytes_same : (f g : ℕ → ℕ) (count : ℕ) (w : Writer) → ((j : ℕ) → j < count → f (j / 2 ^ 3) ≡ g (j / 2 ^ 3))
+    → bytes_written f count w ≡ bytes_written g count w
+bytes_same f g zero w _ = refl
+bytes_same f g (suc count) w same = λ t.
+  wrote_byte (bytes_same f g count w (λ j below. same j (omega only below)) t)
+    (same count omega t / 2 ^ (bit_and count 7 * 8) % 2 ^ 8)
+
+-- Only lanes below `(rows + 63) / 64` are read.
+shot_same : (f g : ℕ → ℕ) (rows split first second : ℕ) (w : Writer) → split ≤ rows
+    → ((u : ℕ) → u < (rows + 63) / 64 → f u ≡ g u)
+    → shot_written rows split first second f w ≡ shot_written rows split first second g w
+shot_same f g rows split first second w within same =
+  let low : ℕ = split / 2 ^ 3 * 2 ^ 3 in
+  let bytes : Writer = bytes_written f (split / 2 ^ 3) (begun w first) in
+  ap ended
+    (bits_same f g split (rows - split) (begun (bits_written f low (split - low) bytes) second) (λ i below. same _ (omega only (within, below)))
+    ∙ ap (λ w. bits_written g split (rows - split) (begun w second))
+        (bits_same f g (split / 2 ^ 3 * 2 ^ 3) (split - split / 2 ^ 3 * 2 ^ 3) bytes (λ i below. same _ (omega only (within, below)))
+        ∙ ap (bits_written g (split / 2 ^ 3 * 2 ^ 3) (split - split / 2 ^ 3 * 2 ^ 3))
+            (bytes_same f g (split / 2 ^ 3) (begun w first) (λ j below. same _ (omega only (within, below))))))
+
+pub shots_same : (f g : ℕ → ℕ → ℕ) (rows split first second count : ℕ) (w : Writer) → split ≤ rows
+    → ((s u : ℕ) → s < count → u < (rows + 63) / 64 → f s u ≡ g s u)
+    → shots_written rows split first second f count w ≡ shots_written rows split first second g count w
+shots_same f g rows split first second zero w _ _ = refl
+shots_same f g rows split first second (suc count) w within same =
+  ap (shot_written rows split first second (f count))
+    (shots_same f g rows split first second count w within (λ s u below. same s u (omega only below)))
+  ∙ shot_same (f count) (g count) rows split first second (shots_written rows split first second g count w) within (λ u. same count u omega)
+
+-- The lanes that are read in a finished table are the shots'.
+pub lanes_read : (L upto shots rows : ℕ) → Width L → (reference : memory-SimdBits) (table after : memory-SimdBitTable)
+    → FlippedTurns L upto shots reference table after
+    → (0 < shots → rows ≤ after.num_simd_words_minor * (64 * L))
+    → ((u : ℕ) → u < (rows + 63) / 64 → u < table.num_simd_words_major * L → u < upto)
+    → (s u : ℕ) → s < shots → u < (rows + 63) / 64 → lane L (row after s) u ≡ shot_lane L reference table s u
+lanes_read L upto shots rows width reference table after (minor, inside, cells) reach within s u below in_u =
+  ap (λ word. get_or word (u % L) 0)
+    (get_inside after.«data».words (s * after.num_simd_words_minor) ((s + 1) * after.num_simd_words_minor) (u / L) [] low)
+  ∙ ap (λ m. cell L m after.«data».words s u) minor
+  ∙ cells s u below (within u in_u (omega only (few, ap (λ m. m * L) minor)))
+  where
+    M : ℕ
+    M = after.num_simd_words_minor
+    few : u < M * L
+    few = go width
+      where
+        go : Width L → u < M * L
+        go (inl one) = omega only (ap (λ L. M * L) one, ap (λ L. M * (64 * L)) one, reach (omega only below), in_u)
+        go (inr (inl two)) = omega only (ap (λ L. M * L) two, ap (λ L. M * (64 * L)) two, reach (omega only below), in_u)
+        go (inr (inr four)) = omega only (ap (λ L. M * L) four, ap (λ L. M * (64 * L)) four, reach (omega only below), in_u)
+    low : s * M + u / L < (s + 1) * M
+    low =
+      let ahead : (s + 1) * M ≡ s * M + M = omega in
+      let quotient : u / L < M = below_quotient (u / L) u L M (omega only (lane_digits L width u).0) few in
+      omega only (ahead, quotient)
+
+pub short_row : (table : memory-SimdBitTable) (s : ℕ) → length (row table s) ≤ table.num_simd_words_minor
+short_row table s =
+  let M : ℕ = table.num_simd_words_minor in
+  let ahead : (s + 1) * M ≡ s * M + M = omega in
+  omega only (ahead, length-drop (s * M) (take ((s + 1) * M) table.«data».words), length-take ((s + 1) * M) table.«data».words)
+
+-- PTB64: what is appended doesn't depend on what is there.
+ptb_row_from : (L : ℕ) (reference : memory-SimdBits) (table : memory-SimdBitTable) (s count : ℕ) (out more : List ℕ)
+    → ptb_row L reference table s count (out ++ more) ≡ out ++ ptb_row L reference table s count more
+ptb_row_from L reference table s zero out more = refl
+ptb_row_from L reference table s (suc count) out more =
+  ap (λ out. out ++ little_endian 8 (ptb_lane L reference table s count)) (ptb_row_from L reference table s count out more)
+  ∙ append_assoc out (ptb_row L reference table s count more) (little_endian 8 (ptb_lane L reference table s count))
+
+pub ptb_rows_from : (L rows : ℕ) (reference : memory-SimdBits) (table : memory-SimdBitTable) (count : ℕ) (out : List ℕ)
+    → ptb_rows L rows reference table count out ≡ out ++ ptb_rows L rows reference table count []
+ptb_rows_from L rows reference table zero out = sym (append-nil out)
+ptb_rows_from L rows reference table (suc count) out =
+  ap (ptb_row L reference table count rows) (ptb_rows_from L rows reference table count out)
+  ∙ ptb_row_from L reference table count rows out (ptb_rows L rows reference table count [])
+
+-- The formats other than PTB64.
+abbrev pub Single : writer-SampleFormat → Type 0
+Single format =
+  (format ≡ Format01) ⊎ (format ≡ FormatB8) ⊎ (format ≡ FormatHits) ⊎ (format ≡ FormatR8) ⊎ (format ≡ FormatDets)
+
+pub single_made : {format : writer-SampleFormat} {result : Result Writer (List ℕ)} {w : Writer} → Single format → Made format result
+    → result ≡ Ok w → w ≡ fresh format
+single_made (inl is) made ok = grind only (is, made, ok)
+single_made (inr (inl is)) made ok = grind only (is, made, ok)
+single_made (inr (inr (inl is))) made ok = grind only (is, made, ok)
+single_made (inr (inr (inr (inl is)))) made ok = grind only (is, made, ok)
+single_made (inr (inr (inr (inr is)))) made ok = grind only (is, made, ok)
+
+pub single_result : (shots : ℕ) {format : writer-SampleFormat} → Single format → Ok tt ≡ table_result shots format
+single_result shots (inl is) = ap (table_result shots) (sym is)
+single_result shots (inr (inl is)) = ap (table_result shots) (sym is)
+single_result shots (inr (inr (inl is))) = ap (table_result shots) (sym is)
+single_result shots (inr (inr (inr (inl is)))) = ap (table_result shots) (sym is)
+single_result shots (inr (inr (inr (inr is)))) = ap (table_result shots) (sym is)
+
+pub single_bytes : (L shots rows : ℕ) (reference : memory-SimdBits) (table : memory-SimdBitTable) {format : writer-SampleFormat}
+      (first second transition : ℕ) → Single format
+    → (shots_written rows (split_at rows first second transition) (first_prefix first second transition) second
+          (shot_lane L reference table) shots (fresh format)).out
+      ≡ table_bytes L shots rows reference table format first second transition
+single_bytes L shots rows reference table {format} first second transition = go format
+  where
+    Goal : writer-SampleFormat → Type 0
+    Goal format =
+      (shots_written rows (split_at rows first second transition) (first_prefix first second transition) second
+          (shot_lane L reference table) shots (fresh format)).out
+        ≡ table_bytes L shots rows reference table format first second transition
+    go : (format : writer-SampleFormat) → Single format → Goal format
+    go Format01 _ = refl
+    go FormatB8 _ = refl
+    go FormatHits _ = refl
+    go FormatR8 _ = refl
+    go FormatDets _ = refl
+    go FormatPtb64 (inl is) = absurd (grind only is)
+    go FormatPtb64 (inr (inl is)) = absurd (grind only is)
+    go FormatPtb64 (inr (inr (inl is))) = absurd (grind only is)
+    go FormatPtb64 (inr (inr (inr (inl is)))) = absurd (grind only is)
+    go FormatPtb64 (inr (inr (inr (inr is)))) = absurd (grind only is)
+
+-- All shots, from the loop over them.
+pub all_printed : (L upto shots count rows split first p1 p2 transition : ℕ) → Width L
+    → (reference : memory-SimdBits) (table after : memory-SimdBitTable) (format : writer-SampleFormat)
+    → (w w0 : Writer) (old new : List ℕ)
+    → FlippedTurns L upto shots reference table after
+    → ((u : ℕ) → u < (rows + 63) / 64 → u < table.num_simd_words_major * L → u < upto)
+    → Single format → w0 ≡ fresh format → count ≡ shots
+    → split ≡ split_at rows p1 p2 transition → first ≡ first_prefix p1 p2 transition → split ≤ rows
+    → w ≡ shots_written rows split first p2 (λ s. lane L (row after s)) count w0
+    → (0 < count → rows ≤ after.num_simd_words_minor * (64 * L))
+    → new ≡ old ++ w.out
+    → new ≡ old ++ table_bytes L shots rows reference table format p1 p2 transition
+all_printed L upto shots count rows split first p1 p2 transition width reference table after format w w0 old new
+    turns enough single w0_is count_is split_is first_is within w_is reach new_is =
+  new_is
+  ∙ ap (λ w. old ++ w.out)
+      (w_is
+      ∙ (λ t. shots_written rows split first p2 (λ s. lane L (row after s)) (count_is t) (w0_is t))
+      ∙ shots_same (λ s. lane L (row after s)) (shot_lane L reference table) rows split first p2 shots (fresh format) within
+          (lanes_read L upto shots rows width reference table after turns
+            (λ some. reach (omega only (some, count_is))) enough)
+      ∙ (λ t. shots_written rows (split_is t) (first_is t) p2 (shot_lane L reference table) shots (fresh format)))
+  ∙ ap (λ bytes. old ++ bytes) (single_bytes L shots rows reference table p1 p2 transition single)

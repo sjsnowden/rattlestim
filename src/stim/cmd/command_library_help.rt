@@ -1,0 +1,491 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! The help of the commands of `command_library.rt`. Each has one example, which `check_commands.sh` runs and
+//! compares: the line after `$ ` is run by the shell, and the lines that follow it are what it prints.
+
+#![dialect(Rust)]
+
+/// What `help` writes after Stim's list of commands.
+pub const HELP_LIST: &str = r#"
+Commands of RattleStim's own, for what Stim offers only through Python.
+Each reads --in (default: standard input) and writes --out (default: standard output).
+
+  Change a circuit:
+    rattlestim simplify            # Rewrite a circuit using only H, S, CX, M, R and noise.
+    rattlestim inverse             # The inverse of a unitary circuit.
+    rattlestim remove_noise        # Take the noise out of a circuit.
+    rattlestim inline_feedback     # Replace classically controlled Paulis by changes to detectors.
+    rattlestim flatten             # Unroll the loops of a circuit or an error model.
+    rattlestim remove_tags         # Take the tags out of a circuit or an error model.
+    rattlestim time_reverse        # Reverse a QEC circuit in time, keeping its flows.
+
+  Understand a circuit:
+    rattlestim stats               # Count qubits, measurements, detectors and more.
+    rattlestim flows               # Generators of the stabilizer flows.
+    rattlestim has_flow            # Whether a circuit has given stabilizer flows.
+    rattlestim missing_detectors   # Detectors the circuit has not declared.
+    rattlestim detecting_regions   # Where each detector and observable is sensitive, tick by tick.
+    rattlestim count_determined    # How many measurements have determined results.
+    rattlestim coordinates         # Coordinates of the qubits and detectors.
+
+  Find weak spots:
+    rattlestim shortest_error      # A shortest graphlike logical error.
+    rattlestim undetectable_errors # Search for a logical error among all errors.
+    rattlestim sat_problem         # The search for a logical error as a MaxSAT problem.
+
+  Export and convert:
+    rattlestim export              # To OpenQASM, a Quirk link or a Crumble link.
+    rattlestim tableau             # Between circuits, tableaus, stabilizers, state vectors and unitaries.
+    rattlestim stabilizers         # Stabilizers of the state a circuit prepares.
+    rattlestim state_vector        # The state vector a circuit prepares.
+    rattlestim propagate           # Move a Pauli string through a circuit.
+
+  More that Stim does not have:
+    rattlestim noise               # Put noise into a circuit of your own.
+    rattlestim reference_sample    # The noiseless sample that flips are measured against.
+    rattlestim dem                 # Read an error model and write it back.
+    rattlestim width               # The word width of this build, in bits.
+
+`rattlestim help NAME` explains one of them, with an example.
+"#;
+
+struct Page {
+    synopsis: &'static str,
+    description: &'static str,
+    options: &'static str,
+    example: &'static str,
+}
+
+/// The help of the commands that are not in `command_library.rt`, whole, since they take other flags.
+fn whole_text(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "noise" => r#"NAME
+    rattlestim noise
+
+SYNOPSIS
+    rattlestim noise [RATES | --table PATH] [--times PATH] [--data_qubits rule|idle|LIST] [--in PATH] [--out PATH]
+
+DESCRIPTION
+    Reads a noiseless circuit and writes it with noise. The noise is given by rates, or by a table of a device's rates.
+    A rate is a probability such as 0.001, or a spread such as 0.0005:0.002, from which each place draws its own.
+
+OPTIONS
+    --after_clifford_depolarization    after each gate
+    --after_reset_flip_probability     after each reset
+    --before_measure_flip_probability  before each measurement
+    --before_round_data_depolarization on the data qubits, at the start of each round
+    --idle_depolarization, --idle_x, --idle_z
+                                       on qubits that wait; by how long, if --times is given
+    --table PATH          a CSV file with the header kind,qubits,round,rate, in place of rates
+    --times PATH          a CSV file with the header operation,duration
+    --data_qubits         how the data qubits are known: `rule` (the default), `idle`, or a list such as 1,3,5
+    --ticks_per_round     how many TICKs make a round
+    --spread_seed         the seed of the spreads (default 0)
+
+    docs/OPTIONS.md describes each, with examples.
+
+EXAMPLE
+    $ printf 'R 0\nH 0\nM 0\n' | rattlestim noise --before_measure_flip_probability 0.25 --data_qubits 0
+    R 0
+    H 0
+    X_ERROR(0.25) 0
+    M 0
+"#,
+        "reference_sample" => r#"NAME
+    rattlestim reference_sample
+
+SYNOPSIS
+    rattlestim reference_sample [--in PATH] [--out PATH]
+
+DESCRIPTION
+    Reads a circuit and writes a sample of it without noise, against which the simulator measures flips. (Stim's
+    Circuit.reference_sample.)
+
+EXAMPLE
+    $ printf 'X 0\nM 0\n' | rattlestim reference_sample
+    1
+"#,
+        "dem" => r#"NAME
+    rattlestim dem
+
+SYNOPSIS
+    rattlestim dem [--in PATH]
+
+DESCRIPTION
+    Reads an error model and writes it back, which checks that it can be read.
+
+EXAMPLE
+    $ echo 'error(0.25) D0 L0' | rattlestim dem
+    error(0.25) D0 L0
+"#,
+        "width" => r#"NAME
+    rattlestim width
+
+SYNOPSIS
+    rattlestim width
+
+DESCRIPTION
+    Writes how many bits a word of this build has: 256 unless it was built with a narrower one. The results are the same
+    at every width.
+
+EXAMPLE
+    $ rattlestim width
+    256
+"#,
+        _ => return None,
+    })
+}
+
+fn page(name: &str) -> Option<Page> {
+    Some(match name {
+        "simplify" => Page {
+            synopsis: "",
+            description: r#"Reads a circuit and writes an equal one that uses only H, S, CX, M, R, MPAD, noise and
+annotations. (Stim's Circuit.decomposed.)"#,
+            options: "",
+            example: r#"$ printf 'SQRT_X 0\n' | rattlestim simplify
+H 0
+S 0
+H 0"#,
+        },
+        "inverse" => Page {
+            synopsis: "",
+            description: r#"Reads a circuit of unitary gates and annotations and writes its inverse. (Stim's Circuit.inverse.)"#,
+            options: "",
+            example: r#"$ printf 'S 0\nCX 0 1\n' | rattlestim inverse
+CX 0 1
+S_DAG 0"#,
+        },
+        "remove_noise" => Page {
+            synopsis: "",
+            description: r#"Reads a circuit and writes it without noise. Noisy measurements become exact ones.
+(Stim's Circuit.without_noise.)"#,
+            options: "",
+            example: r#"$ printf 'H 0\nDEPOLARIZE1(0.01) 0\nM(0.001) 0\n' | rattlestim remove_noise
+H 0
+M 0"#,
+        },
+        "inline_feedback" => Page {
+            synopsis: "",
+            description: r#"Reads a circuit and writes it without classically controlled Pauli gates, with its detectors and
+observables rewritten to mean the same. (Stim's Circuit.with_inlined_feedback.)"#,
+            options: "",
+            example: r#"$ printf 'R 0\nM 0\nCX rec[-1] 0\nM 0\nDETECTOR rec[-1]\n' | rattlestim inline_feedback
+R 0
+M 0 0
+DETECTOR rec[-2] rec[-1]"#,
+        },
+        "flatten" => Page {
+            synopsis: " [--dem]",
+            description: r#"Reads a circuit, or with --dem an error model, and writes it with REPEAT blocks unrolled and
+coordinate shifts applied. (Stim's flattened.)"#,
+            options: r#"    --dem
+        The input is a detector error model."#,
+            example: r#"$ printf 'REPEAT 2 {\n    H 0\n    TICK\n}\n' | rattlestim flatten
+H 0
+TICK
+H 0
+TICK"#,
+        },
+        "remove_tags" => Page {
+            synopsis: " [--dem]",
+            description: r#"Reads a circuit, or with --dem an error model, and writes it without tags. (Stim's without_tags.)"#,
+            options: r#"    --dem
+        The input is a detector error model."#,
+            example: r#"$ printf 'H[calibrated] 0\n' | rattlestim remove_tags
+H 0"#,
+        },
+        "time_reverse" => Page {
+            synopsis: " [--flow FLOWS] [--flow_file PATH] [--flows_out PATH] [--dont_turn_measurements_into_resets]",
+            description: r#"Reads a circuit and writes it reversed in time, keeping its detectors, its observables and the
+flows you name. (Stim's Circuit.time_reversed_for_flows.)"#,
+            options: r#"    --flow FLOWS
+        Flows of the circuit, as `flows` writes them, separated by commas. Write --flow=-X... for one that
+        begins with a minus sign.
+
+    --flow_file PATH
+        A file of flows, one to a line.
+
+    --flows_out PATH
+        Where to write the reversed flows, one to a line.
+
+    --dont_turn_measurements_into_resets
+        Keep measurements as measurements."#,
+            example: r#"$ printf 'R 0\nH 0\nTICK\n' | rattlestim time_reverse --flow '1 -> X'
+TICK
+H 0
+M 0"#,
+        },
+        "stats" => Page {
+            synopsis: " [--dem]",
+            description: r#"Reads a circuit and writes num_qubits, num_measurements, num_detectors, num_observables, num_ticks
+and num_sweep_bits, a name and a number to a line. With --dem, reads an error model and writes num_detectors,
+num_errors and num_observables."#,
+            options: r#"    --dem
+        The input is a detector error model."#,
+            example: r#"$ printf 'H 0\nCX 0 1\nM 0 1\nDETECTOR rec[-1] rec[-2]\n' | rattlestim stats
+num_qubits 2
+num_measurements 2
+num_detectors 1
+num_observables 0
+num_ticks 0
+num_sweep_bits 0"#,
+        },
+        "flows" => Page {
+            synopsis: "",
+            description: r#"Reads a circuit and writes generators of its stabilizer flows, one to a line.
+(Stim's Circuit.flow_generators.)"#,
+            options: "",
+            example: r#"$ printf 'H 0\n' | rattlestim flows
+X -> Z
+Z -> X"#,
+        },
+        "has_flow" => Page {
+            synopsis: " [--flow FLOWS] [--flow_file PATH] [--unsigned]",
+            description: r#"Reads a circuit and writes `true` or `false` for each flow asked about, one to a line.
+(Stim's Circuit.has_flow.) Signs are checked by sampling 256 times."#,
+            options: r#"    --flow FLOWS
+        Flows, separated by commas. Write --flow=-X... for one that begins with a minus sign.
+
+    --flow_file PATH
+        A file of flows, one to a line.
+
+    --unsigned
+        Ignore signs."#,
+            example: r#"$ printf 'CX 0 1\n' | rattlestim has_flow --flow 'X_ -> XX,Z_ -> _Z'
+true
+false"#,
+        },
+        "missing_detectors" => Page {
+            synopsis: " [--unknown_input]",
+            description: r#"Reads a circuit and writes DETECTOR instructions for the determined parities of measurements that
+it has not declared. (Stim's Circuit.missing_detectors.)"#,
+            options: r#"    --unknown_input
+        The qubits do not start in the zero state."#,
+            example: r#"$ printf 'R 0\nM 0\n' | rattlestim missing_detectors
+DETECTOR rec[-1]"#,
+        },
+        "detecting_regions" => Page {
+            synopsis: " [--targets LIST] [--ticks LIST] [--ignore_anticommutation_errors]",
+            description: r#"Reads a circuit and writes, for each detector and observable at each TICK, the Pauli string it is
+sensitive to: a line `D0 3 +X_Z` is detector 0 at tick 3. (Stim's Circuit.detecting_regions.)"#,
+            options: r#"    --targets LIST
+        Which to report, separated by commas: D (every detector), L (every observable), D5, L0, or coordinates
+        in brackets, as (1,2), for the detectors whose coordinates begin so. Default: all.
+
+    --ticks LIST
+        Which ticks, separated by commas. Default: all.
+
+    --ignore_anticommutation_errors
+        Drop what anticommutes with a reset instead of refusing the circuit."#,
+            example: r#"$ printf 'R 0\nTICK\nH 0\nTICK\nH 0\nM 0\nDETECTOR rec[-1]\n' | rattlestim detecting_regions
+D0 0 +Z
+D0 1 +X"#,
+        },
+        "count_determined" => Page {
+            synopsis: " [--unknown_input]",
+            description: r#"Reads a circuit and writes how many of its measurements have determined results.
+(Stim's Circuit.count_determined_measurements.)"#,
+            options: r#"    --unknown_input
+        The qubits do not start in the zero state."#,
+            example: r#"$ printf 'R 0\nM 0\nH 0\nM 0\n' | rattlestim count_determined
+1"#,
+        },
+        "coordinates" => Page {
+            synopsis: " [--dem] [--only LIST]",
+            description: r#"Reads a circuit and writes a line `qubit 0: 1,2` for each qubit with coordinates and a line
+`detector 0: 1,2,0` for each detector. With --dem, reads an error model and writes its detectors'.
+(Stim's get_final_qubit_coordinates and get_detector_coordinates.)"#,
+            options: r#"    --dem
+        The input is a detector error model.
+
+    --only LIST
+        Only these detectors, separated by commas, as 0,3 or D0,D3."#,
+            example: r#"$ printf 'QUBIT_COORDS(1, 2) 0\nM 0\nDETECTOR(3, 0) rec[-1]\n' | rattlestim coordinates
+qubit 0: 1,2
+detector 0: 3,0"#,
+        },
+        "shortest_error" => Page {
+            synopsis: " [--dem] [--ignore_ungraphlike_errors true|false] [--canonicalize_circuit_errors]",
+            description: r#"Reads a circuit and writes where in it the errors of a shortest graphlike logical error happen, as
+`explain_errors` writes them. With --dem, reads an error model and writes the model of those errors.
+(Stim's shortest_graphlike_error.)"#,
+            options: r#"    --dem
+        The input is a detector error model.
+
+    --ignore_ungraphlike_errors true|false
+        Leave out errors that are not graphlike instead of refusing them. Default: true.
+
+    --canonicalize_circuit_errors
+        One place in the circuit for each error instead of all of them. Not with --dem."#,
+            example: r#"$ printf 'error(0.1) D0\nerror(0.1) D0 L0\n' | rattlestim shortest_error --dem
+error(1) D0
+error(1) D0 L0"#,
+        },
+        "undetectable_errors" => Page {
+            synopsis: " --dont_explore_detection_event_sets_with_size_above N --dont_explore_edges_with_degree_above N [--dont_explore_edges_increasing_symptom_degree] [--canonicalize_circuit_errors]",
+            description: r#"Reads a circuit and searches for a logical error that no detector sees, using errors of any shape,
+within the limits given. Writes where in the circuit it happens, as `explain_errors` does.
+(Stim's Circuit.search_for_undetectable_logical_errors.)"#,
+            options: r#"    --dont_explore_detection_event_sets_with_size_above N
+        Required.
+
+    --dont_explore_edges_with_degree_above N
+        Required.
+
+    --dont_explore_edges_increasing_symptom_degree
+        Only take errors that do not add to the symptoms.
+
+    --canonicalize_circuit_errors
+        One place in the circuit for each error instead of all of them."#,
+            example: r#"$ printf 'R 0\nX_ERROR(0.1) 0\nM 0\nOBSERVABLE_INCLUDE(0) rec[-1]\n' | rattlestim undetectable_errors --dont_explore_detection_event_sets_with_size_above 4 --dont_explore_edges_with_degree_above 4
+ExplainedError {
+    dem_error_terms: L0
+    CircuitErrorLocation {
+        flipped_pauli_product: X0
+        Circuit location stack trace:
+            (after 0 TICKs)
+            at instruction #2 (X_ERROR) in the circuit
+            at target #1 of the instruction
+            resolving to X_ERROR(0.1) 0
+    }
+}"#,
+        },
+        "sat_problem" => Page {
+            synopsis: " [--likeliest] [--quantization N] [--format WDIMACS]",
+            description: r#"Reads a circuit and writes the search for its shortest logical error as a MaxSAT problem, for a
+solver. With --likeliest, the search for its likeliest one. (Stim's Circuit.shortest_error_sat_problem and
+likeliest_error_sat_problem.)"#,
+            options: r#"    --likeliest
+        Weigh each error by how likely it is.
+
+    --quantization N
+        The largest weight, with --likeliest. Default: 100.
+
+    --format WDIMACS
+        The only format."#,
+            example: r#"$ printf 'R 0\nX_ERROR(0.1) 0\nM 0\nOBSERVABLE_INCLUDE(0) rec[-1]\n' | rattlestim sat_problem
+p wcnf 1 2 3
+1 -1 0
+3 1 0"#,
+        },
+        "export" => Page {
+            synopsis: " --to qasm|quirk|crumble [--open_qasm_version 2|3] [--skip_dets_and_obs] [--skip_detectors] [--mark LIST]",
+            description: r#"Reads a circuit and writes it as an OpenQASM program, a Quirk link or a Crumble link.
+(Stim's Circuit.to_qasm, to_quirk_url and to_crumble_url.)"#,
+            options: r#"    --to qasm|quirk|crumble
+        What to write. Required.
+
+    --open_qasm_version 2|3
+        Required with --to qasm.
+
+    --skip_dets_and_obs
+        With --to qasm: leave out detectors and observables.
+
+    --skip_detectors
+        With --to crumble: leave out detectors.
+
+    --mark LIST
+        With --to crumble: files of error models, as `shortest_error --dem` or `analyze_errors` write them,
+        separated by commas. Where their errors happen in the circuit is marked. N=PATH gives the mark number N;
+        a path alone has mark 1."#,
+            example: r#"$ printf 'H 0\nCX 0 1\nM 0 1\n' | rattlestim export --to crumble
+https://algassert.com/crumble#circuit=H_0;CX_0_1;M_0_1_"#,
+        },
+        "tableau" => Page {
+            synopsis: " [--from KIND] [--to KIND] [--method NAME] [--endian little|big] [--ignore_noise] [--ignore_measurement] [--ignore_reset] [--allow_redundant] [--allow_underconstrained]",
+            description: r#"Converts to and from tableaus. By default reads a circuit and writes its tableau as Stim prints one.
+(Stim's Circuit.to_tableau, Tableau.to_circuit, from_stabilizers, from_state_vector, from_unitary_matrix and
+to_unitary_matrix.)"#,
+            options: r#"    --from circuit|tableau|stabilizers|state_vector|unitary_matrix
+        What the input is. Default: circuit. Stabilizers are one to a line; a state vector is amplitudes `re,im`;
+        a unitary matrix is one row of amplitudes to a line.
+
+    --to tableau|circuit|unitary_matrix
+        What to write. Default: tableau.
+
+    --method elimination|graph_state|mpp_state|mpp_state_unsigned
+        With --to circuit: how to make it. Default: elimination.
+
+    --endian little|big
+        The order of the qubits in state vectors and matrices. Default: little.
+
+    --ignore_noise, --ignore_measurement, --ignore_reset
+        With --from circuit: pass over what is not unitary instead of refusing it.
+
+    --allow_redundant, --allow_underconstrained
+        With --from stabilizers."#,
+            example: r#"$ printf 'H 0\n' | rattlestim tableau
++-xz-
+| ++
+| ZX"#,
+        },
+        "stabilizers" => Page {
+            synopsis: " [--from circuit|tableau] [--canonicalize] [--ignore_noise] [--ignore_measurement] [--ignore_reset]",
+            description: r#"Reads a circuit, or a tableau as `tableau` writes it, and writes the stabilizers of the state it
+prepares from the zero state, one to a line. (Stim's Tableau.to_stabilizers.)"#,
+            options: r#"    --from circuit|tableau
+        What the input is. Default: circuit.
+
+    --canonicalize
+        Write them in canonical form.
+
+    --ignore_noise, --ignore_measurement, --ignore_reset
+        Pass over what is not unitary instead of refusing it."#,
+            example: r#"$ printf 'H 0\nCX 0 1\n' | rattlestim stabilizers --canonicalize
++XX
++ZZ"#,
+        },
+        "state_vector" => Page {
+            synopsis: " [--endian little|big]",
+            description: r#"Reads a circuit of unitary gates and writes the state it prepares from the zero state, an amplitude
+`re,im` to a line. (Stim's Tableau.to_state_vector.)"#,
+            options: r#"    --endian little|big
+        The order of the qubits. Default: little."#,
+            example: r#"$ printf 'X 0\nI 1\n' | rattlestim state_vector
+0,0
+1,0
+0,0
+0,0"#,
+        },
+        "propagate" => Page {
+            synopsis: " --pauli STRINGS [--before]",
+            description: r#"Reads a circuit and writes each Pauli string as it is after the circuit, or with --before as it was
+before it. (Stim's PauliString.after and before.) The circuit is read from --in, the strings from --pauli."#,
+            options: r#"    --pauli STRINGS
+        Pauli strings such as XZ_ or X0*Z5, separated by commas. Write --pauli=-XZ for one that begins with a
+        minus sign.
+
+    --before
+        Move backwards through the circuit."#,
+            example: r#"$ printf 'CX 0 1\n' | rattlestim propagate --pauli 'X_,_Z'
++XX
++ZZ"#,
+        },
+        _ => return None,
+    })
+}
+
+/// The help of a command, or `None` where the name is not one of these.
+pub fn help_of(name: &str) -> Option<String> {
+    if let Some(text) = whole_text(name) {
+        return Some(text.to_string());
+    }
+    let p = page(name)?;
+    let mut out = format!("NAME\n    rattlestim {name}\n\n");
+    out.push_str(&format!("SYNOPSIS\n    rattlestim {name}{} [--in PATH] [--out PATH]\n\n", p.synopsis));
+    out.push_str("DESCRIPTION\n");
+    for l in p.description.lines() {
+        out.push_str(&format!("    {l}\n"));
+    }
+    out.push('\n');
+    if !p.options.is_empty() {
+        out.push_str("OPTIONS\n");
+        out.push_str(p.options);
+        out.push_str("\n\n");
+    }
+    out.push_str("EXAMPLE\n");
+    for l in p.example.lines() {
+        out.push_str(&format!("    {l}\n"));
+    }
+    Some(out)
+}

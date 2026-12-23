@@ -1,0 +1,249 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, bit_and, length, pos, []
+from Prim.Native.Nat use ℕ, ◌≤◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.speedups.crate.given use
+    new-impl-SimdBitTable-L-transposed_of_first_rows-given,
+    memory-xor_assign-given, old-write_table_data-given, new-write_table_data-given, old-transposed_vs_ref-given, writer-impl-MeasureRecordWriter-write_byte-given, memory-impl-SimdBitTable-L-transpose_into-given, memory-inplace_transpose_64x64_pass-given, memory-transpose_pass-given, new-impl-SimdBitTable-L-new_exchange_low_indices-given,
+    new-inplace_transpose_square-given, new-transpose_two_passes-given, new-transpose_four_lanes-given, old-impl-SimdBitTable-L-old_exchange_low_indices-given,
+    old-inplace_transpose_square-given
+from Rattle.speedups.specs use
+    HasSquare, high_row, low_row,
+    Filled, HasRow, TurnedShape, bits_written, bytes_written, lane, ptb_row, ptb_rows, row, shots_written, flip_reference, Width, cell, exchange_bits, exchange_rows, high_lane, low_lane, exchange_lanes, exchanged_row, exchanged_rows, lanes_exchanged_upto, rounds, steps, wrote_bits, xored
+from Rattle.speedups.crate.proofs.Bytes use bytes_put, shots_put
+from Rattle.speedups.crate.proofs.Copying use Copied
+from Rattle.speedups.crate.proofs.Quads use Placed, twice
+from Rattle.std.contracts use string-String-read-Hidden
+from native.List use get_or, set
+from std.Path use ◌≡◌
+
+abbrev pub memory-transpose_pass {𝓁} : (generics : _) → memory-transpose_pass-given {𝓁, _} generics
+memory-transpose_pass generics = record {
+  loop-k = λ now.
+    (now.«data».old
+        ≡ steps (exchange_bits generics.L now.start now.stride now.shift now.args.mask) now.k now.args.«data».old)
+      × ((k : ℕ) → k < now.k → bit_and k now.shift ≡ 0
+        → now.start + (k + now.shift) * now.stride < length now.args.«data».old);
+}
+
+abbrev pub old-inplace_transpose_square {𝓁} : (generics : _) → old-inplace_transpose_square-given {𝓁, _} generics
+old-inplace_transpose_square generics = record {
+  loop-b = λ now. (e : ℕ) × (now.b ≡ 2 ^ e) × ((m : ℕ) → m < e → 2 ^ m < generics.L)
+    × (now.«data».old ≡ rounds generics.L now.start now.stride e now.data-initial.old);
+  loop-b-measure = λ now. generics.L - now.b;
+  loop-k = λ now.
+    now.«data».old ≡ steps (exchange_lanes generics.L now.start now.stride now.b) now.k now.data-initial.old;
+  loop-lane = λ now.
+    (now.x, now.y)
+      ≡ lanes_exchanged_upto now.lane now.b (get_or now.«data».old now.i []) (get_or now.«data».old now.j []);
+}
+
+abbrev pub new-transpose_two_passes {𝓁} : (generics : _) → new-transpose_two_passes-given {𝓁, _} generics
+new-transpose_two_passes generics = record {
+  loop-n = λ now.
+    (now.n ≡ 16 * generics.L → 0 < now.n → HasSquare generics.L now.start now.stride now.data-initial.old)
+      × (0 < now.stride
+        → Placed []
+            (twice [] (low_row generics.L now.shift now.args.mask_1) (high_row generics.L now.shift now.args.mask_1)
+              (low_row generics.L (2 * now.shift) now.args.mask_2) (high_row generics.L (2 * now.shift) now.args.mask_2)
+              now.shift now.start now.stride now.data-initial.old)
+            now.shift (64 * generics.L) now.start now.stride now.n now.data-initial.old now.«data».old);
+}
+
+abbrev pub new-transpose_four_lanes {𝓁} : (generics : _) → new-transpose_four_lanes-given {𝓁, _} generics
+new-transpose_four_lanes generics = record {
+  loop-k = λ now.
+    (now.k ≡ 64 → HasSquare generics.L now.start now.stride now.data-initial.old)
+      × (0 < now.stride
+        → Placed []
+            (twice [] (λ x y. (lanes_exchanged_upto generics.L 1 x y).0) (λ x y. (lanes_exchanged_upto generics.L 1 x y).1)
+              (λ x y. (lanes_exchanged_upto generics.L 2 x y).0) (λ x y. (lanes_exchanged_upto generics.L 2 x y).1)
+              64 now.start now.stride now.data-initial.old)
+            64 (64 * generics.L) now.start now.stride now.k now.data-initial.old now.«data».old);
+}
+
+abbrev pub new-inplace_transpose_square {𝓁} : (generics : _) → new-inplace_transpose_square-given {𝓁, _} generics
+new-inplace_transpose_square generics = record {
+  loop-b = λ now. (e : ℕ) × (now.b ≡ 2 ^ e) × ((m : ℕ) → m < e → 2 ^ m < generics.L)
+    × (0 < now.stride → now.«data».old ≡ rounds generics.L now.start now.stride e now.data-initial.old);
+  loop-b-measure = λ now. generics.L - now.b;
+  loop-k = λ now. 0 < now.stride
+    → now.«data».old ≡ steps (exchange_lanes generics.L now.start now.stride now.b) now.k now.data-initial.old;
+  loop-lane = λ now. 0 < now.stride → now.«data».old
+    ≡ set
+      (set now.data-initial.old now.i
+        (lanes_exchanged_upto now.lane now.b (get_or now.data-initial.old now.i [])
+          (get_or now.data-initial.old now.j [])).0)
+      now.j
+      (lanes_exchanged_upto now.lane now.b (get_or now.data-initial.old now.i [])
+        (get_or now.data-initial.old now.j [])).1;
+}
+
+abbrev pub old-impl-SimdBitTable-L-old_exchange_low_indices {𝓁} :
+    (generics : _) → old-impl-SimdBitTable-L-old_exchange_low_indices-given {𝓁, _} generics
+old-impl-SimdBitTable-L-old_exchange_low_indices generics = record {
+  loop-maj_high = λ now.
+    (now.self.old.«data».words
+        ≡ exchanged_rows generics.L now.stride now.maj_high now.args.self.old.«data».words)
+      × (length now.self.old.«data».words ≡ length now.args.self.old.«data».words)
+      × (Width generics.L → 0 < now.stride
+        → now.maj_high * (64 * generics.L) * now.stride ≤ length now.args.self.old.«data».words);
+  loop-min_high = λ now.
+    (now.self.old.«data».words
+        ≡ exchanged_row generics.L now.stride now.maj_high now.min_high now.self-initial.old.«data».words)
+      × (length now.self.old.«data».words ≡ length now.args.self.old.«data».words)
+      × (Width generics.L → 0 < now.min_high
+        → (now.maj_high * 64 * generics.L + 0) * now.stride + (now.min_high - 1) + (64 * generics.L - 1) * now.stride
+          < length now.args.self.old.«data».words);
+}
+
+abbrev pub new-impl-SimdBitTable-L-new_exchange_low_indices {𝓁} :
+    (generics : _) → new-impl-SimdBitTable-L-new_exchange_low_indices-given {𝓁, _} generics
+new-impl-SimdBitTable-L-new_exchange_low_indices generics = record {
+  loop-maj_high = λ now.
+    (now.self.old.«data».words
+        ≡ exchanged_rows generics.L now.stride now.maj_high now.args.self.old.«data».words)
+      × (length now.self.old.«data».words ≡ length now.args.self.old.«data».words)
+      × (Width generics.L → 0 < now.stride
+        → now.maj_high * (64 * generics.L) * now.stride ≤ length now.args.self.old.«data».words);
+  loop-min_high = λ now.
+    (now.self.old.«data».words
+        ≡ exchanged_row generics.L now.stride now.maj_high now.min_high now.self-initial.old.«data».words)
+      × (length now.self.old.«data».words ≡ length now.args.self.old.«data».words)
+      × (Width generics.L → 0 < now.min_high
+        → (now.maj_high * 64 * generics.L + 0) * now.stride + (now.min_high - 1) + (64 * generics.L - 1) * now.stride
+          < length now.args.self.old.«data».words);
+}
+
+abbrev pub memory-inplace_transpose_64x64_pass {𝓁} :
+    memory-inplace_transpose_64x64_pass-given {𝓁, _}
+memory-inplace_transpose_64x64_pass = record {
+  loop-k = λ now.
+    now.«data».old
+      ≡ steps (exchange_rows 0 (low_lane now.shift now.args.mask) (high_lane now.shift now.args.mask) 0 now.stride now.shift)
+        now.k now.args.«data».old;
+}
+
+abbrev pub memory-impl-SimdBitTable-L-transpose_into {𝓁} :
+    (generics : _) → memory-impl-SimdBitTable-L-transpose_into-given {𝓁, _} generics
+memory-impl-SimdBitTable-L-transpose_into generics = record {
+  loop-maj_high = λ now.
+    (length now.out.old.«data».words ≡ length now.args.out.old.«data».words)
+      × Copied generics.L now.args.self.now.num_simd_words_major now.args.self.now.num_simd_words_minor
+        now.args.self.now.«data».words now.maj_high 0 0 now.out.old.«data».words;
+  loop-min_high = λ now.
+    (length now.out.old.«data».words ≡ length now.args.out.old.«data».words)
+      × Copied generics.L now.args.self.now.num_simd_words_major now.args.self.now.num_simd_words_minor
+        now.args.self.now.«data».words now.maj_high now.min_high 0 now.out.old.«data».words;
+  loop-maj_low = λ now.
+    (length now.out.old.«data».words ≡ length now.args.out.old.«data».words)
+      × Copied generics.L now.args.self.now.num_simd_words_major now.args.self.now.num_simd_words_minor
+        now.args.self.now.«data».words now.maj_high now.min_high now.maj_low now.out.old.«data».words;
+}
+
+abbrev pub new-impl-SimdBitTable-L-transposed_of_first_rows {𝓁} :
+    (generics : _) → new-impl-SimdBitTable-L-transposed_of_first_rows-given {𝓁, _} generics
+new-impl-SimdBitTable-L-transposed_of_first_rows generics = record {
+  loop-first = λ now.
+    (now.first ≡ 64 * (now.first / 64)) × (now.first ≤ now.used)
+      × (Width generics.L → TurnedShape generics.L now.args.self.now now.result
+        × Filled generics.L now.args.self.now now.result (now.first / 64) 0);
+  loop-first-measure = λ now. now.used - now.first;
+  loop-w = λ now.
+    Width generics.L → TurnedShape generics.L now.args.self.now now.result
+      × Filled generics.L now.args.self.now now.result (now.first / 64) (now.w * 64);
+  loop-k = λ now.
+    (q : ℕ) → q < now.k → get_or now.block q 0
+      ≡ cell generics.L now.args.self.now.num_simd_words_minor now.args.self.now.«data».words (now.first + q) now.w;
+  loop-k-2 = λ now.
+    Width generics.L → TurnedShape generics.L now.args.self.now now.result
+      × Filled generics.L now.args.self.now now.result (now.first / 64) (now.w * 64 + now.k);
+}
+
+abbrev pub memory-xor_assign {𝓁} : (generics : _) → memory-xor_assign-given {𝓁, _} generics
+memory-xor_assign generics = record {
+  loop-x = λ now.
+    (length now.x-iterator-initial.left.rest.old ≤ length now.x-iterator-initial.right
+      → length now.x-iterator.left.rest.old ≤ length now.x-iterator.right)
+    × (now.x-iterator.left.rest.new ≡ xored now.x-iterator.left.rest.old now.x-iterator.right
+      → now.x-iterator-initial.left.rest.new ≡ xored now.x-iterator-initial.left.rest.old now.x-iterator-initial.right);
+}
+
+abbrev pub writer-impl-MeasureRecordWriter-write_byte {𝓁} : writer-impl-MeasureRecordWriter-write_byte-given {𝓁, _}
+writer-impl-MeasureRecordWriter-write_byte = record {
+  loop-k = λ now. (n : ℕ) × (now.k ≡ pos n) × (now.self.old ≡ wrote_bits now.args.self.old now.args.byte n);
+}
+
+abbrev pub old-transposed_vs_ref {𝓁} : (generics : _) → old-transposed_vs_ref-given {𝓁, _} generics
+old-transposed_vs_ref generics = record {
+  loop-s = λ now.
+    (now.result ≡ steps (flip_reference now.args.reference_sample.now) now.s now.result-initial)
+      × (0 < now.s → length now.args.reference_sample.now.words ≤ now.result-initial.num_simd_words_minor)
+      × ((r : ℕ) → r < now.s → HasRow now.result-initial r);
+}
+
+abbrev pub old-write_table_data {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → (generics : _) → old-write_table_data-given {𝓁, _} generics
+old-write_table_data generics = record {
+  loop-s = λ now. Width generics.L
+    → now.out.old ≡ ptb_rows generics.L now.args.num_measurements now.args.reference_sample.now now.args.table.now now.s
+        now.out-initial.old;
+  loop-m = λ now. Width generics.L
+    → now.out.old ≡ ptb_row generics.L now.args.reference_sample.now now.args.table.now now.s now.m now.out-initial.old;
+  loop-shot = λ now. Width generics.L → now.transition ≤ now.args.num_measurements
+    → (now.w ≡ shots_written now.args.num_measurements now.transition now.prefix_1 now.args.dets_prefix_2
+          (λ s. lane generics.L (row now.result s)) now.shot now.w-initial)
+      × (0 < now.shot → now.args.num_measurements ≤ now.result.num_simd_words_minor * (64 * generics.L));
+  loop-j = λ now. Width generics.L
+    → (now.w ≡ bytes_written (lane generics.L now.row.now) now.j now.w-initial)
+      × (now.j * 2 ^ 3 ≤ length now.row.now * (64 * generics.L));
+  loop-m-2 = λ now. Width generics.L
+    → (now.m-initial ≤ now.m) × (now.m ≤ now.transition)
+      × (now.w ≡ bits_written (lane generics.L now.row.now) now.m-initial (now.m - now.m-initial) now.w-initial)
+      × (now.m ≤ length now.row.now * (64 * generics.L));
+  loop-m-3 = λ now. Width generics.L → now.transition ≤ now.args.num_measurements
+    → (now.m-initial ≤ now.m) × (now.m ≤ now.args.num_measurements)
+      × (now.w ≡ bits_written (lane generics.L now.row.now) now.m-initial (now.m - now.m-initial) now.w-initial)
+      × (now.m ≤ length now.row.now * (64 * generics.L));
+}
+
+abbrev pub new-write_table_data {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → (generics : _) → new-write_table_data-given {𝓁, _} generics
+new-write_table_data generics = record {
+  loop-s = λ now. Width generics.L
+    → now.out.old ≡ ptb_rows generics.L now.args.num_measurements now.args.reference_sample.now now.args.table.now now.s
+        now.out-initial.old;
+  loop-m = λ now. Width generics.L
+    → now.out.old ≡ ptb_row generics.L now.args.reference_sample.now now.args.table.now now.s now.m now.out-initial.old;
+  loop-shot = λ now.
+    (now.result ≡ steps (flip_reference now.args.reference_sample.now) now.shot now.result-initial)
+      × (0 < now.shot → length now.args.reference_sample.now.words ≤ now.result-initial.num_simd_words_minor)
+      × ((r : ℕ) → r < now.shot → HasRow now.result-initial r);
+  loop-shot-then-matches = λ now. Width generics.L
+    → (now.out.old ≡ shots_put now.args.num_measurements (λ s. lane generics.L (row now.result s)) now.shot now.out-initial.old)
+      × (0 < now.shot → now.args.num_measurements ≤ now.result.num_simd_words_minor * (64 * generics.L));
+  loop-k = λ now. Width generics.L
+    → (now.out.old ≡ bytes_put (lane generics.L now.row.now) (now.k * 8) now.out-initial.old)
+      × (now.k * 64 ≤ length now.row.now * (64 * generics.L));
+  loop-j = λ now. Width generics.L
+    → ((out : List ℕ) → now.out-initial.old ≡ bytes_put (lane generics.L now.row.now) now.j-initial out
+          → now.out.old ≡ bytes_put (lane generics.L now.row.now) now.j out)
+      × (now.j-initial ≤ now.j)
+      × (now.j-initial * 2 ^ 3 ≤ length now.row.now * (64 * generics.L)
+          → now.j * 2 ^ 3 ≤ length now.row.now * (64 * generics.L));
+  loop-shot-2 = λ now. Width generics.L → now.transition ≤ now.args.num_measurements
+    → (now.w ≡ shots_written now.args.num_measurements now.transition now.prefix_1 now.args.dets_prefix_2
+          (λ s. lane generics.L (row now.result s)) now.shot now.w-initial)
+      × (0 < now.shot → now.args.num_measurements ≤ now.result.num_simd_words_minor * (64 * generics.L));
+  loop-j-2 = λ now. Width generics.L
+    → (now.w ≡ bytes_written (lane generics.L now.row.now) now.j now.w-initial)
+      × (now.j * 2 ^ 3 ≤ length now.row.now * (64 * generics.L));
+  loop-m-2 = λ now. Width generics.L
+    → (now.m-initial ≤ now.m) × (now.m ≤ now.transition)
+      × (now.w ≡ bits_written (lane generics.L now.row.now) now.m-initial (now.m - now.m-initial) now.w-initial)
+      × (now.m ≤ length now.row.now * (64 * generics.L));
+  loop-m-3 = λ now. Width generics.L → now.transition ≤ now.args.num_measurements
+    → (now.m-initial ≤ now.m) × (now.m ≤ now.args.num_measurements)
+      × (now.w ≡ bits_written (lane generics.L now.row.now) now.m-initial (now.m - now.m-initial) now.w-initial)
+      × (now.m ≤ length now.row.now * (64 * generics.L));
+}

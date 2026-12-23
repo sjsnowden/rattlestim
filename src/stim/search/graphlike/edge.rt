@@ -1,0 +1,47 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/graphlike/edge.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/graphlike/edge.{h,cc}`.
+
+use crate::mem::simd_bits::SimdBits;
+use crate::search::graphlike::node::NO_NODE_INDEX;
+
+/// A set of observables, Stim's `simd_bits<64>`.
+pub type ObsMask = SimdBits<1>;
+
+pub fn obs_xor(a: &ObsMask, b: &ObsMask) -> ObsMask {
+    let mut out = a.clone();
+    out.xor_assign(b.word_range_ref(0, b.num_simd_words()));
+    out
+}
+
+pub fn obs_equal(a: &ObsMask, b: &ObsMask) -> bool {
+    a.equals(b.word_range_ref(0, b.num_simd_words()))
+}
+
+#[derive(Clone)]
+pub struct Edge {
+    pub opposite_node_index: u64,
+    pub crossing_observable_mask: ObsMask,
+}
+
+impl Edge {
+    pub fn equals(&self, other: &Edge) -> bool {
+        self.opposite_node_index == other.opposite_node_index
+            && obs_equal(&self.crossing_observable_mask, &other.crossing_observable_mask)
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = if self.opposite_node_index == NO_NODE_INDEX {
+            "[boundary]".to_string()
+        } else {
+            format!("D{}", self.opposite_node_index)
+        };
+        let m = &self.crossing_observable_mask;
+        for k in 0..m.num_bits_padded() {
+            if m.get(k) {
+                out.push_str(&format!(" L{k}"));
+            }
+        }
+        out
+    }
+}

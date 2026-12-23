@@ -1,0 +1,131 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_bot/probability_util.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// Change this number from time to time to ensure people don't rely on seeds across versions.
+pub const INTENTIONAL_VERSION_SEED_INCOMPATIBILITY: u64 = 0xDEADBEEF124C;
+
+/// Yields the indices of hits sampled from a Bernoulli distribution.
+/// Gets more efficient as the hit probability drops.
+///
+/// The gaps are drawn as libstdc++'s `std::geometric_distribution` draws them (written from its behaviour; no code of it is
+/// here).
+pub struct RareErrorIterator {
+    pub next_candidate: usize,
+    log_1_p: f64,
+}
+
+impl RareErrorIterator {
+    pub fn new(probability: f32) -> RareErrorIterator {
+        assert!(probability >= 0.0 && probability <= 1.0, "Invalid probability.");
+        RareErrorIterator { next_candidate: 0, log_1_p: (1.0 - probability as f64).ln() }
+    }
+
+    #[inline]
+    fn geometric(&self, rng: &mut Mt19937_64) -> usize {
+        // About `std::numeric_limits<size_t>::max()`; larger gaps are drawn again.
+        let threshold = 18446744073709551615.0f64;
+        loop {
+            let mut u = (rng.next_u64() as f64) / 18446744073709551616.0;
+            if u >= 1.0 {
+                u = 0.9999999999999999;
+            }
+            let cand = ((1.0 - u).ln() / self.log_1_p).floor();
+            if cand < threshold {
+                return cand as usize;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn next(&mut self, rng: &mut Mt19937_64) -> usize {
+        let result = self.next_candidate.saturating_add(self.geometric(rng));
+        self.next_candidate = result.saturating_add(1);
+        result
+    }
+
+    #[inline]
+    pub fn for_samples<F: FnMut(usize, &mut Mt19937_64)>(p: f64, n: usize, rng: &mut Mt19937_64, mut body: F) {
+        if p == 0.0 {
+            return;
+        }
+        let mut skipper = RareErrorIterator::new(p as f32);
+        loop {
+            let s = skipper.next(rng);
+            if s >= n {
+                break;
+            }
+            body(s, rng);
+        }
+    }
+}
+
+/// Fills the words with independent bits that are each set with the given probability.
+/// (Stim passes a pointer range; here the slice of `u64` words is given as vectors.)
+pub fn biased_randomize_bits(probability: f32, words: &mut [u64], rng: &mut Mt19937_64) {
+    let bits = words.len() << 6;
+    biased_randomize_rows(probability, words, 1, bits, rng);
+}
+
+/// `biased_randomize_bits` over `num_rows` rows of `shots` bits, each in its own ⌈shots/64⌉ words, so
+/// that the draws depend on the shots and not on how a table pads its rows (rule D1 (docs/DESIGN.md)). Words are
+/// filled row by row. A rare event is drawn at a position of `0..num_rows * shots`, which is
+/// shot `s % shots` of row `s / shots`. The bits of a row's last word past `shots` may hold anything.
+pub fn biased_randomize_rows(probability: f32, words: &mut [u64], num_rows: usize, shots: usize, rng: &mut Mt19937_64) {
+    let row_words = (shots + 63) / 64;
+    assert!(words.len() == num_rows * row_words);
+    if probability > 0.5 {
+        // Recurse and invert for probabilities larger than 0.5.
+        biased_randomize_rows(1.0 - probability, words, num_rows, shots, rng);
+        for w in words.iter_mut() {
+            *w ^= u64::MAX;
+        }
+    } else if probability == 0.5 {
+        // For the 50/50 case, just copy the bits directly into the buffer.
+        for w in words.iter_mut() {
+            *w = rng.next_u64();
+        }
+    } else if (probability as f64) < 0.02 {
+        // Compared as doubles, as in C++: the `float` nearest 0.02 is below the `double` 0.02 and belongs here.
+        // For small probabilities, sample gaps using a geometric distribution.
+        words.fill(0);
+        RareErrorIterator::for_samples(probability as f64, num_rows * shots, rng, |s, _| {
+            set_shot(words, row_words, shots, s);
+        });
+    } else {
+        // Flip coins, using the position of the first heads to select a bit of the probability's
+        // binary representation, then correct for the truncation.
+        const COIN_FLIPS: usize = 8;
+        let buckets = (1u32 << COIN_FLIPS) as f32;
+        let raised = probability * buckets;
+        let raised_floor = raised.floor();
+        let raised_leftover = raised - raised_floor;
+        let p_truncated = raised_floor / buckets;
+        let p_leftover = raised_leftover / buckets;
+        let p_top_bits = raised_floor as u64;
+
+        for cur in words.iter_mut() {
+            let mut alive = rng.next_u64();
+            let mut result = 0u64;
+            let mut k_bit = COIN_FLIPS - 1;
+            while k_bit > 0 {
+                k_bit -= 1;
+                let shoot = rng.next_u64();
+                result ^= shoot & alive & 0u64.wrapping_sub((p_top_bits >> k_bit) & 1);
+                alive &= !shoot;
+            }
+            *cur = result;
+        }
+
+        RareErrorIterator::for_samples((p_leftover / (1.0 - p_truncated)) as f64, num_rows * shots, rng, |s, _| {
+            set_shot(words, row_words, shots, s);
+        });
+    }
+}
+
+/// Sets the bit of position `s` of rows of `shots` bits that are `row_words` words apart.
+#[inline]
+fn set_shot(words: &mut [u64], row_words: usize, shots: usize, s: usize) {
+    let shot = s % shots;
+    words[s / shots * row_words + shot / 64] |= 1u64 << (shot % 64);
+}

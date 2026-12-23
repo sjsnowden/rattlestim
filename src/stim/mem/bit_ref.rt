@@ -1,0 +1,46 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/bit_ref.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+/// A reference to a bit within a word. (Stim refers to a byte; the words here are `u64`.)
+pub struct BitRef<'a> {
+    pub word: &'a mut u64,
+    pub bit_index: u32,
+}
+
+impl<'a> BitRef<'a> {
+    /// The offset can be larger than a word.
+    pub fn new(base: &'a mut [u64], offset: usize) -> BitRef<'a> {
+        let bit_index = (offset & 63) as u32;
+        BitRef { word: &mut base[offset >> 6], bit_index }
+    }
+
+    pub fn get(&self) -> bool {
+        (*self.word >> self.bit_index) & 1 != 0
+    }
+
+    pub fn set(&mut self, value: bool) {
+        *self.word &= !(1u64 << self.bit_index);
+        *self.word |= (value as u64) << self.bit_index;
+    }
+
+    pub fn xor_assign(&mut self, value: bool) {
+        *self.word ^= (value as u64) << self.bit_index;
+    }
+
+    pub fn and_assign(&mut self, value: bool) {
+        *self.word &= ((value as u64) << self.bit_index) | !(1u64 << self.bit_index);
+    }
+
+    pub fn or_assign(&mut self, value: bool) {
+        *self.word |= (value as u64) << self.bit_index;
+    }
+}
+
+impl<'a> BitRef<'a> {
+    /// Exchanges the two bits.
+    pub fn swap_with(&mut self, other: &mut BitRef<'_>) {
+        let mine = self.get();
+        let theirs = other.get();
+        self.set(theirs);
+        other.set(mine);
+    }
+}

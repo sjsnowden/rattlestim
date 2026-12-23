@@ -1,0 +1,328 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/flow.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `flow.{h,inl}`: a stabilizer flow, `input -> output xor measurements xor observables`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::stabilizers::flex_pauli_string::FlexPauliString;
+use crate::stabilizers::pauli_string::PauliString;
+
+#[derive(Clone, Debug)]
+pub struct Flow<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub input: PauliString<L>,
+    pub output: PauliString<L>,
+    pub measurements: Vec<i32>,
+    pub observables: Vec<u32>,
+}
+
+/// Stim's `split_view`.
+pub fn split_on(splitter: u8, text: &[u8]) -> Vec<&[u8]> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    for k in 0..text.len() {
+        if text[k] == splitter {
+            result.push(&text[start..k]);
+            start = k + 1;
+        }
+    }
+    result.push(&text[start..]);
+    result
+}
+
+/// Stim's `parse_int64`: an optional sign and then digits, possibly none.
+fn parse_int64(data: &[u8]) -> Option<i64> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut negate = false;
+    let mut digits = data;
+    if data[0] == b'-' {
+        negate = true;
+        digits = &data[1..];
+    } else if data[0] == b'+' {
+        digits = &data[1..];
+    }
+    let mut accumulator = 0u64;
+    for &c in digits {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        accumulator = accumulator.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+    }
+    if negate && accumulator == i64::MAX as u64 + 1 {
+        return Some(i64::MIN);
+    }
+    if accumulator > i64::MAX as u64 {
+        return None;
+    }
+    Some(if negate { -(accumulator as i64) } else { accumulator as i64 })
+}
+
+/// The number between the brackets of `name[...]`.
+fn parse_bracketed(text: &[u8], name: &[u8]) -> Option<i64> {
+    if text.len() < 6 || &text[..4] != name || text[text.len() - 1] != b']' {
+        return None;
+    }
+    parse_int64(&text[4..text.len() - 1])
+}
+
+fn parse_obs_index(text: &[u8]) -> Option<u32> {
+    let i = parse_bracketed(text, b"obs[")?;
+    if i >= 0 && i <= u32::MAX as i64 {
+        Some(i as u32)
+    } else {
+        None
+    }
+}
+
+fn parse_rec_allowing_non_negative(text: &[u8]) -> Option<i32> {
+    let i = parse_bracketed(text, b"rec[")?;
+    if i >= i32::MIN as i64 && i <= i32::MAX as i64 {
+        Some(i as i32)
+    } else {
+        None
+    }
+}
+
+/// The string and whether it is imaginary. `None` where the text is not a Pauli string.
+fn parse_non_empty_pauli_string_allowing_i<const L: usize>(text: &[u8]) -> Result<Option<(PauliString<L>, bool)>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if text == &b"+1"[..] || text == &b"1"[..] {
+        return Ok(Some((PauliString::new(0), false)));
+    }
+    if text == &b"-1"[..] {
+        let mut r = PauliString::new(0);
+        r.sign = true;
+        return Ok(Some((r, false)));
+    }
+    if text.is_empty() {
+        return Err("Got an ambiguously blank pauli string. Use '1' for the empty Pauli string.".to_string());
+    }
+    let text = match std::str::from_utf8(text) {
+        Ok(t) => t,
+        Err(_) => return Ok(None),
+    };
+    let flex = FlexPauliString::<L>::from_text(text)?;
+    Ok(Some((flex.value, flex.imag)))
+}
+
+/// Sorts, and removes the items that are there an even number of times.
+fn xor_sort<T: Ord + Copy>(items: &mut Vec<T>) {
+    items.sort();
+    let mut kept = 0;
+    for k in 0..items.len() {
+        if kept > 0 && items[kept - 1] == items[k] {
+            kept -= 1;
+        } else {
+            items[kept] = items[k];
+            kept += 1;
+        }
+    }
+    items.truncate(kept);
+}
+
+impl<const L: usize> Flow<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn from_str(text: &str) -> Result<Flow<L>, String> {
+        let bad = || format!("Invalid stabilizer flow text: '{text}'.");
+
+        let parts = split_on(b'>', text.as_bytes());
+        if parts.len() != 2 || parts[0].is_empty() || parts[0][parts[0].len() - 1] != b'-' {
+            return Err(bad());
+        }
+        let mut left = &parts[0][..parts[0].len() - 1];
+        while !left.is_empty() && left[left.len() - 1] == b' ' {
+            left = &left[..left.len() - 1];
+        }
+        let (input, imag_inp) = parse_non_empty_pauli_string_allowing_i::<L>(left)?.ok_or_else(bad)?;
+
+        let parts = split_on(b' ', parts[1]);
+        let mut k = 0;
+        while k < parts.len() && parts[k].is_empty() {
+            k += 1;
+        }
+        if k >= parts.len() {
+            return Err(bad());
+        }
+        let mut output = PauliString::<L>::new(0);
+        let mut imag_out = false;
+        let mut measurements: Vec<i32> = Vec::new();
+        let mut observables: Vec<u32> = Vec::new();
+        let mut flip_out = false;
+        let mut first = parts[k];
+        if !first.is_empty() && first[0] == b'-' {
+            flip_out = true;
+            first = &first[1..];
+        }
+        if first.is_empty() {
+            // Stim reads past the end of the empty part here, and refuses what it finds.
+            return Err(bad());
+        }
+        if first[0] == b'r' {
+            measurements.push(parse_rec_allowing_non_negative(first).ok_or_else(bad)?);
+        } else if first[0] == b'o' {
+            observables.push(parse_obs_index(first).ok_or_else(bad)?);
+        } else {
+            let (value, imag) = parse_non_empty_pauli_string_allowing_i::<L>(first)?.ok_or_else(bad)?;
+            output = value;
+            imag_out = imag;
+        }
+        output.sign ^= flip_out;
+        k += 1;
+        while k < parts.len() {
+            if parts[k] != &b"xor"[..] || k + 1 == parts.len() {
+                return Err(bad());
+            }
+            let term = parts[k + 1];
+            if !term.is_empty() && term[0] == b'r' {
+                measurements.push(parse_rec_allowing_non_negative(term).ok_or_else(bad)?);
+            } else if !term.is_empty() && term[0] == b'o' {
+                observables.push(parse_obs_index(term).ok_or_else(bad)?);
+            } else {
+                return Err(bad());
+            }
+            k += 2;
+        }
+        if imag_inp != imag_out {
+            return Err("Anti-Hermitian flows aren't allowed.".to_string());
+        }
+        let mut result = Flow { input, output, measurements, observables };
+        result.canonicalize();
+        Ok(result)
+    }
+
+    pub fn canonicalize(&mut self) {
+        xor_sort(&mut self.measurements);
+        xor_sort(&mut self.observables);
+    }
+
+    pub fn equals(&self, other: &Flow<L>) -> bool {
+        self.input.equals(&other.input)
+            && self.output.equals(&other.output)
+            && self.measurements == other.measurements
+            && self.observables == other.observables
+    }
+
+    pub fn less_than(&self, other: &Flow<L>) -> bool {
+        if !self.input.equals(&other.input) {
+            return self.input.less_than(&other.input);
+        }
+        if !self.output.equals(&other.output) {
+            return self.output.less_than(&other.output);
+        }
+        if self.measurements != other.measurements {
+            return self.measurements < other.measurements;
+        }
+        if self.observables != other.observables {
+            return self.observables < other.observables;
+        }
+        false
+    }
+
+    /// Stim's `operator<<`.
+    pub fn str(&self) -> String {
+        let mut use_sparse = false;
+
+        // Sparse is only useful if most terms are identity.
+        for p in [&self.input, &self.output] {
+            if p.num_qubits > 8 && p.view().weight() * 8 <= p.num_qubits {
+                use_sparse = true;
+            }
+        }
+        // Sparse would lose the length if the last Pauli is an identity.
+        for p in [&self.input, &self.output] {
+            if p.num_qubits > 0 && !p.xs.get(p.num_qubits - 1) && !p.zs.get(p.num_qubits - 1) {
+                use_sparse = false;
+            }
+        }
+
+        let mut out = String::new();
+        if !write_pauli(&mut out, &self.input, use_sparse) {
+            out.push('1');
+        }
+        out.push_str(" -> ");
+        let mut has_out = write_pauli(&mut out, &self.output, use_sparse);
+        for t in self.measurements.iter() {
+            if has_out {
+                out.push_str(" xor ");
+            }
+            has_out = true;
+            out.push_str(&format!("rec[{t}]"));
+        }
+        for t in self.observables.iter() {
+            if has_out {
+                out.push_str(" xor ");
+            }
+            has_out = true;
+            out.push_str(&format!("obs[{t}]"));
+        }
+        if !has_out {
+            out.push('1');
+        }
+        out
+    }
+
+    /// Stim's `operator*`.
+    pub fn mul(&self, rhs: &Flow<L>) -> Result<Flow<L>, String> {
+        let mut result = self.clone();
+
+        result.input.ensure_num_qubits(rhs.input.num_qubits, 1.1);
+        result.output.ensure_num_qubits(rhs.output.num_qubits, 1.1);
+        let mut log_i = 0u8;
+        log_i = log_i.wrapping_sub(result.input.ref_mut().inplace_right_mul_returning_log_i_scalar(rhs.input.view()));
+        log_i = log_i.wrapping_add(result.output.ref_mut().inplace_right_mul_returning_log_i_scalar(rhs.output.view()));
+        if log_i & 1 != 0 {
+            return Err(format!("{} anticommutes with {}", self.str(), rhs.str()));
+        }
+        if log_i & 2 != 0 {
+            result.output.sign ^= true;
+        }
+
+        for &m in rhs.measurements.iter() {
+            result.measurements.push(m);
+        }
+        for &o in rhs.observables.iter() {
+            result.observables.push(o);
+        }
+        result.canonicalize();
+        Ok(result)
+    }
+}
+
+/// Writes one side of a flow; whether anything but its sign was written.
+fn write_pauli<const L: usize>(out: &mut String, p: &PauliString<L>, use_sparse: bool) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let names = b"_XZY";
+    if p.sign {
+        out.push('-');
+    }
+    let mut has_any = false;
+    if use_sparse {
+        for q in 0..p.num_qubits {
+            let v = p.xs.get(q) as usize + 2 * p.zs.get(q) as usize;
+            if v != 0 {
+                if has_any {
+                    out.push('*');
+                }
+                out.push(names[v] as char);
+                out.push_str(&format!("{q}"));
+                has_any = true;
+            }
+        }
+    } else {
+        for q in 0..p.num_qubits {
+            out.push(names[p.xs.get(q) as usize + 2 * p.zs.get(q) as usize] as char);
+            has_any = true;
+        }
+    }
+    has_any
+}

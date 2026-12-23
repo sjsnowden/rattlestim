@@ -1,0 +1,110 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+-- The copy that `transpose_into` starts with.
+
+from RattleGenerated.Prelude use
+    List, Some, [], inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.speedups.specs use Word
+from native.Decide use ℕ_discrete
+from native.List use get_or, get_or-set-ne, get_or-set_same, set
+from native.Nat use add-zero, div-eq_of_lt, mul-add-div_right, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A place in a table has one row and one column.
+pub one_place : (n a b c d : ℕ) → c < n → d < n → a * n + c ≡ b * n + d → (a ≡ b) × (c ≡ d)
+one_place n a b c d in_c in_d same = (rows, omega only (same, ap (λ a. a * n) rows))
+  where
+    some : 0 < n
+    some = omega only in_c
+    row_of : (a c : ℕ) → c < n → (a * n + c) / n ≡ a
+    row_of a c below = mul-add-div_right some a c ∙ ap (λ m. a + m) (div-eq_of_lt below) ∙ add-zero a
+    rows : a ≡ b
+    rows = sym (row_of a c in_c) ∙ ap (λ m. m / n) same ∙ row_of b d in_d
+
+-- The copy goes over `high`, `low` and `r` in this order.
+abbrev pub Earlier : (h c r high low row : ℕ) → Type 0
+Earlier h c r high low row = (h < high) ⊎ ((h ≡ high) × (c < low)) ⊎ ((h ≡ high) × (c ≡ low) × (r < row))
+
+abbrev pub from_place : (L n h c r : ℕ) → ℕ
+from_place L n h c r = (h * (64 * L) + r) * n + c
+
+-- The words that come earlier are copied, and were there. The table before is `majors` by `n` words.
+abbrev pub Copied : (L majors n : ℕ) → (before : List Word) → (high low row : ℕ) → (after : List Word) → Type 0
+Copied L majors n before high low row after =
+  (h c r : ℕ) → h < majors → c < n → r < 64 * L → Earlier h c r high low row
+    → (get_or after (from_place L majors c h r) [] ≡ get_or before (from_place L n h c r) [])
+      × (from_place L n h c r < length before)
+
+pub nothing_copied : (L majors n : ℕ) (before after : List Word) → Copied L majors n before 0 0 0 after
+nothing_copied L majors n before after h c r in_h in_c in_r earlier =
+  absurd (elim earlier [ inl a ↦ omega only a | inr (inl (_, a)) ↦ omega only a | inr (inr (_, _, a)) ↦ omega only a ])
+
+pub copied_one : (L majors n high low row i j next : ℕ) (before after : List Word) (word : Word)
+    → high < majors → low < n → row < 64 * L → next ≡ row + 1
+    → i ≡ (high * 64 * L + row) * n + low → j ≡ (low * 64 * L + row) * majors + high
+    → i < length before → get_or before i [] ≡ word → j < length after
+    → Copied L majors n before high low row after → Copied L majors n before high low next (set after j word)
+copied_one L majors n high low row i j next before after word in_high in_low in_row next_is i_is j_is i_in at_i j_in was
+  h c r in_h in_c in_r earlier =
+  go (ℕ_discrete (from_place L majors c h r) j)
+  where
+    j_place : j ≡ from_place L majors low high row
+    j_place = omega only j_is
+    i_place : i ≡ from_place L n high low row
+    i_place = omega only i_is
+    go : Dec (from_place L majors c h r ≡ j)
+        → (get_or (set after j word) (from_place L majors c h r) [] ≡ get_or before (from_place L n h c r) [])
+          × (from_place L n h c r < length before)
+    go (yes same) =
+      let outer = one_place majors (c * (64 * L) + r) (low * (64 * L) + row) h high in_h in_high (same ∙ j_place) in
+      let inner = one_place (64 * L) c low r row in_r in_row outer.0 in
+      let here : from_place L n h c r ≡ i =
+        (λ t. from_place L n (outer.1 t) (inner.0 t) (inner.1 t)) ∙ sym i_place in
+      (ap (λ m. get_or (set after j word) m []) same ∙ get_or-set_same after j word [] j_in ∙ sym at_i
+          ∙ ap (λ m. get_or before m []) (sym here),
+        subst (λ m. m < length before) (sym here) i_in)
+    go (no apart) =
+      let one = was h c r in_h in_c in_r (sooner earlier) in
+      (get_or-set-ne after j (from_place L majors c h r) word [] (λ same. apart (sym same)) ∙ one.0, one.1)
+      where
+        sooner : Earlier h c r high low next → Earlier h c r high low row
+        sooner (inl a) = inl a
+        sooner (inr (inl b)) = inr (inl b)
+        sooner (inr (inr (h_is, c_is, less))) = inr (inr (h_is, c_is, elim (last (omega only (less, next_is))) [
+          | inl less ↦ less
+          | inr same ↦ absurd (apart ((λ t. from_place L majors (c_is t) (h_is t) (same t)) ∙ sym j_place))
+        ]))
+          where
+            last : r < row + 1 → (r < row) ⊎ (r ≡ row)
+            last below = omega only below
+
+pub column_copied : (L majors n high low row next : ℕ) (before after : List Word) → next ≡ low + 1 → 64 * L ≤ row
+    → Copied L majors n before high low row after → Copied L majors n before high next 0 after
+column_copied L majors n high low row next before after next_is all was h c r in_h in_c in_r earlier =
+  was h c r in_h in_c in_r (sooner earlier)
+  where
+    sooner : Earlier h c r high next 0 → Earlier h c r high low row
+    sooner (inl a) = inl a
+    sooner (inr (inl (h_is, below))) = elim (last (omega only (below, next_is))) [
+      | inl less ↦ inr (inl (h_is, less))
+      | inr same ↦ inr (inr (h_is, same, omega only (in_r, all)))
+    ]
+      where
+        last : c < low + 1 → (c < low) ⊎ (c ≡ low)
+        last below = omega only below
+    sooner (inr (inr (_, _, none))) = absurd (omega only none)
+
+pub row_copied : (L majors n high low next : ℕ) (before after : List Word) → next ≡ high + 1 → n ≤ low
+    → Copied L majors n before high low 0 after → Copied L majors n before next 0 0 after
+row_copied L majors n high low next before after next_is all was h c r in_h in_c in_r earlier =
+  was h c r in_h in_c in_r (sooner earlier)
+  where
+    sooner : Earlier h c r next 0 0 → Earlier h c r high low 0
+    sooner (inl below) = elim (last (omega only (below, next_is))) [
+      | inl less ↦ inl less
+      | inr same ↦ inr (inl (same, omega only (in_c, all)))
+    ]
+      where
+        last : h < high + 1 → (h < high) ⊎ (h ≡ high)
+        last below = omega only below
+    sooner (inr (inl (_, none))) = absurd (omega only none)
+    sooner (inr (inr (_, _, none))) = absurd (omega only none)

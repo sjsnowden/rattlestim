@@ -1,0 +1,140 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/pauli_string_iter.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `pauli_string_iter.test.cc`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::stabilizers::pauli_string_iter::{NestedLooper, NestedLooperLoop, PauliStringIterator};
+use crate::util_bot::test_util::Runner;
+
+fn loop_state(looper: &NestedLooper) -> Vec<u64> {
+    looper.loops.iter().map(|e| e.cur).collect()
+}
+
+fn loop_drain(looper: &mut NestedLooper) -> Vec<Vec<u64>> {
+    let mut state = Vec::new();
+    looper.start();
+    while looper.iter_next(&mut |_looper: &mut NestedLooper, _k: usize| {}) {
+        state.push(loop_state(looper));
+    }
+    state
+}
+
+fn shifted_loop(start: u64, end: u64, other: u64) -> NestedLooperLoop {
+    let mut result = NestedLooperLoop::new(start, end);
+    result.offset_from_other = other;
+    result
+}
+
+// suite pauli_string_iter
+fn p_NestedLooper_simple() {
+    let mut looper = NestedLooper::new();
+    looper.loops.push(NestedLooperLoop::new(0, 3));
+    looper.loops.push(NestedLooperLoop::new(2, 6));
+    let mut want = Vec::new();
+    for a in 0..3u64 {
+        for b in 2..6u64 {
+            want.push(vec![a, b]);
+        }
+    }
+    assert_eq!(loop_drain(&mut looper), want);
+}
+
+fn p_NestedLooper_shifted() {
+    let mut looper = NestedLooper::new();
+    looper.loops.push(NestedLooperLoop::new(0, 3));
+    looper.loops.push(shifted_loop(2, 6, 0));
+    let want: Vec<Vec<u64>> = vec![
+        vec![0, 2], vec![0, 3], vec![0, 4], vec![0, 5], vec![1, 3], vec![1, 4], vec![1, 5], vec![2, 4], vec![2, 5],
+    ];
+    assert_eq!(loop_drain(&mut looper), want);
+}
+
+fn p_NestedLooper_append_combination_loops() {
+    let mut looper = NestedLooper::new();
+    looper.append_combination_loops(6, 3);
+    let mut want = Vec::new();
+    for a in 0..6u64 {
+        for b in a + 1..6 {
+            for c in b + 1..6 {
+                want.push(vec![a, b, c]);
+            }
+        }
+    }
+    assert_eq!(want.len(), 20);
+    assert_eq!(loop_drain(&mut looper), want);
+
+    looper.loops.clear();
+    looper.append_combination_loops(10, 9);
+    let mut want = Vec::new();
+    for skip in (0..10u64).rev() {
+        want.push((0..10u64).filter(|&v| v != skip).collect::<Vec<u64>>());
+    }
+    assert_eq!(loop_drain(&mut looper), want);
+}
+
+fn p_NestedLooper_inplace_edit() {
+    let mut looper = NestedLooper::new();
+    looper.loops.push(NestedLooperLoop::new(1, 3));
+    let mut state = Vec::new();
+    looper.start();
+    while looper.iter_next(&mut |looper: &mut NestedLooper, k: usize| {
+        if k == 0 && looper.loops[0].cur == 2 {
+            looper.loops.push(NestedLooperLoop::new(2, 4));
+        }
+    }) {
+        state.push(loop_state(&looper));
+    }
+    let want: Vec<Vec<u64>> = vec![vec![1], vec![2, 2], vec![2, 3]];
+    assert_eq!(state, want);
+}
+
+fn record<const L: usize>(n: usize, min: usize, max: usize, x: bool, y: bool, z: bool) -> String
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut iter = PauliStringIterator::<L>::new(n, min, max, x, y, z);
+    let mut results: Vec<String> = Vec::new();
+    while iter.iter_next() {
+        results.push(iter.result.str());
+    }
+    results.join(" ")
+}
+
+fn t_small_cases<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_eq!(record::<L>(3, 0, 0, true, true, true), "+___");
+    assert_eq!(record::<L>(2, 0, 1, true, true, true), "+__ +X_ +Y_ +Z_ +_X +_Y +_Z");
+    assert_eq!(record::<L>(3, 1, 1, true, true, true), "+X__ +Y__ +Z__ +_X_ +_Y_ +_Z_ +__X +__Y +__Z");
+    assert_eq!(record::<L>(2, 2, 2, true, true, true), "+XX +XY +XZ +YX +YY +YZ +ZX +ZY +ZZ");
+    assert_eq!(record::<L>(2, 0, 2, true, true, true), "+__ +X_ +Y_ +Z_ +_X +_Y +_Z +XX +XY +XZ +YX +YY +YZ +ZX +ZY +ZZ");
+    assert_eq!(record::<L>(2, 0, 2, false, true, true), "+__ +Y_ +Z_ +_Y +_Z +YY +YZ +ZY +ZZ");
+    assert_eq!(record::<L>(2, 0, 2, true, false, true), "+__ +X_ +Z_ +_X +_Z +XX +XZ +ZX +ZZ");
+    assert_eq!(record::<L>(2, 0, 2, true, true, false), "+__ +X_ +Y_ +_X +_Y +XX +XY +YX +YY");
+    assert_eq!(record::<L>(2, 0, 2, true, false, false), "+__ +X_ +_X +XX");
+    assert_eq!(record::<L>(2, 0, 2, false, true, false), "+__ +Y_ +_Y +YY");
+    assert_eq!(record::<L>(2, 0, 2, false, false, true), "+__ +Z_ +_Z +ZZ");
+    assert_eq!(record::<L>(2, 0, 2, false, false, false), "+__");
+    assert_eq!(record::<L>(2, 1, 2, false, false, false), "");
+    assert_eq!(record::<L>(2, 3, 6, false, false, false), "");
+    assert_eq!(record::<L>(2, 2, 1, false, false, false), "");
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("pauli_string_iter.NestedLooper_simple");
+    p_NestedLooper_simple();
+    t.start("pauli_string_iter.NestedLooper_shifted");
+    p_NestedLooper_shifted();
+    t.start("pauli_string_iter.NestedLooper_append_combination_loops");
+    p_NestedLooper_append_combination_loops();
+    t.start("pauli_string_iter.NestedLooper_inplace_edit");
+    p_NestedLooper_inplace_edit();
+    t.start_at_width("pauli_string_iter.small_cases", 64);
+    t_small_cases::<1>();
+    t.start_at_width("pauli_string_iter.small_cases", 128);
+    t_small_cases::<2>();
+    t.start_at_width("pauli_string_iter.small_cases", 256);
+    t_small_cases::<4>();
+}

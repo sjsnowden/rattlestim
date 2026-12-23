@@ -1,0 +1,97 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/main_namespaced.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `main_namespaced.test.cc`, and its `run_captured_stim_main`.
+
+use crate::main_namespaced::main_with_errors_to;
+use crate::util_bot::test_util::{Runner, TempFile};
+
+/// What a command line writes to standard output, with `[stderr=...]` after it when something went to standard
+/// error.
+pub fn run_captured_stim_main(flags: &[&str]) -> String {
+    let args: Vec<String> = flags.iter().map(|a| a.to_string()).collect();
+    let mut out: Vec<u8> = Vec::new();
+    let mut err = String::new();
+    let result = main_with_errors_to::<4, _>(&args, &mut |b: &[u8]| out.extend_from_slice(b), &mut |text: &str| {
+        err.push_str(text)
+    });
+    let out = String::from_utf8(out).unwrap();
+    if !err.is_empty() {
+        return format!("{out}[stderr={err}]");
+    }
+    if result != 0 {
+        return "[exit code != EXIT_SUCCESS]".to_string();
+    }
+    out
+}
+
+/// As `run_captured_stim_main`, with `--in` naming a file that holds `standard_input`.
+pub fn run_captured_on(label: &str, flags: &[&str], standard_input: &str) -> String {
+    let file = TempFile::new(label, standard_input.as_bytes());
+    let mut flags: Vec<&str> = flags.to_vec();
+    flags.push("--in");
+    flags.push(file.path.as_str());
+    run_captured_stim_main(&flags)
+}
+
+/// Stim's patterns here are literal parts with `.*` or `.+` between them. `gaps[k]` is the least number of bytes
+/// before `parts[k]`, and the last entry the least number after the last part.
+fn matches(actual: &str, parts: &[&str], gaps: &[usize]) -> bool {
+    let mut at = 0;
+    for k in 0..parts.len() {
+        let from = at + gaps[k];
+        if from > actual.len() {
+            return false;
+        }
+        match actual[from..].find(parts[k]) {
+            Some(found) => at = from + found + parts[k].len(),
+            None => return false,
+        }
+    }
+    at + gaps[parts.len()] <= actual.len()
+}
+
+fn help_modes() {
+    let available = ["Available stim commands"];
+    assert!(matches(run_captured_stim_main(&["--help"]).as_str(), &available, &[0, 1]));
+    assert!(matches(run_captured_stim_main(&["help"]).as_str(), &available, &[0, 1]));
+    assert!(matches(run_captured_stim_main(&[]).as_str(), &["stderr", "No mode"], &[1, 1, 1]));
+    let more = ["stderr", "More than one mode"];
+    assert!(matches(run_captured_stim_main(&["--sample", "--repl"]).as_str(), &more, &[1, 1, 1]));
+    assert!(matches(run_captured_stim_main(&["--sample", "--repl", "--detect"]).as_str(), &more, &[1, 1, 1]));
+    assert!(matches(run_captured_stim_main(&["--help", "dhnsahddjoidsa"]).as_str(), &["Unrecognized"], &[0, 0]));
+    assert!(matches(run_captured_stim_main(&["--help", "H"]).as_str(), &["Hadamard"], &[1, 1]));
+    assert!(matches(
+        run_captured_stim_main(&["--help", "sample"]).as_str(),
+        &["Samples measurements from a circuit"],
+        &[0, 1]
+    ));
+}
+
+fn bad_flag() {
+    assert_eq!(
+        run_captured_stim_main(&["--gen", "--unknown"]).trim(),
+        concat!(
+            "[stderr=\x1b[31mUnrecognized command line argument --unknown for `stim gen`.\n",
+            "Recognized command line arguments for `stim gen`:\n",
+            "    --after_clifford_depolarization\n",
+            "    --after_reset_flip_probability\n",
+            "    --before_measure_flip_probability\n",
+            "    --before_round_data_depolarization\n",
+            "    --code\n",
+            "    --distance\n",
+            "    --in\n",
+            "    --out\n",
+            "    --rounds\n",
+            "    --task\n",
+            "\x1b[0m]\n"
+        )
+        .trim()
+    );
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("main.help_modes");
+    help_modes();
+    t.start("main.bad_flag");
+    bad_flag();
+}

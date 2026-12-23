@@ -1,0 +1,62 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/measure_record.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `measure_record.{h,cc}`: the results of one shot, in order.
+
+use crate::io::measure_record_writer::MeasureRecordWriter;
+
+#[derive(Clone, Debug)]
+pub struct MeasureRecord {
+    /// How far back a circuit being simulated may look. Younger results are not discarded.
+    pub max_lookback: usize,
+    /// How many results have not been written out yet.
+    pub unwritten: usize,
+    pub storage: Vec<bool>,
+}
+
+impl MeasureRecord {
+    pub fn new(max_lookback: usize) -> MeasureRecord {
+        MeasureRecord { max_lookback, unwritten: 0, storage: Vec::new() }
+    }
+
+    pub fn write_unwritten_results_to(&mut self, writer: &mut MeasureRecordWriter) {
+        let n = self.storage.len();
+        for k in n - self.unwritten..n {
+            writer.write_bit(self.storage[k]);
+        }
+        self.unwritten = 0;
+        if (self.storage.len() >> 1) > self.max_lookback {
+            self.storage.drain(0..self.storage.len() - self.max_lookback);
+        }
+    }
+
+    pub fn lookback(&self, lookback: usize) -> bool {
+        assert!(lookback <= self.storage.len(), "Referred to a measurement record before the beginning of time.");
+        assert!(lookback != 0, "Lookback must be non-zero.");
+        assert!(lookback <= self.max_lookback, "Referred to a measurement record past the lookback limit.");
+        self.storage[self.storage.len() - lookback]
+    }
+
+    pub fn record_result(&mut self, result: bool) {
+        self.storage.push(result);
+        self.unwritten += 1;
+    }
+
+    pub fn record_results(&mut self, results: &[bool]) {
+        self.storage.extend_from_slice(results);
+        self.unwritten += results.len();
+    }
+
+    pub fn clear(&mut self) {
+        self.unwritten = 0;
+        self.storage.clear();
+    }
+
+    pub fn discard_results_past_max_lookback(&mut self) {
+        if self.storage.len() > self.max_lookback {
+            self.storage.drain(0..self.storage.len() - self.max_lookback);
+        }
+        if self.unwritten > self.max_lookback {
+            self.unwritten = self.max_lookback;
+        }
+    }
+}

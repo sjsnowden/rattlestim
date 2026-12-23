@@ -1,0 +1,547 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/frame_simulator_util.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from the `DetectionSimulator` tests of Stim's `frame_simulator_util.test.cc`. Stim writes to a temporary
+//! file; here the results are collected from the writing function.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::cmd::command_io::Sink;
+use crate::gates::gates::GateDataMap;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::simulators::frame_simulator_util::{
+    sample_batch_detection_events, sample_batch_detection_events_writing_results_to_disk, DetectionOptions,
+};
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn samples<const L: usize>(text: &str, num_shots: usize) -> SimdBitTable<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let circuit = Circuit::from_text(&data, text).unwrap();
+    let mut rng = independent_test_rng();
+    sample_batch_detection_events::<L>(&data, &circuit, num_shots, &mut rng).unwrap().0
+}
+
+fn popcnt<const L: usize>(t: &SimdBitTable<L>, row: usize) -> usize
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut n = 0;
+    for k in 0..t.num_minor_bits_padded() {
+        n += t.get(row, k) as usize;
+    }
+    n
+}
+
+/// What is written for the detection events, and for the observables if they have their own output.
+fn written<const L: usize>(
+    text: &str,
+    num_shots: usize,
+    prepend: bool,
+    append: bool,
+    format: SampleFormat,
+    force_streaming: bool,
+    obs_format: Option<SampleFormat>,
+    rng: &mut Mt19937_64,
+) -> (Vec<u8>, Vec<u8>)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let circuit = Circuit::from_text(&data, text).unwrap();
+    let options = DetectionOptions {
+        prepend_observables: prepend,
+        append_observables: append,
+        format,
+        obs_out_format: obs_format.unwrap_or(SampleFormat::Format01),
+        force_streaming,
+    };
+    let obs_path = "build/events-work/test_detection_obs";
+    let mut out: Vec<u8> = Vec::new();
+    let mut sink = Sink::new(None).unwrap();
+    let mut obs_sink = match obs_format {
+        Some(_) => Some(Sink::new(Some(obs_path)).unwrap()),
+        None => None,
+    };
+    sample_batch_detection_events_writing_results_to_disk::<L, _>(
+        &data,
+        &circuit,
+        num_shots,
+        options,
+        rng,
+        &mut sink,
+        obs_sink.as_mut(),
+        &mut |bytes: &[u8]| out.extend_from_slice(bytes),
+    )
+    .unwrap();
+    let obs = match obs_format {
+        Some(_) => std::fs::read(obs_path).unwrap(),
+        None => Vec::new(),
+    };
+    (out, obs)
+}
+
+/// The lines of 30000 results each that the block tests write, one per shot.
+fn check_blocks(result: &[u8], shots: usize) {
+    assert!(result.len() == shots * 30001);
+    for rep in 0..shots {
+        let s = rep * 30001;
+        let mut k = 0;
+        while k < 30000 {
+            assert!(result[s + k] == b'1');
+            assert!(result[s + k + 1] == b'0');
+            assert!(result[s + k + 2] == b'0');
+            k += 3;
+        }
+        assert!(result[s + 30000] == b'\n');
+    }
+}
+
+fn sample_test_detection_events<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let t: SimdBitTable<L> = samples("X_ERROR(1) 0\nM 0\nDETECTOR rec[-1]\n", 5);
+    for r in 0..5 {
+        for k in 0..5 {
+            assert_eq!(t.get(r, k), r == 0);
+        }
+    }
+}
+
+fn bad_detector<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    assert!(Circuit::from_text(&data, "rec[-1]").is_err());
+}
+
+fn test_writing_results_to_disk<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let dets = SampleFormat::FormatDets;
+    assert!(written::<L>("X_ERROR(1) 0\n\
+    M 0 1\n\
+    DETECTOR rec[-1]\n\
+    DETECTOR rec[-2]\n\
+    OBSERVABLE_INCLUDE(4) rec[-2]", 2, false, false, dets, false, None, &mut rng).0 == "shot D1\nshot D1\n".as_bytes().to_vec());
+    assert!(written::<L>("X_ERROR(1) 0\n\
+    M 0 1\n\
+    DETECTOR rec[-1]\n\
+    DETECTOR rec[-2]\n\
+    OBSERVABLE_INCLUDE(4) rec[-2]", 2, true, false, dets, false, None, &mut rng).0 == "shot L4 D1\nshot L4 D1\n".as_bytes().to_vec());
+    assert!(written::<L>("X_ERROR(1) 0\n\
+    M 0 1\n\
+    DETECTOR rec[-1]\n\
+    DETECTOR rec[-2]\n\
+    OBSERVABLE_INCLUDE(4) rec[-2]", 2, false, true, dets, false, None, &mut rng).0 == "shot D1 L4\nshot D1 L4\n".as_bytes().to_vec());
+    assert!(written::<L>("X_ERROR(1) 0\n\
+    M 0 1\n\
+    DETECTOR rec[-1]\n\
+    DETECTOR rec[-2]\n\
+    OBSERVABLE_INCLUDE(4) rec[-2]", 2, false, true, SampleFormat::FormatHits, false, None, &mut rng).0 == "1,6\n1,6\n".as_bytes().to_vec());
+}
+
+fn stream_many_shots<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let result = written::<L>("X_ERROR(1) 1\n\
+    M 0 1 2\n\
+    DETECTOR rec[-1]\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-3]", 2048, false, false, SampleFormat::Format01, true, None, &mut rng).0;
+    assert!(result.len() == 2048 * 4);
+    let mut k = 0;
+    while k < 2048 * 4 {
+        assert!(result[k] == b'0');
+        assert!(result[k + 1] == b'1');
+        assert!(result[k + 2] == b'0');
+        assert!(result[k + 3] == b'\n');
+        k += 4;
+    }
+}
+
+fn block_results_single_shot<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let result = written::<L>("REPEAT 10000 {\n\
+    M 0\n\
+    X_ERROR(1) 0\n\
+    M 0\n\
+    R 0\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    DETECTOR rec[-1]\n\
+    }", 1, false, true, SampleFormat::Format01, false, None, &mut rng).0;
+    check_blocks(&result, 1);
+}
+
+fn block_results_triple_shot<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let result = written::<L>("REPEAT 10000 {\n\
+    M 0\n\
+    X_ERROR(1) 0\n\
+    M 0\n\
+    R 0\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    DETECTOR rec[-1]\n\
+    }", 3, false, true, SampleFormat::Format01, false, None, &mut rng).0;
+    check_blocks(&result, 3);
+}
+
+fn stream_results<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let result = written::<L>("REPEAT 10000 {\n\
+    M 0\n\
+    X_ERROR(1) 0\n\
+    M 0\n\
+    R 0\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    DETECTOR rec[-1]\n\
+    }", 1, false, true, SampleFormat::Format01, true, None, &mut rng).0;
+    check_blocks(&result, 1);
+}
+
+fn stream_results_triple_shot<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let result = written::<L>("REPEAT 10000 {\n\
+    M 0\n\
+    X_ERROR(1) 0\n\
+    M 0\n\
+    R 0\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    DETECTOR rec[-1]\n\
+    }", 3, false, true, SampleFormat::Format01, true, None, &mut rng).0;
+    check_blocks(&result, 3);
+}
+
+fn noisy_measurement_x<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let r: SimdBitTable<L> = samples("RX 0\n\
+    MX(0.05) 0\n\
+    MX 0\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 10000);
+    assert_eq!(popcnt(&r, 1), 0);
+    let m1 = popcnt(&r, 0);
+    assert!(m1 > 300);
+    assert!(m1 < 700);
+
+    let r: SimdBitTable<L> = samples("RX 0 1\n\
+    Z_ERROR(1) 0 1\n\
+    MX(0.05) 0 1\n\
+    MX 0 1\n\
+    DETECTOR rec[-4]\n\
+    DETECTOR rec[-3]\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 5000);
+    let m2 = popcnt(&r, 0) + popcnt(&r, 1);
+    assert!(m2 < 10000 - 300);
+    assert!(m2 > 10000 - 700);
+    assert_eq!(popcnt(&r, 2), 5000);
+    assert_eq!(popcnt(&r, 3), 5000);
+}
+
+fn noisy_measure_reset_x<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let r: SimdBitTable<L> = samples("RX 0\n\
+    MRX(0.05) 0\n\
+    MRX 0\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 10000);
+    assert_eq!(popcnt(&r, 1), 0);
+    let m1 = popcnt(&r, 0);
+    assert!(m1 > 300);
+    assert!(m1 < 700);
+
+    let r: SimdBitTable<L> = samples("RX 0 1\n\
+    Z_ERROR(1) 0 1\n\
+    MRX(0.05) 0 1\n\
+    MRX 0 1\n\
+    DETECTOR rec[-4]\n\
+    DETECTOR rec[-3]\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 5000);
+    let m2 = popcnt(&r, 0) + popcnt(&r, 1);
+    assert!(m2 < 10000 - 300);
+    assert!(m2 > 10000 - 700);
+    assert_eq!(popcnt(&r, 2), 0);
+    assert_eq!(popcnt(&r, 3), 0);
+}
+
+fn noisy_measurement_y<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let r: SimdBitTable<L> = samples("RY 0\n\
+    MY(0.05) 0\n\
+    MY 0\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 10000);
+    assert_eq!(popcnt(&r, 1), 0);
+    let m1 = popcnt(&r, 0);
+    assert!(m1 > 300);
+    assert!(m1 < 700);
+
+    let r: SimdBitTable<L> = samples("RY 0 1\n\
+    Z_ERROR(1) 0 1\n\
+    MY(0.05) 0 1\n\
+    MY 0 1\n\
+    DETECTOR rec[-4]\n\
+    DETECTOR rec[-3]\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 5000);
+    let m2 = popcnt(&r, 0) + popcnt(&r, 1);
+    assert!(m2 < 10000 - 300);
+    assert!(m2 > 10000 - 700);
+    assert_eq!(popcnt(&r, 2), 5000);
+    assert_eq!(popcnt(&r, 3), 5000);
+}
+
+fn noisy_measure_reset_y<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let r: SimdBitTable<L> = samples("RY 0\n\
+    MRY(0.05) 0\n\
+    MRY 0\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 10000);
+    assert_eq!(popcnt(&r, 1), 0);
+    let m1 = popcnt(&r, 0);
+    assert!(m1 > 300);
+    assert!(m1 < 700);
+
+    let r: SimdBitTable<L> = samples("RY 0 1\n\
+    Z_ERROR(1) 0 1\n\
+    MRY(0.05) 0 1\n\
+    MRY 0 1\n\
+    DETECTOR rec[-4]\n\
+    DETECTOR rec[-3]\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 5000);
+    let m2 = popcnt(&r, 0) + popcnt(&r, 1);
+    assert!(m2 < 10000 - 300);
+    assert!(m2 > 10000 - 700);
+    assert_eq!(popcnt(&r, 2), 0);
+    assert_eq!(popcnt(&r, 3), 0);
+}
+
+fn noisy_measurement_z<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let r: SimdBitTable<L> = samples("RZ 0\n\
+    MZ(0.05) 0\n\
+    MZ 0\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 10000);
+    assert_eq!(popcnt(&r, 1), 0);
+    let m1 = popcnt(&r, 0);
+    assert!(m1 > 300);
+    assert!(m1 < 700);
+
+    let r: SimdBitTable<L> = samples("RZ 0 1\n\
+    X_ERROR(1) 0 1\n\
+    MZ(0.05) 0 1\n\
+    MZ 0 1\n\
+    DETECTOR rec[-4]\n\
+    DETECTOR rec[-3]\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 5000);
+    let m2 = popcnt(&r, 0) + popcnt(&r, 1);
+    assert!(m2 < 10000 - 300);
+    assert!(m2 > 10000 - 700);
+    assert_eq!(popcnt(&r, 2), 5000);
+    assert_eq!(popcnt(&r, 3), 5000);
+}
+
+fn noisy_measure_reset_z<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let r: SimdBitTable<L> = samples("RZ 0\n\
+    MRZ(0.05) 0\n\
+    MRZ 0\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 10000);
+    assert_eq!(popcnt(&r, 1), 0);
+    let m1 = popcnt(&r, 0);
+    assert!(m1 > 300);
+    assert!(m1 < 700);
+
+    let r: SimdBitTable<L> = samples("RZ 0 1\n\
+    X_ERROR(1) 0 1\n\
+    MRZ(0.05) 0 1\n\
+    MRZ 0 1\n\
+    DETECTOR rec[-4]\n\
+    DETECTOR rec[-3]\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", 5000);
+    let m2 = popcnt(&r, 0) + popcnt(&r, 1);
+    assert!(m2 < 10000 - 300);
+    assert!(m2 > 10000 - 700);
+    assert_eq!(popcnt(&r, 2), 0);
+    assert_eq!(popcnt(&r, 3), 0);
+}
+
+fn obs_data<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let b8 = SampleFormat::FormatB8;
+    let (det, obs) = written::<L>("REPEAT 399 {\n\
+    X_ERROR(1) 0\n\
+    MR 0\n\
+    DETECTOR rec[-1]\n\
+    }\n\
+    REPEAT 600 {\n\
+    MR 0\n\
+    DETECTOR rec[-1]\n\
+    OBSERVABLE_INCLUDE(0) rec[-1]\n\
+    }\n\
+    X_ERROR(1) 0\n\
+    MR 0\n\
+    OBSERVABLE_INCLUDE(0) rec[-1]\n\
+    OBSERVABLE_INCLUDE(1) rec[-1]\n\
+    MR 0\n\
+    OBSERVABLE_INCLUDE(2) rec[-1]", 1001, false, false, b8, false, Some(b8), &mut rng);
+    assert_eq!(det.len(), 125 * 1001);
+    assert_eq!(obs.len(), 1001);
+    for k in 0..det.len() {
+        for b in 0..8 {
+            let det_index = (k % 125) * 8 + b;
+            assert_eq!((det[k] >> b) & 1 != 0, det_index < 399);
+        }
+    }
+    for k in 0..obs.len() {
+        assert_eq!(obs[k], 0x3);
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    t.start_at_width("DetectionSimulator.sample_test_detection_events", 64);
+    sample_test_detection_events::<1>();
+    t.start_at_width("DetectionSimulator.sample_test_detection_events", 128);
+    sample_test_detection_events::<2>();
+    t.start_at_width("DetectionSimulator.sample_test_detection_events", 256);
+    sample_test_detection_events::<4>();
+    t.start_at_width("DetectionSimulator.bad_detector", 64);
+    bad_detector::<1>();
+    t.start_at_width("DetectionSimulator.bad_detector", 128);
+    bad_detector::<2>();
+    t.start_at_width("DetectionSimulator.bad_detector", 256);
+    bad_detector::<4>();
+    t.start_at_width("DetectionSimulator.sample_batch_detection_events_writing_results_to_disk", 64);
+    test_writing_results_to_disk::<1>();
+    t.start_at_width("DetectionSimulator.sample_batch_detection_events_writing_results_to_disk", 128);
+    test_writing_results_to_disk::<2>();
+    t.start_at_width("DetectionSimulator.sample_batch_detection_events_writing_results_to_disk", 256);
+    test_writing_results_to_disk::<4>();
+    t.start_at_width("DetectionSimulator.stream_many_shots", 64);
+    stream_many_shots::<1>();
+    t.start_at_width("DetectionSimulator.stream_many_shots", 128);
+    stream_many_shots::<2>();
+    t.start_at_width("DetectionSimulator.stream_many_shots", 256);
+    stream_many_shots::<4>();
+    t.start_at_width("DetectionSimulator.block_results_single_shot", 64);
+    block_results_single_shot::<1>();
+    t.start_at_width("DetectionSimulator.block_results_single_shot", 128);
+    block_results_single_shot::<2>();
+    t.start_at_width("DetectionSimulator.block_results_single_shot", 256);
+    block_results_single_shot::<4>();
+    t.start_at_width("DetectionSimulator.block_results_triple_shot", 64);
+    block_results_triple_shot::<1>();
+    t.start_at_width("DetectionSimulator.block_results_triple_shot", 128);
+    block_results_triple_shot::<2>();
+    t.start_at_width("DetectionSimulator.block_results_triple_shot", 256);
+    block_results_triple_shot::<4>();
+    t.start_at_width("DetectionSimulator.stream_results", 64);
+    stream_results::<1>();
+    t.start_at_width("DetectionSimulator.stream_results", 128);
+    stream_results::<2>();
+    t.start_at_width("DetectionSimulator.stream_results", 256);
+    stream_results::<4>();
+    t.start_at_width("DetectionSimulator.stream_results_triple_shot", 64);
+    stream_results_triple_shot::<1>();
+    t.start_at_width("DetectionSimulator.stream_results_triple_shot", 128);
+    stream_results_triple_shot::<2>();
+    t.start_at_width("DetectionSimulator.stream_results_triple_shot", 256);
+    stream_results_triple_shot::<4>();
+    t.start_at_width("DetectionSimulator.noisy_measurement_x", 64);
+    noisy_measurement_x::<1>();
+    t.start_at_width("DetectionSimulator.noisy_measurement_x", 128);
+    noisy_measurement_x::<2>();
+    t.start_at_width("DetectionSimulator.noisy_measurement_x", 256);
+    noisy_measurement_x::<4>();
+    t.start_at_width("DetectionSimulator.noisy_measurement_y", 64);
+    noisy_measurement_y::<1>();
+    t.start_at_width("DetectionSimulator.noisy_measurement_y", 128);
+    noisy_measurement_y::<2>();
+    t.start_at_width("DetectionSimulator.noisy_measurement_y", 256);
+    noisy_measurement_y::<4>();
+    t.start_at_width("DetectionSimulator.noisy_measurement_z", 64);
+    noisy_measurement_z::<1>();
+    t.start_at_width("DetectionSimulator.noisy_measurement_z", 128);
+    noisy_measurement_z::<2>();
+    t.start_at_width("DetectionSimulator.noisy_measurement_z", 256);
+    noisy_measurement_z::<4>();
+    t.start_at_width("DetectionSimulator.noisy_measure_reset_x", 64);
+    noisy_measure_reset_x::<1>();
+    t.start_at_width("DetectionSimulator.noisy_measure_reset_x", 128);
+    noisy_measure_reset_x::<2>();
+    t.start_at_width("DetectionSimulator.noisy_measure_reset_x", 256);
+    noisy_measure_reset_x::<4>();
+    t.start_at_width("DetectionSimulator.noisy_measure_reset_y", 64);
+    noisy_measure_reset_y::<1>();
+    t.start_at_width("DetectionSimulator.noisy_measure_reset_y", 128);
+    noisy_measure_reset_y::<2>();
+    t.start_at_width("DetectionSimulator.noisy_measure_reset_y", 256);
+    noisy_measure_reset_y::<4>();
+    t.start_at_width("DetectionSimulator.noisy_measure_reset_z", 64);
+    noisy_measure_reset_z::<1>();
+    t.start_at_width("DetectionSimulator.noisy_measure_reset_z", 128);
+    noisy_measure_reset_z::<2>();
+    t.start_at_width("DetectionSimulator.noisy_measure_reset_z", 256);
+    noisy_measure_reset_z::<4>();
+    t.start_at_width("DetectionSimulator.obs_data", 64);
+    obs_data::<1>();
+    t.start_at_width("DetectionSimulator.obs_data", 128);
+    obs_data::<2>();
+    t.start_at_width("DetectionSimulator.obs_data", 256);
+    obs_data::<4>();
+}

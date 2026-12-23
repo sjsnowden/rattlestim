@@ -1,0 +1,349 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_bits_range_ref.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
+
+use crate::mem::simd_word::{self, SimdWord};
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+pub fn get_u64<const L: usize>(a: &[SimdWord<L>], w: usize) -> u64
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    a[w / L][w % L]
+}
+
+pub fn set_u64<const L: usize>(a: &mut [SimdWord<L>], w: usize, v: u64)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    a[w / L][w % L] = v;
+}
+
+#[inline]
+pub fn get<const L: usize>(a: &[SimdWord<L>], k: usize) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    (a[k / (64 * L)][(k / 64) % L] >> (k & 63)) & 1 != 0
+}
+
+#[inline]
+pub fn set<const L: usize>(a: &mut [SimdWord<L>], k: usize, value: bool)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let lane = &mut a[k / (64 * L)][(k / 64) % L];
+    *lane &= !(1u64 << (k & 63));
+    *lane |= (value as u64) << (k & 63);
+}
+
+#[inline]
+pub fn flip<const L: usize>(a: &mut [SimdWord<L>], k: usize, value: bool)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    a[k / (64 * L)][(k / 64) % L] ^= (value as u64) << (k & 63);
+}
+
+pub fn xor_assign<const L: usize>(a: &mut [SimdWord<L>], b: &[SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for (x, y) in a.iter_mut().zip(b.iter()) {
+        *x = *x ^ *y;
+    }
+}
+
+pub fn or_assign<const L: usize>(a: &mut [SimdWord<L>], b: &[SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for (x, y) in a.iter_mut().zip(b.iter()) {
+        *x = *x | *y;
+    }
+}
+
+pub fn and_assign<const L: usize>(a: &mut [SimdWord<L>], b: &[SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for (x, y) in a.iter_mut().zip(b.iter()) {
+        *x = *x & *y;
+    }
+}
+
+pub fn assign<const L: usize>(a: &mut [SimdWord<L>], b: &[SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    a.copy_from_slice(b);
+}
+
+pub fn add_assign<const L: usize>(a: &mut [SimdWord<L>], b: &[SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut carry = false;
+    for w in 0..a.len() * L {
+        let val_before = get_u64(a, w);
+        let after = val_before.wrapping_add(get_u64(b, w)).wrapping_add(carry as u64);
+        set_u64(a, w, after);
+        carry = after < val_before || (carry && val_before == after);
+    }
+}
+
+pub fn sub_assign<const L: usize>(a: &mut [SimdWord<L>], b: &[SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    invert_bits(a);
+    add_assign(a, b);
+    invert_bits(a);
+}
+
+pub fn shr_assign<const L: usize>(a: &mut [SimdWord<L>], offset: u32)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut offset = offset;
+    let n = a.len() * L;
+    if offset == 0 {
+        return;
+    }
+    while offset >= 64 {
+        let mut incoming = 0u64;
+        let mut w = n;
+        while w > 0 {
+            w -= 1;
+            let cur = get_u64(a, w);
+            set_u64(a, w, incoming);
+            incoming = cur;
+        }
+        offset -= 64;
+    }
+    if offset == 0 {
+        return;
+    }
+    let mut incoming = 0u64;
+    let mut w = n;
+    while w > 0 {
+        w -= 1;
+        let cur = get_u64(a, w);
+        set_u64(a, w, (cur >> offset) | (incoming << (64 - offset)));
+        incoming = cur & ((1u64 << offset) - 1);
+    }
+}
+
+pub fn shl_assign<const L: usize>(a: &mut [SimdWord<L>], offset: u32)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut offset = offset;
+    let n = a.len() * L;
+    if offset == 0 {
+        return;
+    }
+    while offset >= 64 {
+        let mut incoming = 0u64;
+        for w in 0..n {
+            let cur = get_u64(a, w);
+            set_u64(a, w, incoming);
+            incoming = cur;
+        }
+        offset -= 64;
+    }
+    if offset == 0 {
+        return;
+    }
+    let mut incoming = 0u64;
+    for w in 0..n {
+        let cur = get_u64(a, w);
+        set_u64(a, w, (cur << offset) | incoming);
+        incoming = cur >> (64 - offset);
+    }
+}
+
+pub fn swap_with<const L: usize>(a: &mut [SimdWord<L>], b: &mut [SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for (x, y) in a.iter_mut().zip(b.iter_mut()) {
+        let t = *x;
+        *x = *y;
+        *y = t;
+    }
+}
+
+pub fn invert_bits<const L: usize>(a: &mut [SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mask: SimdWord<L> = Simd::splat(u64::MAX);
+    for x in a.iter_mut() {
+        *x = *x ^ mask;
+    }
+}
+
+pub fn clear<const L: usize>(a: &mut [SimdWord<L>])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    a.fill(simd_word::zero());
+}
+
+pub fn equals<const L: usize>(a: &[SimdWord<L>], b: &[SimdWord<L>]) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_array() == y.to_array())
+}
+
+pub fn not_zero<const L: usize>(a: &[SimdWord<L>]) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut acc = simd_word::zero();
+    for x in a.iter() {
+        acc = acc | *x;
+    }
+    simd_word::not_zero(acc)
+}
+
+pub fn to_string<const L: usize>(a: &[SimdWord<L>]) -> String
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut out = String::new();
+    for k in 0..a.len() * 64 * L {
+        out.push(if get(a, k) { '1' } else { '_' });
+    }
+    out
+}
+
+pub fn randomize<const L: usize>(a: &mut [SimdWord<L>], num_bits: usize, rng: &mut Mt19937_64)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let n = num_bits >> 6;
+    for k in 0..n {
+        set_u64(a, k, rng.next_u64());
+    }
+    let leftover = num_bits & 63;
+    if leftover != 0 {
+        let mask = (1u64 << leftover) - 1;
+        let v = (get_u64(a, n) & !mask) | (rng.next_u64() & mask);
+        set_u64(a, n, v);
+    }
+}
+
+pub fn truncated_overwrite_from<const L: usize>(a: &mut [SimdWord<L>], other: &[SimdWord<L>], num_bits: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let n = num_bits >> 6;
+    for k in 0..n {
+        set_u64(a, k, get_u64(other, k));
+    }
+    let leftover = num_bits & 63;
+    if leftover != 0 {
+        let mask = (1u64 << leftover) - 1;
+        let v = (get_u64(a, n) & !mask) | (get_u64(other, n) & mask);
+        set_u64(a, n, v);
+    }
+}
+
+pub fn clear_bits_past<const L: usize>(a: &mut [SimdWord<L>], num_kept_bits: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if num_kept_bits >= a.len() * 64 * L {
+        return;
+    }
+    let mut w = num_kept_bits >> 6;
+    if num_kept_bits & 63 != 0 {
+        let v = get_u64(a, w) & ((1u64 << (num_kept_bits & 63)) - 1);
+        set_u64(a, w, v);
+        w += 1;
+    }
+    while w < a.len() * L {
+        set_u64(a, w, 0);
+        w += 1;
+    }
+}
+
+pub fn popcnt<const L: usize>(a: &[SimdWord<L>]) -> usize
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut result = 0usize;
+    for x in a.iter() {
+        result += simd_word::popcount(*x) as usize;
+    }
+    result
+}
+
+pub fn countr_zero<const L: usize>(a: &[SimdWord<L>]) -> usize
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for k in 0..a.len() * L {
+        let u = get_u64(a, k);
+        if u != 0 {
+            return u.trailing_zeros() as usize + 64 * k;
+        }
+    }
+    usize::MAX
+}
+
+pub fn intersects<const L: usize>(a: &[SimdWord<L>], b: &[SimdWord<L>]) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let n = a.len().min(b.len());
+    let mut v = simd_word::zero();
+    for k in 0..n {
+        v = v | (a[k] & b[k]);
+    }
+    simd_word::not_zero(v)
+}
+
+pub fn is_subset_of_or_equal_to<const L: usize>(a: &[SimdWord<L>], b: &[SimdWord<L>]) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let n = a.len().min(b.len());
+    let mut v = 0u64;
+    for k in 0..n * L {
+        v |= get_u64(a, k) & !get_u64(b, k);
+    }
+    for k in b.len() * L..a.len() * L {
+        v |= get_u64(a, k);
+    }
+    v == 0
+}
+
+pub fn as_u64<const L: usize>(a: &[SimdWord<L>]) -> Option<u64>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for k in 1..a.len() * L {
+        if get_u64(a, k) != 0 {
+            return None;
+        }
+    }
+    if a.is_empty() { Some(0) } else { Some(get_u64(a, 0)) }
+}
+
+pub fn for_each_set_bit<const L: usize, F: FnMut(usize)>(a: &[SimdWord<L>], mut callback: F)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for w in 0..a.len() * L {
+        let mut v = get_u64(a, w);
+        while v != 0 {
+            let q = w * 64 + v.trailing_zeros() as usize;
+            v &= v - 1;
+            callback(q);
+        }
+    }
+}

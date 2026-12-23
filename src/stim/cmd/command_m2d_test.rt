@@ -1,0 +1,119 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_m2d.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `command_m2d.test.cc`. Stim runs its whole command line and reads standard output; here the
+//! command is called with its arguments and its standard input.
+
+use crate::cmd::command_m2d::command_m2d;
+use crate::gates::gates::GateDataMap;
+use crate::util_bot::test_util::{Runner, TempFile};
+
+fn run_command(words: &[&str], input: &str) -> String {
+    let data = GateDataMap::new();
+    let mut args: Vec<String> = Vec::new();
+    for w in words.iter() {
+        args.push(w.to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let stdin = || Ok::<Vec<u8>, String>(input.as_bytes().to_vec());
+    let result = command_m2d::<4, _>(&data, &args, &stdin, &mut |bytes: &[u8]| out.extend_from_slice(bytes));
+    assert!(result.is_ok());
+    String::from_utf8(out).unwrap()
+}
+
+fn m2d() {
+    let circuit = TempFile::new("m2d", "X 0\n\
+    M 0 1\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]\n\
+    OBSERVABLE_INCLUDE(2) rec[-1]".as_bytes());
+    let path = circuit.path.as_str();
+    let input = "00\n01\n10\n11\n";
+    let base = ["m2d", "--in_format=01", "--out_format=dets", "--circuit", path];
+    assert!(run_command(&[base[0], base[1], base[2], base[3], base[4], "--append_observables"], input) == "shot D0\nshot D0 D1 L2\nshot\nshot D1 L2\n");
+    assert!(run_command(&base, input) == "shot D0\nshot D0 D1\nshot\nshot D1\n");
+    assert!(run_command(&[base[0], base[1], base[2], base[3], base[4], "--skip_reference_sample"], input) == "shot\nshot D1\nshot D0\nshot D0 D1\n");
+}
+
+fn m2d_without_feedback() {
+    let circuit = TempFile::new("m2d_feedback", "CX 0 2 1 2\n\
+    M 2\n\
+    CX rec[-1] 2\n\
+    DETECTOR rec[-1]\n\
+    TICK\n\
+    CX 0 2 1 2\n\
+    M 2\n\
+    CX rec[-1] 2\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    TICK\n\
+    CX 0 2 1 2\n\
+    M 2\n\
+    CX rec[-1] 2\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    TICK\n\
+    M 0 1\n\
+    DETECTOR rec[-1] rec[-2] rec[-3]\n\
+    OBSERVABLE_INCLUDE(0) rec[-1]".as_bytes());
+    let path = circuit.path.as_str();
+    let want = "shot\nshot D0 D1\nshot D1 D2\nshot D2 D3\nshot D3\nshot D3 L0\n";
+    assert!(run_command(&["m2d", "--in_format=01", "--append_observables", "--out_format=dets", "--circuit", path], "00000\n10000\n01000\n00100\n00010\n00001\n") == want);
+    assert!(run_command(&["m2d", "--in_format=01", "--append_observables", "--out_format=dets", "--circuit", path, "--ran_without_feedback"], "00000\n11100\n01100\n00100\n00010\n00001\n") == want);
+}
+
+/// The detectors of the two tests below: 1024 zeros and the end of the line.
+fn zeros() -> String {
+    let mut s = "0".repeat(1024);
+    s.push('\n');
+    s
+}
+fn m2d_obs_size_misalign_1_obs() {
+    let circuit = TempFile::new("m2d_obs_size_misalign_1_obs", "M 0\n\
+    REPEAT 1024 {\n\
+    DETECTOR rec[-1]\n\
+    }\n\
+    OBSERVABLE_INCLUDE(0) rec[-1]".as_bytes());
+    let obs = TempFile::new("m2d_obs_size_misalign_1_obs_obs", b"");
+    assert!(run_command(&["m2d", "--in_format=01", "--obs_out", obs.path.as_str(), "--circuit", circuit.path.as_str()], "0\n") == zeros());
+    assert!(obs.read() == b"0\n".to_vec());
+}
+fn m2d_obs_size_misalign_11_obs() {
+    let circuit = TempFile::new("m2d_obs_size_misalign_11_obs", "M 0\n\
+    REPEAT 1024 {\n\
+    DETECTOR rec[-1]\n\
+    }\n\
+    OBSERVABLE_INCLUDE(10) rec[-1]".as_bytes());
+    let obs = TempFile::new("m2d_obs_size_misalign_11_obs_obs", b"");
+    assert!(run_command(&["m2d", "--in_format=01", "--obs_out", obs.path.as_str(), "--circuit", circuit.path.as_str()], "0\n") == zeros());
+    assert!(obs.read() == b"00000000000\n".to_vec());
+}
+fn unphysical_observable_annotations() {
+    let circuit = TempFile::new("unphysical", "QUBIT_COORDS(0, 0) 0\n\
+    QUBIT_COORDS(1, 0) 1\n\
+    QUBIT_COORDS(0, 1) 2\n\
+    QUBIT_COORDS(1, 1) 3\n\
+    OBSERVABLE_INCLUDE(0) X0 X1\n\
+    OBSERVABLE_INCLUDE(1) Z0 Z2\n\
+    MPP X0*X1*X2*X3 Z0*Z1 Z2*Z3\n\
+    DEPOLARIZE1(0.001) 0 1 2 3\n\
+    MPP X0*X1*X2*X3 Z0*Z1 Z2*Z3\n\
+    DETECTOR rec[-1] rec[-4]\n\
+    DETECTOR rec[-2] rec[-5]\n\
+    DETECTOR rec[-3] rec[-6]\n\
+    OBSERVABLE_INCLUDE(0) X0 X1\n\
+    OBSERVABLE_INCLUDE(1) Z0 Z2".as_bytes());
+    let obs = TempFile::new("unphysical_obs", b"");
+    assert!(run_command(&["m2d", "--in_format=01", "--obs_out", obs.path.as_str(), "--circuit", circuit.path.as_str()], "000000\n100100\n000110\n") == "000\n000\n011\n");
+    assert!(obs.read() == b"00\n00\n00\n".to_vec());
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("command_m2d.m2d");
+    m2d();
+    t.start("command_m2d.m2d_without_feedback");
+    m2d_without_feedback();
+    t.start("command_m2d.m2d_obs_size_misalign_1_obs");
+    m2d_obs_size_misalign_1_obs();
+    t.start("command_m2d.m2d_obs_size_misalign_11_obs");
+    m2d_obs_size_misalign_11_obs();
+    t.start("command_m2d.unphysical_observable_annotations");
+    unphysical_observable_annotations();
+}

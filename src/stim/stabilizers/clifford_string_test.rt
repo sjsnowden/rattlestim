@@ -1,0 +1,159 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/clifford_string.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `clifford_string.test.cc`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gate_type::{GateType, GATE_IS_SINGLE_QUBIT_GATE, GATE_IS_UNITARY, NUM_DEFINED_GATES};
+use crate::gates::gates::GateDataMap;
+use crate::stabilizers::clifford_string::CliffordString;
+use crate::stabilizers::tableau::{gate_tableau, Tableau};
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn from_text<const L: usize>(data: &GateDataMap, text: &str) -> CliffordString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    CliffordString::from_circuit(data, &Circuit::from_text(data, text).unwrap()).unwrap()
+}
+
+/// The 24 single qubit Clifford gates.
+fn single_qubit_clifford_rotations(data: &GateDataMap) -> Vec<GateType> {
+    let mut result = Vec::new();
+    for gate in data.items.iter() {
+        if gate.flags & GATE_IS_SINGLE_QUBIT_GATE != 0 && gate.flags & GATE_IS_UNITARY != 0 {
+            result.push(gate.id);
+        }
+    }
+    assert_eq!(result.len(), 24);
+    result
+}
+
+// suite clifford_string
+fn t_set_gate_at_vs_str_vs_gate_at<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let gates: [GateType; 24] = [GateType::I, GateType::X, GateType::Y, GateType::Z, GateType::H, GateType::SQRT_Y_DAG, GateType::H_NXZ, GateType::SQRT_Y, GateType::S, GateType::H_XY, GateType::H_NXY, GateType::S_DAG, GateType::SQRT_X_DAG, GateType::SQRT_X, GateType::H_NYZ, GateType::H_YZ, GateType::C_XYZ, GateType::C_XYNZ, GateType::C_NXYZ, GateType::C_XNYZ, GateType::C_ZYX, GateType::C_ZNYX, GateType::C_NZYX, GateType::C_ZYNX];
+    let mut p = CliffordString::<L>::new(24);
+    for x in 0..24 {
+        p.set_gate_at(&data, x, gates[x]).unwrap();
+    }
+    assert_eq!(p.str(), "_I _X _Y _Z HI HX HY HZ SI SX SY SZ VI VX VY VZ uI uX uY uZ dI dX dY dZ");
+    for x in 0..24 {
+        assert_eq!(p.gate_at(x), gates[x]);
+    }
+}
+
+fn t_multiplication_table_vs_tableau_multiplication<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let gates = single_qubit_clifford_rotations(&data);
+
+    let mut tableaus: Vec<Tableau<L>> = Vec::new();
+    for &g in gates.iter() {
+        tableaus.push(gate_tableau(data.get(g)).unwrap());
+    }
+
+    let mut p1 = CliffordString::<L>::new(24 * 24);
+    let mut p2 = CliffordString::<L>::new(24 * 24);
+    let mut p12 = CliffordString::<L>::new(24 * 24);
+    for k1 in 0..24 {
+        for k2 in 0..24 {
+            let k = k1 * 24 + k2;
+            p1.set_gate_at(&data, k, gates[k1]).unwrap();
+            p2.set_gate_at(&data, k, gates[k2]).unwrap();
+            let t3 = tableaus[k2].then(&tableaus[k1]).str();
+            let mut g3 = GateType::NOT_A_GATE;
+            for j in 0..24 {
+                if tableaus[j].str() == t3 {
+                    g3 = gates[j];
+                }
+            }
+            p12.set_gate_at(&data, k, g3).unwrap();
+        }
+    }
+    assert!(p1.mul(&p2).equals(&p12));
+}
+
+fn t_to_from_circuit<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let circuit = Circuit::from_text(&data, "H 0\nH_XY 1\nH_YZ 2\nH_NXY 3\nH_NXZ 4\nH_NYZ 5\nS_DAG 6\nX 7\nY 8\nZ 9\nC_XYZ 10\nC_ZYX 11\nC_NXYZ 12\nC_XNYZ 13\nC_XYNZ 14\nC_NZYX 15\nC_ZNYX 16\nC_ZYNX 17\nSQRT_X 18\nSQRT_X_DAG 19\nSQRT_Y 20\nSQRT_Y_DAG 21\nS 22\nI 23").unwrap();
+    let s = CliffordString::<L>::from_circuit(&data, &circuit).unwrap();
+    assert!(s.to_circuit(&data).unwrap().equals(&circuit));
+}
+
+fn t_known_identities<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    for (a, b, product) in [("H 0", "H 0", "I 0"), ("S 0", "S 0", "Z 0"), ("S_DAG 0", "H 0", "C_XYZ 0")] {
+        let s1 = from_text::<L>(&data, a);
+        let s2 = from_text::<L>(&data, b);
+        let s3 = from_text::<L>(&data, product);
+        assert!(s2.mul(&s1).equals(&s3));
+    }
+}
+
+fn t_random<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let mut rng = independent_test_rng();
+    let mut c = CliffordString::<L>::random(256, &mut rng);
+    let mut counts = [0u64; NUM_DEFINED_GATES];
+    for _k in 0..256 {
+        for q in 0..256 {
+            counts[c.gate_at(q) as usize] += 1;
+        }
+        c.randomize(&mut rng);
+    }
+    assert_eq!(counts[GateType::NOT_A_GATE as usize], 0);
+    let gates = single_qubit_clifford_rotations(&data);
+    for &g in gates.iter() {
+        assert!((counts[g as usize] as f64) < 256.0 * 256.0 / 24.0 * (1.0 + 0.5));
+        assert!((counts[g as usize] as f64) > 256.0 * 256.0 / 24.0 * (1.0 - 0.5));
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    t.start_at_width("clifford_string.set_gate_at_vs_str_vs_gate_at", 64);
+    t_set_gate_at_vs_str_vs_gate_at::<1>();
+    t.start_at_width("clifford_string.set_gate_at_vs_str_vs_gate_at", 128);
+    t_set_gate_at_vs_str_vs_gate_at::<2>();
+    t.start_at_width("clifford_string.set_gate_at_vs_str_vs_gate_at", 256);
+    t_set_gate_at_vs_str_vs_gate_at::<4>();
+    t.start_at_width("clifford_string.multiplication_table_vs_tableau_multiplication", 64);
+    t_multiplication_table_vs_tableau_multiplication::<1>();
+    t.start_at_width("clifford_string.multiplication_table_vs_tableau_multiplication", 128);
+    t_multiplication_table_vs_tableau_multiplication::<2>();
+    t.start_at_width("clifford_string.multiplication_table_vs_tableau_multiplication", 256);
+    t_multiplication_table_vs_tableau_multiplication::<4>();
+    t.start_at_width("clifford_string.to_from_circuit", 64);
+    t_to_from_circuit::<1>();
+    t.start_at_width("clifford_string.to_from_circuit", 128);
+    t_to_from_circuit::<2>();
+    t.start_at_width("clifford_string.to_from_circuit", 256);
+    t_to_from_circuit::<4>();
+    t.start_at_width("clifford_string.known_identities", 64);
+    t_known_identities::<1>();
+    t.start_at_width("clifford_string.known_identities", 128);
+    t_known_identities::<2>();
+    t.start_at_width("clifford_string.known_identities", 256);
+    t_known_identities::<4>();
+    t.start_at_width("clifford_string.random", 64);
+    t_random::<1>();
+    t.start_at_width("clifford_string.random", 128);
+    t_random::<2>();
+    t.start_at_width("clifford_string.random", 256);
+    t_random::<4>();
+}

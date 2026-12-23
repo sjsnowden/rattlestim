@@ -1,0 +1,445 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/error_matcher.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `error_matcher.{h,cc}`: matches the errors of a circuit's detector error model with the
+//! places in the circuit that make them. The circuit is walked backwards with the error analyzer,
+//! one noise channel case at a time.
+//!
+//! Departures from Stim, where its answer is wrong:
+//! - A noisy MPAD is explained, as a flipped measurement with nothing measured. Stim passes over
+//!   it, and its left-over error is then taken for the next noise channel's.
+//! - A gauge detector's 50/50 mechanism is not recorded. In Stim it is left over in the same way.
+
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::*;
+use crate::dem::dem_instruction::{DemInstruction, DemTarget};
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::gates::gate_type::*;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::error_analyzer::{ErrorAnalyzer, ErrorAnalyzerOptions};
+use crate::simulators::matched_error::*;
+
+pub struct ErrorMatcher<'d> {
+    data: &'d GateDataMap,
+    error_analyzer: ErrorAnalyzer,
+    /// Where the walk is.
+    cur_loc: CircuitErrorLocation,
+    output_map: BTreeMap<Vec<DemTarget>, Vec<CircuitErrorLocation>>,
+    allow_adding_new_dem_errors_to_output_map: bool,
+    reduce_to_one_representative_error: bool,
+    dem_coords_map: BTreeMap<u64, Vec<f64>>,
+    qubit_coords_map: BTreeMap<u64, Vec<f64>>,
+    cur_coord_offset: Vec<f64>,
+}
+
+/// Sorts, and drops the targets that occur an even number of times.
+fn xor_sorted(mut targets: Vec<DemTarget>) -> Vec<DemTarget> {
+    targets.sort();
+    let mut out: Vec<DemTarget> = Vec::new();
+    for t in targets {
+        if out.last() == Some(&t) {
+            out.pop();
+        } else {
+            out.push(t);
+        }
+    }
+    out
+}
+
+impl<'d> ErrorMatcher<'d> {
+    /// `explain_errors_from_circuit`. With a filter, only its errors are explained. With
+    /// `reduce_to_one_representative_error`, each gets its simplest location only.
+    pub fn explain_errors_from_circuit(
+        data: &'d GateDataMap,
+        circuit: &Circuit,
+        filter: Option<&DetectorErrorModel>,
+        reduce_to_one_representative_error: bool,
+    ) -> Result<Vec<ExplainedError>, String> {
+        let mut finder = ErrorMatcher::new(data, circuit, filter, reduce_to_one_representative_error);
+        finder.rev_process_circuit(1, circuit)?;
+        let mut result: Vec<ExplainedError> = Vec::new();
+        for (targets, locations) in std::mem::take(&mut finder.output_map) {
+            let mut e = ExplainedError { dem_error_terms: Vec::new(), circuit_error_locations: locations };
+            e.fill_in_dem_targets(&targets, &finder.dem_coords_map);
+            result.push(e);
+        }
+        Ok(result)
+    }
+
+    fn new(
+        data: &'d GateDataMap,
+        circuit: &Circuit,
+        filter: Option<&DetectorErrorModel>,
+        reduce_to_one_representative_error: bool,
+    ) -> ErrorMatcher<'d> {
+        let stats = circuit.compute_stats(data);
+        let mut options = ErrorAnalyzerOptions::default();
+        options.allow_gauge_detectors = true;
+        options.approximate_disjoint_errors_threshold = 1.0;
+        let mut error_analyzer = ErrorAnalyzer::new(
+            stats.num_measurements,
+            stats.num_detectors,
+            circuit.count_qubits(),
+            stats.num_ticks,
+            options,
+        );
+        error_analyzer.skip_gauge_errors = true;
+        let mut output_map: BTreeMap<Vec<DemTarget>, Vec<CircuitErrorLocation>> = BTreeMap::new();
+        if let Some(dem) = filter {
+            dem.iter_flatten_error_instructions(&mut |instruction: DemInstruction<'_>| {
+                let mut targets: Vec<DemTarget> = Vec::new();
+                for &t in instruction.target_data.iter() {
+                    if !t.is_separator() {
+                        targets.push(t);
+                    }
+                }
+                output_map.insert(xor_sorted(targets), Vec::new());
+            });
+        }
+        ErrorMatcher {
+            data,
+            error_analyzer,
+            cur_loc: CircuitErrorLocation {
+                noise_tag: String::new(),
+                tick_offset: 0,
+                flipped_pauli_product: Vec::new(),
+                flipped_measurement: FlippedMeasurement::none(),
+                instruction_targets: CircuitTargetsInsideInstruction {
+                    gate_type: GateType::NOT_A_GATE,
+                    gate_name: "",
+                    gate_tag: String::new(),
+                    args: Vec::new(),
+                    target_range_start: 0,
+                    target_range_end: 0,
+                    targets_in_range: Vec::new(),
+                },
+                stack_frames: Vec::new(),
+            },
+            output_map,
+            allow_adding_new_dem_errors_to_output_map: filter.is_none(),
+            reduce_to_one_representative_error,
+            dem_coords_map: BTreeMap::new(),
+            qubit_coords_map: circuit.get_final_qubit_coords(),
+            cur_coord_offset: circuit.final_coord_shift(),
+        }
+    }
+
+    /// Records the current location as one that flips `targets`. `op` is the whole instruction.
+    fn add_dem_error(&mut self, targets: Vec<DemTarget>, tag: &str, op: &CircuitInstruction<'_>) {
+        if targets.is_empty() {
+            return;
+        }
+        if !self.allow_adding_new_dem_errors_to_output_map && !self.output_map.contains_key(&targets) {
+            return;
+        }
+        let mut new_loc = self.cur_loc.clone();
+        new_loc.noise_tag = tag.to_string();
+        new_loc.instruction_targets.fill_args_and_targets_in_range(op, &self.qubit_coords_map);
+        let reduce = self.reduce_to_one_representative_error;
+        let out = self.output_map.entry(targets).or_insert_with(Vec::new);
+        if out.is_empty() || !reduce {
+            out.push(new_loc);
+        } else if new_loc.is_simpler_than(&out[0]) {
+            out[0] = new_loc;
+        }
+    }
+
+    fn forget(&mut self) {
+        self.error_analyzer.error_class_probabilities.clear();
+        self.error_analyzer.flushed_reversed_model = DetectorErrorModel::new();
+    }
+
+    /// An instruction that makes no error to be explained.
+    fn pass(&mut self, op: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.error_analyzer.undo_gate(op)?;
+        self.forget();
+        Ok(())
+    }
+
+    /// One case of an error: `effect` is undone, and what it recorded is the error's symptoms.
+    fn err_atom(&mut self, effect: &CircuitInstruction<'_>, op: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.error_analyzer.undo_gate(effect)?;
+        let first = self.error_analyzer.error_class_probabilities.keys().next().cloned();
+        if let Some((targets, tag)) = first {
+            self.add_dem_error(targets, &tag, op);
+            self.forget();
+        }
+        Ok(())
+    }
+
+    fn resolve_paulis(&self, targets: &[GateTarget], target_flags: u32) -> Vec<GateTargetWithCoords> {
+        let mut out: Vec<GateTargetWithCoords> = Vec::new();
+        for &t in targets.iter() {
+            if t.is_combiner() {
+                continue;
+            }
+            let coords = match self.qubit_coords_map.get(&(t.qubit_value() as u64)) {
+                Some(c) => c.clone(),
+                None => Vec::new(),
+            };
+            out.push(GateTargetWithCoords { gate_target: GateTarget { data: t.data | target_flags }, coords });
+        }
+        out
+    }
+
+    fn set_range(&mut self, start: usize, end: usize) {
+        self.cur_loc.instruction_targets.target_range_start = start;
+        self.cur_loc.instruction_targets.target_range_end = end;
+    }
+
+    fn err_xyz(
+        &mut self,
+        gate_type: GateType,
+        p: f64,
+        target_flags: u32,
+        op: &CircuitInstruction<'_>,
+    ) -> Result<(), String> {
+        if p == 0.0 {
+            return Ok(());
+        }
+        let args = [p];
+        let mut k = op.targets.len();
+        while k > 0 {
+            k -= 1;
+            self.set_range(k, k + 1);
+            self.cur_loc.flipped_pauli_product = self.resolve_paulis(&op.targets[k..k + 1], target_flags);
+            let effect = CircuitInstruction { gate_type, args: &args, targets: &op.targets[k..k + 1], tag: op.tag };
+            self.err_atom(&effect, op)?;
+            self.cur_loc.flipped_pauli_product.clear();
+        }
+        Ok(())
+    }
+
+    fn err_pauli_channel_1(&mut self, p: [f64; 3], op: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.err_xyz(GateType::X_ERROR, p[0], TARGET_PAULI_X_BIT, op)?;
+        self.err_xyz(GateType::Y_ERROR, p[1], TARGET_PAULI_X_BIT | TARGET_PAULI_Z_BIT, op)?;
+        self.err_xyz(GateType::Z_ERROR, p[2], TARGET_PAULI_Z_BIT, op)
+    }
+
+    fn err_heralded_pauli_channel_1(&mut self, p: [f64; 4], op: &CircuitInstruction<'_>) -> Result<(), String> {
+        let mut k = op.targets.len();
+        while k > 0 {
+            k -= 1;
+            let q = op.targets[k].qubit_value() as usize;
+            self.set_range(k, k + 1);
+            let measurement = self.error_analyzer.tracker.num_measurements_in_past - 1;
+            self.cur_loc.flipped_measurement.measurement_record_index = measurement;
+            let herald: Vec<DemTarget> = match self.error_analyzer.tracker.rec_bits.get(&measurement) {
+                Some(v) => v.sorted_items.to_vec(),
+                None => Vec::new(),
+            };
+            let x_symptoms: Vec<DemTarget> = self.error_analyzer.tracker.zs[q].sorted_items.to_vec();
+            let z_symptoms: Vec<DemTarget> = self.error_analyzer.tracker.xs[q].sorted_items.to_vec();
+            if p[0] != 0.0 {
+                self.add_dem_error(herald.clone(), op.tag, op);
+            }
+            if p[1] != 0.0 {
+                let mut s = herald.clone();
+                s.extend_from_slice(&x_symptoms);
+                self.cur_loc.flipped_pauli_product = self.resolve_paulis(&op.targets[k..k + 1], TARGET_PAULI_X_BIT);
+                self.add_dem_error(xor_sorted(s), op.tag, op);
+                self.cur_loc.flipped_pauli_product.clear();
+            }
+            if p[2] != 0.0 {
+                let mut s = herald.clone();
+                s.extend_from_slice(&x_symptoms);
+                s.extend_from_slice(&z_symptoms);
+                let flags = TARGET_PAULI_X_BIT | TARGET_PAULI_Z_BIT;
+                self.cur_loc.flipped_pauli_product = self.resolve_paulis(&op.targets[k..k + 1], flags);
+                self.add_dem_error(xor_sorted(s), op.tag, op);
+                self.cur_loc.flipped_pauli_product.clear();
+            }
+            if p[3] != 0.0 {
+                let mut s = herald.clone();
+                s.extend_from_slice(&z_symptoms);
+                self.cur_loc.flipped_pauli_product = self.resolve_paulis(&op.targets[k..k + 1], TARGET_PAULI_Z_BIT);
+                self.add_dem_error(xor_sorted(s), op.tag, op);
+                self.cur_loc.flipped_pauli_product.clear();
+            }
+            self.cur_loc.flipped_measurement.measurement_record_index = u64::MAX;
+            let one = CircuitInstruction {
+                gate_type: op.gate_type,
+                args: op.args,
+                targets: &op.targets[k..k + 1],
+                tag: op.tag,
+            };
+            self.error_analyzer.tracker.undo_gate(&one)?;
+            self.forget();
+        }
+        Ok(())
+    }
+
+    fn err_pauli_channel_2(&mut self, a: &[f64], op: &CircuitInstruction<'_>) -> Result<(), String> {
+        let t = op.targets;
+        let mut k = 0;
+        while k < t.len() {
+            self.set_range(k, k + 2);
+            for p0 in 0u32..4 {
+                let first_p1: u32 = if p0 == 0 { 1 } else { 0 };
+                for p1 in first_p1..4 {
+                    let p = a[(p0 * 4 + p1 - 1) as usize];
+                    if p == 0.0 {
+                        continue;
+                    }
+                    let z0 = p0 & 2 != 0;
+                    let x0 = (p0 & 1 != 0) != z0;
+                    let z1 = p1 & 2 != 0;
+                    let x1 = (p1 & 1 != 0) != z1;
+                    let m0 = (if x0 { TARGET_PAULI_X_BIT } else { 0 }) | (if z0 { TARGET_PAULI_Z_BIT } else { 0 });
+                    let m1 = (if x1 { TARGET_PAULI_X_BIT } else { 0 }) | (if z1 { TARGET_PAULI_Z_BIT } else { 0 });
+                    let pair = [GateTarget { data: t[k].data | m0 }, GateTarget { data: t[k + 1].data | m1 }];
+                    // The term is handled as a CORRELATED_ERROR of its own.
+                    let targets: &[GateTarget] =
+                        if p0 == 0 { &pair[1..2] } else if p1 == 0 { &pair[0..1] } else { &pair };
+                    self.cur_loc.flipped_pauli_product = self.resolve_paulis(targets, 0);
+                    let args = [p];
+                    let effect = CircuitInstruction { gate_type: GateType::E, args: &args, targets, tag: op.tag };
+                    self.err_atom(&effect, op)?;
+                    self.cur_loc.flipped_pauli_product.clear();
+                }
+            }
+            k += 2;
+        }
+        Ok(())
+    }
+
+    fn err_m(&mut self, obs_mask: u32, op: &CircuitInstruction<'_>) -> Result<(), String> {
+        let t = op.targets;
+        let pairs = self.data.get(op.gate_type).flags & GATE_TARGETS_PAIRS != 0;
+        let mut end = t.len();
+        while end > 0 {
+            let mut start = end - 1;
+            while start > 0 && t[start - 1].is_combiner() {
+                start -= if start < 2 { start } else { 2 };
+            }
+            if pairs {
+                start -= 1;
+            }
+            let slice = &t[start..end];
+            self.set_range(start, end);
+            self.cur_loc.flipped_measurement.measurement_record_index =
+                self.error_analyzer.tracker.num_measurements_in_past - 1;
+            // The pad of an MPAD measures nothing.
+            if op.gate_type != GateType::MPAD {
+                self.cur_loc.flipped_measurement.measured_observable = self.resolve_paulis(slice, obs_mask);
+            }
+            let effect = CircuitInstruction { gate_type: op.gate_type, args: op.args, targets: slice, tag: op.tag };
+            self.err_atom(&effect, op)?;
+            self.cur_loc.flipped_measurement = FlippedMeasurement::none();
+            end = start;
+        }
+        Ok(())
+    }
+
+    fn rev_process_instruction(&mut self, op: &CircuitInstruction<'_>) -> Result<(), String> {
+        let gate = self.data.get(op.gate_type);
+        self.cur_loc.instruction_targets.gate_type = op.gate_type;
+        self.cur_loc.instruction_targets.gate_name = gate.name;
+        self.cur_loc.instruction_targets.gate_tag = op.tag.to_string();
+        self.cur_loc.tick_offset = self.error_analyzer.num_ticks_in_past;
+
+        if op.gate_type == GateType::DETECTOR {
+            self.pass(op)?;
+            if !op.args.is_empty() {
+                let id = self.error_analyzer.tracker.num_detectors_in_past;
+                if !self.dem_coords_map.contains_key(&id) {
+                    let mut coords: Vec<f64> = Vec::new();
+                    for (k, &a) in op.args.iter().enumerate() {
+                        let mut d = a;
+                        if k < self.cur_coord_offset.len() {
+                            d += self.cur_coord_offset[k];
+                        }
+                        coords.push(d);
+                    }
+                    self.dem_coords_map.insert(id, coords);
+                }
+            }
+            return Ok(());
+        }
+        if op.gate_type == GateType::SHIFT_COORDS {
+            self.pass(op)?;
+            for (k, &a) in op.args.iter().enumerate() {
+                self.cur_coord_offset[k] -= a;
+            }
+            return Ok(());
+        }
+        if gate.flags & (GATE_IS_NOISY | GATE_PRODUCES_RESULTS) == 0 {
+            return self.pass(op);
+        }
+        let x = TARGET_PAULI_X_BIT;
+        let z = TARGET_PAULI_Z_BIT;
+        match op.gate_type {
+            GateType::MPAD => {
+                if op.args.is_empty() || op.args[0] == 0.0 {
+                    self.pass(op)
+                } else {
+                    self.err_m(0, op)
+                }
+            }
+            GateType::E | GateType::ELSE_CORRELATED_ERROR => {
+                self.set_range(0, op.targets.len());
+                self.cur_loc.flipped_pauli_product = self.resolve_paulis(op.targets, 0);
+                let effect =
+                    CircuitInstruction { gate_type: GateType::E, args: op.args, targets: op.targets, tag: op.tag };
+                self.err_atom(&effect, op)?;
+                self.cur_loc.flipped_pauli_product.clear();
+                Ok(())
+            }
+            GateType::I_ERROR | GateType::II_ERROR => Ok(()),
+            GateType::X_ERROR => self.err_xyz(op.gate_type, op.args[0], x, op),
+            GateType::Y_ERROR => self.err_xyz(op.gate_type, op.args[0], x | z, op),
+            GateType::Z_ERROR => self.err_xyz(op.gate_type, op.args[0], z, op),
+            GateType::PAULI_CHANNEL_1 => self.err_pauli_channel_1([op.args[0], op.args[1], op.args[2]], op),
+            GateType::HERALDED_PAULI_CHANNEL_1 => {
+                self.err_heralded_pauli_channel_1([op.args[0], op.args[1], op.args[2], op.args[3]], op)
+            }
+            // Stim narrows these probabilities to `float`.
+            GateType::HERALDED_ERASE => {
+                let p = (op.args[0] / 4.0) as f32 as f64;
+                self.err_heralded_pauli_channel_1([p; 4], op)
+            }
+            GateType::DEPOLARIZE1 => self.err_pauli_channel_1([op.args[0] as f32 as f64; 3], op),
+            GateType::PAULI_CHANNEL_2 => self.err_pauli_channel_2(op.args, op),
+            GateType::DEPOLARIZE2 => {
+                let spread = [op.args[0] as f32 as f64; 15];
+                self.err_pauli_channel_2(&spread, op)
+            }
+            GateType::MPP => self.err_m(0, op),
+            GateType::MX | GateType::MRX | GateType::MXX => self.err_m(x, op),
+            GateType::MY | GateType::MRY | GateType::MYY => self.err_m(x | z, op),
+            GateType::M | GateType::MR | GateType::MZZ => self.err_m(z, op),
+            _ => Err(format!("Not implemented in ErrorMatcher::rev_process_instruction: {}", gate.name)),
+        }
+    }
+
+    fn rev_process_circuit(&mut self, reps: u64, block: &Circuit) -> Result<(), String> {
+        self.cur_loc.stack_frames.push(CircuitErrorLocationStackFrame::default());
+        let depth = self.cur_loc.stack_frames.len() - 1;
+        self.cur_loc.flipped_measurement.measurement_record_index = u64::MAX;
+        let mut rep = reps;
+        while rep > 0 {
+            rep -= 1;
+            self.cur_loc.stack_frames[depth].iteration_index = rep;
+            let mut k = block.operations.len();
+            while k > 0 {
+                k -= 1;
+                self.cur_loc.stack_frames[depth].instruction_offset = k as u64;
+                let op = &block.operations[k];
+                if op.gate_type == GateType::REPEAT {
+                    let count = op.view().repeat_block_rep_count();
+                    self.cur_loc.stack_frames[depth].instruction_repetitions_arg = count;
+                    self.rev_process_circuit(count, op.view().repeat_block_body(block))?;
+                    self.cur_loc.stack_frames[depth].instruction_repetitions_arg = 0;
+                } else {
+                    self.rev_process_instruction(&op.view())?;
+                }
+            }
+        }
+        self.cur_loc.stack_frames.pop();
+        Ok(())
+    }
+}

@@ -1,0 +1,258 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/stabilizers_to_tableau.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `stabilizers_to_tableau.{h,inl}`: a tableau whose Z outputs are the given stabilizers.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::Tableau;
+use crate::util_top::circuit_inverse_unitary::circuit_inverse_unitary;
+use crate::util_top::circuit_vs_tableau::circuit_to_tableau;
+
+fn append_gate(data: &GateDataMap, circuit: &mut Circuit, gate: GateType, qubits: &[usize]) -> Result<(), String> {
+    let targets: Vec<GateTarget> = qubits.iter().map(|q| GateTarget::qubit(*q as u32, false)).collect();
+    circuit.safe_append(data, CircuitInstruction::new(gate, &[], &targets, ""))
+}
+
+fn fail_due_to_anticommutation<const L: usize>(stabilizers: &[PauliString<L>]) -> String
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for k1 in 0..stabilizers.len() {
+        for k2 in k1 + 1..stabilizers.len() {
+            if !stabilizers[k1].view().commutes(stabilizers[k2].view()) {
+                return format!(
+                    "Some of the given stabilizers anticommute.\nFor example:\n    stabilizers[{k1}] = {}\n\
+                     anticommutes with\n    stabilizers[{k2}] = {}",
+                    stabilizers[k1].str(),
+                    stabilizers[k2].str()
+                );
+            }
+        }
+    }
+    "The given stabilizers commute but the solver failed in a way that suggests they anticommute. Please report \
+     this as a bug."
+        .to_string()
+}
+
+/// The stabilizers whose product the stabilizer at `index` is, one to a line.
+fn redundant_z_product_parts<const L: usize>(
+    data: &GateDataMap,
+    stabilizers: &[PauliString<L>],
+    num_qubits: usize,
+    elimination: &Circuit,
+    index: usize,
+) -> Result<String, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut target = stabilizers[index].clone();
+    target.ensure_num_qubits(num_qubits, 1.0);
+    let mut result: Result<(), String> = Ok(());
+    elimination.for_each_operation(&mut |op| {
+        if result.is_ok() {
+            result = target.ref_mut().do_instruction(data, &op);
+        }
+    });
+    result?;
+    let mut circuit = elimination.clone();
+    if num_qubits > 0 {
+        append_gate(data, &mut circuit, GateType::X, &[num_qubits - 1])?;
+        append_gate(data, &mut circuit, GateType::X, &[num_qubits - 1])?;
+    }
+    let inverse: Tableau<L> = circuit_to_tableau(data, &circuit, false, false, false, true)?;
+    let mut out = String::new();
+    target.view().for_each_active_pauli(&mut |q: usize| {
+        out.push_str("\n    ");
+        let product_part = inverse.zs.row(q).to_owned_string();
+        for k in 0..stabilizers.len() {
+            let mut s = stabilizers[k].clone();
+            s.ensure_num_qubits(num_qubits, 1.0);
+            if s.equals(&product_part) {
+                out.push_str(&format!("stabilizers[{k}] = {}", stabilizers[k].str()));
+                return;
+            }
+        }
+        out.push_str(&product_part.str());
+    });
+    Ok(out)
+}
+
+/// Computes destabilizers for the stabilizers, and packages them into a tableau.
+///
+/// With `invert`, the inverse of the tableau is returned instead of the tableau with the stabilizers as its Z
+/// outputs.
+pub fn stabilizers_to_tableau<const L: usize>(
+    data: &GateDataMap,
+    stabilizers: &[PauliString<L>],
+    allow_redundant: bool,
+    allow_underconstrained: bool,
+    invert: bool,
+) -> Result<Tableau<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut num_qubits = 0;
+    for e in stabilizers.iter() {
+        num_qubits = num_qubits.max(e.num_qubits);
+    }
+    // Transposed: a row is a qubit, and its bit k is that of stabilizer k.
+    let mut buf_xs: SimdBitTable<L> = SimdBitTable::new(num_qubits, stabilizers.len());
+    let mut buf_zs: SimdBitTable<L> = SimdBitTable::new(num_qubits, stabilizers.len());
+    let mut buf_signs: SimdBits<L> = SimdBits::new(stabilizers.len());
+    for k in 0..stabilizers.len() {
+        for q in 0..stabilizers[k].num_qubits {
+            buf_xs.set(q, k, stabilizers[k].xs.get(q));
+            buf_zs.set(q, k, stabilizers[k].zs.get(q));
+        }
+        buf_signs.set(k, stabilizers[k].sign);
+    }
+    let mut elimination = Circuit::new();
+
+    let mut used = 0;
+    for k in 0..stabilizers.len() {
+        // Find a non-identity term in the Pauli string past the region used by other stabilizers.
+        for q in 0..used {
+            if buf_xs.get(q, k) {
+                return Err(fail_due_to_anticommutation(stabilizers));
+            }
+        }
+        let mut pivot = used;
+        while pivot < num_qubits {
+            if buf_xs.get(pivot, k) || buf_zs.get(pivot, k) {
+                break;
+            }
+            pivot += 1;
+        }
+        // Check for incompatible / redundant stabilizers.
+        if pivot == num_qubits {
+            if buf_signs.get(k) {
+                return Err(format!(
+                    "Some of the given stabilizers contradict each other.\nFor example:\n    stabilizers[{k}] = {}\n\
+                     is the negation of the product of the following stabilizers: {{{}\n}}",
+                    stabilizers[k].str(),
+                    redundant_z_product_parts(data, stabilizers, num_qubits, &elimination, k)?
+                ));
+            }
+            if !allow_redundant {
+                return Err(format!(
+                    "Some of the given stabilizers are redundant.\nTo allow redundant stabilizers, pass the argument \
+                     allow_redundant=True.\n\nFor example:\n    stabilizers[{k}] = {}\n\
+                     is the product of the following stabilizers: {{{}\n}}",
+                    stabilizers[k].str(),
+                    redundant_z_product_parts(data, stabilizers, num_qubits, &elimination, k)?
+                ));
+            }
+            continue;
+        }
+
+        // Change pivot basis to the Z axis.
+        if buf_xs.get(pivot, k) {
+            let y = buf_zs.get(pivot, k);
+            append_gate(data, &mut elimination, if y { GateType::H_YZ } else { GateType::H }, &[pivot])?;
+            let xs1 = buf_xs.row_mut(pivot);
+            let zs1 = buf_zs.row_mut(pivot);
+            for w in 0..buf_signs.words.len() {
+                if y {
+                    xs1[w] ^= zs1[w];
+                    buf_signs.words[w] ^= !zs1[w] & xs1[w];
+                } else {
+                    let t = xs1[w];
+                    xs1[w] = zs1[w];
+                    zs1[w] = t;
+                    buf_signs.words[w] ^= xs1[w] & zs1[w];
+                }
+            }
+        }
+
+        // Cancel other terms in Pauli string.
+        for q in 0..num_qubits {
+            let p = buf_xs.get(q, k) as u8 + 2 * buf_zs.get(q, k) as u8;
+            if p != 0 && q != pivot {
+                let g = if p == 1 {
+                    GateType::XCX
+                } else if p == 2 {
+                    GateType::XCZ
+                } else {
+                    GateType::XCY
+                };
+                append_gate(data, &mut elimination, g, &[pivot, q])?;
+                let (xs1, xs2) = buf_xs.two_rows_mut(pivot, q);
+                let (zs1, zs2) = buf_zs.two_rows_mut(pivot, q);
+                for w in 0..buf_signs.words.len() {
+                    let mut x1 = xs1[w];
+                    let mut x2 = xs2[w];
+                    let z1 = zs1[w];
+                    let mut z2 = zs2[w];
+                    let mut s = buf_signs.words[w];
+                    match g {
+                        GateType::XCX => {
+                            s ^= (x1 ^ x2) & z1 & z2;
+                            x1 ^= z2;
+                            x2 ^= z1;
+                        }
+                        GateType::XCY => {
+                            x1 ^= x2 ^ z2;
+                            x2 ^= z1;
+                            z2 ^= z1;
+                            s ^= (!x1 & z1) & (!x2 & z2);
+                            s ^= x1 & z1 & (!z2 & x2);
+                        }
+                        _ => {
+                            z2 ^= z1;
+                            x1 ^= x2;
+                            s ^= !(z2 ^ x1) & (z1 & x2);
+                        }
+                    }
+                    xs1[w] = x1;
+                    xs2[w] = x2;
+                    zs2[w] = z2;
+                    buf_signs.words[w] = s;
+                }
+            }
+        }
+
+        // Move pivot to diagonal.
+        if pivot != used {
+            append_gate(data, &mut elimination, GateType::SWAP, &[pivot, used])?;
+            let (a, b) = buf_xs.two_rows_mut(pivot, used);
+            bits::swap_with(a, b);
+            let (a, b) = buf_zs.two_rows_mut(pivot, used);
+            bits::swap_with(a, b);
+        }
+
+        // Fix sign.
+        if buf_signs.get(k) {
+            append_gate(data, &mut elimination, GateType::X, &[used])?;
+            buf_signs.xor_assign(buf_zs.row(used));
+        }
+
+        used += 1;
+    }
+
+    if used < num_qubits && !allow_underconstrained {
+        return Err("There weren't enough stabilizers to uniquely specify the state. To allow underspecifying the \
+                    state, pass the argument allow_underconstrained=True."
+            .to_string());
+    }
+
+    if num_qubits > 0 {
+        // Force size of resulting tableau to be correct.
+        append_gate(data, &mut elimination, GateType::X, &[num_qubits - 1])?;
+        append_gate(data, &mut elimination, GateType::X, &[num_qubits - 1])?;
+    }
+
+    if invert {
+        let reversed = circuit_inverse_unitary(data, &elimination)?;
+        return circuit_to_tableau(data, &reversed, false, false, false, true);
+    }
+    circuit_to_tableau(data, &elimination, false, false, false, true)
+}

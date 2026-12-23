@@ -1,0 +1,520 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/error_analyzer.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! The tests of Stim's `error_analyzer.test.cc` under Stim's names. Most have their literal cases in
+//! `error_analyzer_test.rt` (generated) and `error_analyzer_split_test.rt`, which are run here as parts of the test
+//! they come from; the cases that build their circuit or model in code, and the tests of error messages, are here.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::{CircuitInstruction, CircuitStats};
+use crate::circuit::circuit_test::generate_test_circuit_with_all_operations;
+use crate::circuit::gate_target::GateTarget;
+use crate::dem::dem_instruction::DemTarget;
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::error_analyzer::{ErrorAnalyzer, ErrorAnalyzerOptions};
+use crate::simulators::error_analyzer_split_test;
+use crate::simulators::error_analyzer_test;
+use crate::simulators::frame_simulator::FrameSimulator;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+use crate::util_top::circuit_to_dem::{circuit_to_dem, DemOptions};
+
+/// Runs cases that print their own names, which are not Stim's, without counting them.
+fn parts(cases: &[fn(&mut Runner)]) {
+    let mut own = Runner::new();
+    for case in cases {
+        case(&mut own);
+    }
+}
+
+fn circuit(data: &GateDataMap, text: &str) -> Circuit {
+    Circuit::from_text(data, text).unwrap()
+}
+
+fn model(text: &str) -> DetectorErrorModel {
+    DetectorErrorModel::from_text(text).unwrap()
+}
+
+/// `ErrorAnalyzer::circuit_to_detector_error_model` with Stim's arguments in Stim's order.
+fn analyse(
+    data: &GateDataMap,
+    c: &Circuit,
+    decompose: bool,
+    fold: bool,
+    gauge: bool,
+    threshold: f64,
+    ignore: bool,
+    block: bool,
+) -> Result<DetectorErrorModel, String> {
+    let options = ErrorAnalyzerOptions {
+        decompose_errors: decompose,
+        fold_loops: fold,
+        allow_gauge_detectors: gauge,
+        approximate_disjoint_errors_threshold: threshold,
+        ignore_decomposition_failures: ignore,
+        block_decomposition_from_introducing_remnant_edges: block,
+        ..ErrorAnalyzerOptions::default()
+    };
+    ErrorAnalyzer::circuit_to_detector_error_model(data, c, options)
+}
+
+fn equal(got: Result<DetectorErrorModel, String>, want: &str) {
+    assert_eq!(got.unwrap().text(), model(want).text());
+}
+
+fn close(got: Result<DetectorErrorModel, String>, want: &str, atol: f64) {
+    let got = got.unwrap();
+    assert!(got.approx_equals(&model(want), atol), "{}", got.text());
+}
+
+fn options(threshold: f64) -> DemOptions {
+    let mut o = DemOptions::default_options();
+    o.approximate_disjoint_errors_threshold = threshold;
+    o
+}
+
+fn unitary_gates_match_frame_simulator<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let stats = CircuitStats { num_qubits: 16, num_measurements: 100, ..CircuitStats::default() };
+    let mut f: FrameSimulator<L> = FrameSimulator::new(data, stats, 16, independent_test_rng());
+    f.x_table.clear();
+    f.z_table.clear();
+    let mut e = ErrorAnalyzer::new(100, 1, 16, 100, ErrorAnalyzerOptions {
+        block_decomposition_from_introducing_remnant_edges: true,
+        ..ErrorAnalyzerOptions::default()
+    });
+    for q in 0..16 {
+        for bit in 0..2usize {
+            if q & (1 << bit) != 0 {
+                e.tracker.xs[q].xor_item(DemTarget::relative_detector_id(bit as u64));
+                f.x_table.set(q, bit, true);
+            }
+            if q & (4 << bit) != 0 {
+                e.tracker.zs[q].xor_item(DemTarget::relative_detector_id(bit as u64));
+                f.z_table.set(q, bit, true);
+            }
+        }
+    }
+    let targets: Vec<GateTarget> = (0..16).map(|k| GateTarget { data: k }).collect();
+    let mut checked = 0;
+    for gate in data.items.iter() {
+        if !gate.has_known_unitary_matrix() {
+            continue;
+        }
+        checked += 1;
+        e.undo_gate(&CircuitInstruction::new(gate.id, &[], &targets, "")).unwrap();
+        f.do_gate(CircuitInstruction::new(data.inverse(gate).unwrap().id, &[], &targets, ""));
+        for q in 0..16 {
+            let mut xs = [false; 2];
+            let mut zs = [false; 2];
+            for x in e.tracker.xs[q].range() {
+                assert!(x.data < 2, "{}", gate.name);
+                xs[x.data as usize] = true;
+            }
+            for z in e.tracker.zs[q].range() {
+                assert!(z.data < 2, "{}", gate.name);
+                zs[z.data as usize] = true;
+            }
+            for bit in 0..2 {
+                assert_eq!(f.x_table.get(q, bit), xs[bit], "{}", gate.name);
+                assert_eq!(f.z_table.get(q, bit), zs[bit], "{}", gate.name);
+            }
+        }
+    }
+    assert!(checked > 40);
+}
+
+const STABILIZERS: &str = "XCX 0 1 0 3 0 4\nMR 0\nXCZ 0 1 0 2 0 4 0 5\nMR 0\nXCX 0 2 0 5 0 6\nMR 0\n\
+    XCZ 0 3 0 4 0 7\nMR 0\nXCX 0 4 0 5 0 7 0 8\nMR 0\nXCZ 0 5 0 6 0 7\nMR 0\n";
+const DETECTORS: &str = "DETECTOR rec[-6] rec[-12]\nDETECTOR rec[-5] rec[-11]\nDETECTOR rec[-4] rec[-10]\n\
+    DETECTOR rec[-3] rec[-9]\nDETECTOR rec[-2] rec[-8]\nDETECTOR rec[-1] rec[-7]\n";
+
+/// Stim's `encode + noise + decode` of the small code.
+fn encoded(data: &GateDataMap, noise: &str) -> Circuit {
+    circuit(data, &format!("{STABILIZERS}{noise}\n{STABILIZERS}{DETECTORS}"))
+}
+
+fn composite_error_analysis(data: &GateDataMap) {
+    close(
+        analyse(data, &encoded(data, "DEPOLARIZE1(0.01) 4"), true, false, false, 0.0, false, true),
+        "error(0.0033445) D0 D4\nerror(0.0033445) D0 D4 ^ D1 D3\nerror(0.0033445) D1 D3\ndetector D2\ndetector D5\n",
+        1e-6,
+    );
+    let mut want = String::new();
+    for e in [
+        "D0 D2", "D0 D2 ^ D1 D3", "D0 D2 ^ D1 D5", "D0 D2 ^ D3 D5", "D0 D4", "D0 D4 ^ D1 D3", "D0 D4 ^ D1 D5",
+        "D0 D4 ^ D3 D5", "D1 D3", "D1 D3 ^ D2 D4", "D1 D5", "D1 D5 ^ D2 D4", "D2 D4", "D2 D4 ^ D3 D5", "D3 D5",
+    ] {
+        want.push_str(&format!("error(0.000669) {e}\n"));
+    }
+    close(analyse(data, &encoded(data, "DEPOLARIZE2(0.01) 4 5"), true, false, false, 0.0, false, true), &want, 1e-6);
+
+    let mut expected = String::new();
+    for e in [
+        "D0 D1 D2 D3", "D0 D1 D2 D5", "D0 D1 D3 D4", "D0 D1 D4 D5", "D0 D2", "D0 D2 D3 D5", "D0 D3 D4 D5", "D0 D4",
+        "D1 D2 D3 D4", "D1 D2 D4 D5", "D1 D3", "D1 D5", "D2 D3 D4 D5", "D2 D4", "D3 D5",
+    ] {
+        expected.push_str(&format!("error(0.000669) {e}\n"));
+    }
+    for noise in [
+        "DEPOLARIZE2(0.01) 4 5",
+        "CNOT 4 5\nDEPOLARIZE2(0.01) 4 5\nCNOT 4 5",
+        "H_XY 4\nCNOT 4 5\nDEPOLARIZE2(0.01) 4 5\nCNOT 4 5\nH_XY 4",
+    ] {
+        close(analyse(data, &encoded(data, noise), false, false, false, 0.0, false, true), &expected, 1e-5);
+    }
+}
+
+fn declare_detectors(min: u64, max: u64) -> String {
+    (min..=max).map(|k| format!("detector D{k}\n")).collect()
+}
+
+/// The third case of `loop_folding`: a logical observable of period 127.
+fn loop_folding_period_127(data: &GateDataMap) {
+    let c = circuit(
+        data,
+        "R 0 1 2 3 4 5 6\nREPEAT 12345678987654321 {\nCNOT 0 1 1 2 2 3 3 4 4 5 5 6 6 0\nDETECTOR\n}\nM 6\n\
+         OBSERVABLE_INCLUDE(9) rec[-1]\nR 7\nX_ERROR(1) 7\nM 7\nDETECTOR rec[-1]\n",
+    );
+    let want = format!(
+        "{}REPEAT 97210070768930 {{\n{}shift_detectors 127\n}}\nerror(1) D211\n{}logical_observable L9\n",
+        declare_detectors(0, 85),
+        declare_detectors(86, 86 + 127 - 1),
+        declare_detectors(86, 210)
+    );
+    equal(analyse(data, &c, false, true, true, 0.0, false, true), &want);
+}
+
+fn exact_solved_pauli_channel_1(data: &GateDataMap) {
+    let c = circuit(data, "R 0\nPAULI_CHANNEL_1(0.1, 0.2, 0.15) 0\nM 0\nDETECTOR rec[-1]\n");
+    close(analyse(data, &c, false, false, false, 0.0, false, true), "error(0.3) D0", 1e-6);
+}
+
+fn pauli_channel_threshold(data: &GateDataMap) {
+    let c1 = circuit(data, "R 0\nPAULI_CHANNEL_1(0.125, 0.25, 0.375) 0\nM 0\nDETECTOR rec[-1]\n");
+    let c2 = circuit(
+        data,
+        "R 0\nPAULI_CHANNEL_2(0.125, 0.25, 0.375, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) 1 0\nM 0\nDETECTOR rec[-1]\n",
+    );
+    for c in [&c1, &c2] {
+        for threshold in [0.0, 0.3] {
+            assert!(analyse(data, c, false, false, false, threshold, false, true).is_err());
+        }
+        for threshold in [0.38, 1.0] {
+            equal(analyse(data, c, false, false, false, threshold, false, true), "error(0.375) D0");
+        }
+    }
+}
+
+fn pauli_channel_composite_errors(data: &GateDataMap) {
+    close(
+        analyse(data, &encoded(data, "PAULI_CHANNEL_1(0.00001, 0.02, 0.03) 4"), true, false, false, 0.1, false, true),
+        "error(0.03) D0 D4\nerror(0.02) D0 D4 ^ D1 D3\nerror(0.00001) D1 D3\ndetector D2\ndetector D5\n",
+        1e-6,
+    );
+    close(
+        analyse(data, &encoded(data, "PAULI_CHANNEL_1(0.00001, 0.02, 0.03) 5"), true, false, false, 0.1, false, true),
+        "error(0.00001) D1 D5\nerror(0.02) D1 D5 ^ D2 D4\nerror(0.03) D2 D4\ndetector D0\ndetector D3\n",
+        1e-6,
+    );
+    let noise = "PAULI_CHANNEL_2(0.001,0.002,0.003,0.004,0.005,0.006,0.007,0.008,0.009,0.010,0.011,0.012,0.013,0.014,0.015) 4 5";
+    let want = "error(0.015) D0 D2\nerror(0.011) D0 D2 ^ D1 D3\nerror(0.014) D0 D2 ^ D1 D5\n\
+        error(0.010) D0 D2 ^ D3 D5\nerror(0.012) D0 D4\nerror(0.008) D0 D4 ^ D1 D3\nerror(0.013) D0 D4 ^ D1 D5\n\
+        error(0.009) D0 D4 ^ D3 D5\nerror(0.004) D1 D3\nerror(0.007) D1 D3 ^ D2 D4\nerror(0.001) D1 D5\n\
+        error(0.002) D1 D5 ^ D2 D4\nerror(0.003) D2 D4\nerror(0.006) D2 D4 ^ D3 D5\nerror(0.005) D3 D5\n";
+    close(analyse(data, &encoded(data, noise), true, false, false, 0.02, false, true), want, 1e-6);
+}
+
+fn duplicate_records_in_detectors(data: &GateDataMap) {
+    let m: Vec<String> = ["DETECTOR", "DETECTOR rec[-1]", "DETECTOR rec[-1] rec[-1]", "DETECTOR rec[-1] rec[-1] rec[-1]"]
+        .iter()
+        .map(|d| {
+            let c = circuit(data, &format!("X_ERROR(0.25) 0\nM 0\n{d}\n"));
+            analyse(data, &c, false, false, false, 0.0, false, true).unwrap().text()
+        })
+        .collect();
+    assert_eq!(m[0], m[2]);
+    assert_eq!(m[1], m[3]);
+}
+
+fn context_clues_for_errors(data: &GateDataMap) {
+    let c = circuit(data, "X 0\nDEPOLARIZE1(1) 0\n");
+    assert_eq!(
+        analyse(data, &c, false, false, false, 0.0, false, true).err().unwrap(),
+        "Can't analyze over-mixing DEPOLARIZE1 errors (probability > 3/4).\n\n\
+         Circuit stack trace:\n    at instruction #2 [which is DEPOLARIZE1(1) 0]"
+    );
+    let c = circuit(data, "X 0\nY 1\nREPEAT 500 {\nDEPOLARIZE1(1) 0\n}\nZ 3\n");
+    let mut o = DemOptions::default_options();
+    o.block_decomposition_from_introducing_remnant_edges = true;
+    assert_eq!(
+        circuit_to_dem(data, &c, o).err().unwrap(),
+        "Can't analyze over-mixing DEPOLARIZE1 errors (probability > 3/4).\n\n\
+         Circuit stack trace:\n    at instruction #3 [which is a REPEAT 500 block]\n    \
+         at block's instruction #1 [which is DEPOLARIZE1(1) 0]"
+    );
+}
+
+/// The two circuits and messages of Stim's test, copied from it.
+fn anticommuting_observable_error_message_help(data: &GateDataMap) {
+    let cases = [
+        (r#"QUBIT_COORDS(1, 2, 3) 0
+RX 2
+REPEAT 10 {
+REPEAT 20 {
+C_XYZ 0
+R 1
+M 1
+DETECTOR rec[-1]
+TICK
+}
+}
+M 0 2
+OBSERVABLE_INCLUDE(0) rec[-1] rec[-2]
+"#, r#"The circuit contains non-deterministic observables.
+
+To make an SVG picture of the problem, you can use the python API like this:
+    your_circuit.diagram('detslice-with-ops-svg', tick=range(0, 5), filter_coords=['L0', ])
+or the command line API like this:
+    stim diagram --in your_circuit_file.stim --type detslice-with-ops-svg --tick 0:5 --filter_coords L0 > output_image.svg
+
+This was discovered while analyzing an X-basis reset (RX) on:
+    qubit 2
+
+The collapse anti-commuted with these detectors/observables:
+    L0
+
+The backward-propagating error sensitivity for L0 was:
+    X0 [coords (1, 2, 3)]
+    Z2
+
+Circuit stack trace:
+    during TICK layer #1 of 201
+    at instruction #2 [which is RX 2]"#),
+        (r#"TICK
+SHIFT_COORDS(1000, 2000)
+M 0 1
+REPEAT 100 {
+RX 0
+DETECTOR rec[-1]
+TICK
+}
+REPEAT 200 {
+TICK
+}
+REPEAT 100 {
+M 0 1
+SHIFT_COORDS(0, 100)
+DETECTOR(1, 2, 3) rec[-1] rec[-3]
+DETECTOR(4, 5, 6) rec[-2] rec[-4]
+OBSERVABLE_INCLUDE(0) rec[-1] rec[-2] rec[-3] rec[-4]
+TICK
+}
+REPEAT 1000 {
+TICK
+}
+"#, r#"The circuit contains non-deterministic observables.
+The circuit contains non-deterministic detectors.
+
+To make an SVG picture of the problem, you can use the python API like this:
+    your_circuit.diagram('detslice-with-ops-svg', tick=range(95, 105), filter_coords=['D101', 'L0', ])
+or the command line API like this:
+    stim diagram --in your_circuit_file.stim --type detslice-with-ops-svg --tick 95:105 --filter_coords D101:L0 > output_image.svg
+
+This was discovered while analyzing an X-basis reset (RX) on:
+    qubit 0
+
+The collapse anti-commuted with these detectors/observables:
+    D101 [coords (1004, 2105, 6)]
+    L0
+
+The backward-propagating error sensitivity for D101 was:
+    Z0
+
+The backward-propagating error sensitivity for L0 was:
+    Z0
+    Z1
+
+Circuit stack trace:
+    during TICK layer #101 of 1402
+    at instruction #4 [which is a REPEAT 100 block]
+    at block's instruction #1 [which is RX 0]"#),
+    ];
+    for flatten in [true, false] {
+        for (text, message) in cases {
+            let mut o = DemOptions::default_options();
+            o.flatten_loops = flatten;
+            assert_eq!(circuit_to_dem(data, &circuit(data, text), o).err().unwrap(), message);
+        }
+    }
+}
+
+fn measurement_before_beginning(data: &GateDataMap) {
+    for text in ["DETECTOR rec[-1]\n", "OBSERVABLE_INCLUDE(0) rec[-1]\n"] {
+        let c = circuit(data, text);
+        assert!(analyse(data, &c, false, false, false, 0.0, false, false).is_err());
+    }
+}
+
+fn heralded_erase_conditional_division(data: &GateDataMap) {
+    let dem = |h: bool, x: bool, z: bool| {
+        let mut c = circuit(data, "MPP X0*X1 Z0*Z1\nHERALDED_ERASE(1.0) 0\nMPP X0*X1 Z0*Z1\n");
+        c.append_from_text(data, if h { "DETECTOR rec[-3]" } else { "DETECTOR" }).unwrap();
+        c.append_from_text(data, if x { "DETECTOR rec[-2] rec[-5]" } else { "DETECTOR" }).unwrap();
+        c.append_from_text(data, if z { "DETECTOR rec[-1] rec[-4]" } else { "DETECTOR" }).unwrap();
+        analyse(data, &c, false, false, false, 1.0, false, false)
+    };
+    equal(dem(false, false, false), "detector D0\ndetector D1\ndetector D2\n");
+    equal(dem(false, false, true), "error(0.5) D2\ndetector D0\ndetector D1\n");
+    equal(dem(false, true, false), "error(0.5) D1\ndetector D0\ndetector D2\n");
+    equal(dem(false, true, true), "error(0.25) D1\nerror(0.25) D1 D2\nerror(0.25) D2\ndetector D0\n");
+    equal(dem(true, false, false), "error(1.0) D0\ndetector D1\ndetector D2\n");
+    equal(dem(true, false, true), "error(0.5) D0\nerror(0.5) D0 D2\ndetector D1\n");
+    equal(dem(true, true, false), "error(0.5) D0\nerror(0.5) D0 D1\ndetector D2\n");
+    equal(dem(true, true, true), "error(0.25) D0\nerror(0.25) D0 D1\nerror(0.25) D0 D1 D2\nerror(0.25) D0 D2\n");
+}
+
+/// The first two checks of `heralded_erase`: a threshold that lets it through, and one that does not.
+fn heralded_erase_threshold(data: &GateDataMap) {
+    let c = circuit(data, "HERALDED_ERASE(0.25) 0");
+    circuit_to_dem(data, &c, options(0.3)).unwrap();
+    assert!(circuit_to_dem(data, &c, options(0.2)).is_err());
+}
+
+fn heralded_pauli_channel_1_threshold(data: &GateDataMap) {
+    let c = circuit(data, "HERALDED_PAULI_CHANNEL_1(0.01, 0.02, 0.25, 0.03) 0");
+    analyse(data, &c, false, false, false, 0.3, false, false).unwrap();
+    assert!(analyse(data, &c, false, false, false, 0.2, false, false).is_err());
+}
+
+fn runs_on_general_circuit(data: &GateDataMap) {
+    let c = generate_test_circuit_with_all_operations(data);
+    let dem = analyse(data, &c, false, false, false, 1.0, false, false).unwrap();
+    assert!(!dem.instructions.is_empty());
+}
+
+fn obs_include_paulis(data: &GateDataMap) {
+    let check = |text: &str, want: &str| {
+        equal(circuit_to_dem(data, &circuit(data, text), DemOptions::default_options()), want);
+    };
+    let obs = "OBSERVABLE_INCLUDE(0) X0\nOBSERVABLE_INCLUDE(1) Y0\nOBSERVABLE_INCLUDE(2) Z0\n";
+    check(
+        &format!("{obs}X_ERROR(0.125) 0\nY_ERROR(0.25) 0\nZ_ERROR(0.375) 0\n{obs}"),
+        "error(0.375) L0 L1\nerror(0.25) L0 L2\nerror(0.125) L1 L2\n",
+    );
+    for (noise, want) in [
+        ("X_ERROR", "error(0.25) L1 L2\nlogical_observable L0\nlogical_observable L0\n"),
+        ("Y_ERROR", "error(0.25) L0 L2\nlogical_observable L1\nlogical_observable L1\n"),
+        ("Z_ERROR", "error(0.25) L0 L1\nlogical_observable L2\nlogical_observable L2\n"),
+    ] {
+        check(&format!("DEPOLARIZE1(0.125) 0\n{obs}{noise}(0.25) 0\n{obs}DEPOLARIZE1(0.125) 0\n"), want);
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    let data = &GateDataMap::new();
+    t.start("ErrorAnalyzer.circuit_to_detector_error_model");
+    parts(&[error_analyzer_test::circuit_to_detector_error_model_1, error_analyzer_test::circuit_to_detector_error_model_2, error_analyzer_test::circuit_to_detector_error_model_3, error_analyzer_test::circuit_to_detector_error_model_4, error_analyzer_test::circuit_to_detector_error_model_5, error_analyzer_test::circuit_to_detector_error_model_6, error_analyzer_test::circuit_to_detector_error_model_7, error_analyzer_test::circuit_to_detector_error_model_8, error_analyzer_test::circuit_to_detector_error_model_9, error_analyzer_split_test::circuit_to_detector_error_model_10, error_analyzer_split_test::circuit_to_detector_error_model_11]);
+    t.start("ErrorAnalyzer.reversed_operation_order");
+    parts(&[error_analyzer_test::reversed_operation_order_1, error_analyzer_test::reversed_operation_order_2]);
+    t.start("ErrorAnalyzer.classical_error_propagation");
+    parts(&[error_analyzer_test::classical_error_propagation_1, error_analyzer_test::classical_error_propagation_2, error_analyzer_test::classical_error_propagation_3, error_analyzer_test::classical_error_propagation_4, error_analyzer_test::classical_error_propagation_5, error_analyzer_test::classical_error_propagation_6]);
+    t.start("ErrorAnalyzer.measure_reset_basis");
+    parts(&[error_analyzer_test::measure_reset_basis_1, error_analyzer_test::measure_reset_basis_2, error_analyzer_test::measure_reset_basis_3, error_analyzer_test::measure_reset_basis_4, error_analyzer_test::measure_reset_basis_5, error_analyzer_test::measure_reset_basis_6]);
+    t.start("ErrorAnalyzer.repeated_measure_reset");
+    parts(&[error_analyzer_test::repeated_measure_reset_1, error_analyzer_test::repeated_measure_reset_2, error_analyzer_test::repeated_measure_reset_3]);
+    t.start("ErrorAnalyzer.period_3_gates");
+    parts(&[error_analyzer_test::period_3_gates_1, error_analyzer_test::period_3_gates_2, error_analyzer_test::period_3_gates_3]);
+    t.start("ErrorAnalyzer.detect_gauge_observables");
+    parts(&[error_analyzer_test::detect_gauge_observables_1, error_analyzer_test::detect_gauge_observables_2]);
+    t.start("ErrorAnalyzer.detect_gauge_detectors");
+    parts(&[error_analyzer_test::detect_gauge_detectors_1, error_analyzer_test::detect_gauge_detectors_2, error_analyzer_test::detect_gauge_detectors_3, error_analyzer_test::detect_gauge_detectors_4, error_analyzer_test::detect_gauge_detectors_5, error_analyzer_test::detect_gauge_detectors_6, error_analyzer_test::detect_gauge_detectors_7, error_analyzer_test::detect_gauge_detectors_8, error_analyzer_test::detect_gauge_detectors_9]);
+    t.start("ErrorAnalyzer.gauge_detectors");
+    parts(&[error_analyzer_test::gauge_detectors_1, error_analyzer_test::gauge_detectors_2, error_analyzer_test::gauge_detectors_3, error_analyzer_test::gauge_detectors_4, error_analyzer_test::gauge_detectors_5, error_analyzer_test::gauge_detectors_6, error_analyzer_test::gauge_detectors_7, error_analyzer_test::gauge_detectors_8, error_analyzer_test::gauge_detectors_9, error_analyzer_test::gauge_detectors_10]);
+    t.start("ErrorAnalyzer.loop_folding_nested_loop");
+    parts(&[error_analyzer_test::loop_folding_nested_loop_1]);
+    t.start("ErrorAnalyzer.multi_round_gauge_detectors_dont_grow");
+    parts(&[error_analyzer_test::multi_round_gauge_detectors_dont_grow_1, error_analyzer_test::multi_round_gauge_detectors_dont_grow_2, error_analyzer_test::multi_round_gauge_detectors_dont_grow_3]);
+    t.start("ErrorAnalyzer.coordinate_tracking");
+    parts(&[error_analyzer_test::coordinate_tracking_1, error_analyzer_test::coordinate_tracking_2]);
+    t.start("ErrorAnalyzer.omit_vacuous_detector_observable_instructions");
+    parts(&[error_analyzer_test::omit_vacuous_detector_observable_instructions_1, error_analyzer_test::omit_vacuous_detector_observable_instructions_2, error_analyzer_test::omit_vacuous_detector_observable_instructions_3, error_analyzer_test::omit_vacuous_detector_observable_instructions_4, error_analyzer_test::omit_vacuous_detector_observable_instructions_5]);
+    t.start("ErrorAnalyzer.noisy_measurement_mx");
+    parts(&[error_analyzer_test::noisy_measurement_mx_1, error_analyzer_test::noisy_measurement_mx_2]);
+    t.start("ErrorAnalyzer.noisy_measurement_my");
+    parts(&[error_analyzer_test::noisy_measurement_my_1, error_analyzer_test::noisy_measurement_my_2]);
+    t.start("ErrorAnalyzer.noisy_measurement_mz");
+    parts(&[error_analyzer_test::noisy_measurement_mz_1, error_analyzer_test::noisy_measurement_mz_2]);
+    t.start("ErrorAnalyzer.noisy_measurement_mrx");
+    parts(&[error_analyzer_test::noisy_measurement_mrx_1, error_analyzer_test::noisy_measurement_mrx_2]);
+    t.start("ErrorAnalyzer.noisy_measurement_mry");
+    parts(&[error_analyzer_test::noisy_measurement_mry_1, error_analyzer_test::noisy_measurement_mry_2]);
+    t.start("ErrorAnalyzer.noisy_measurement_mrz");
+    parts(&[error_analyzer_test::noisy_measurement_mrz_1, error_analyzer_test::noisy_measurement_mrz_2]);
+    t.start("ErrorAnalyzer.measure_pauli_product_4body");
+    parts(&[error_analyzer_test::measure_pauli_product_4body_1, error_analyzer_test::measure_pauli_product_4body_2]);
+    t.start("ErrorAnalyzer.ignores_sweep_controls");
+    parts(&[error_analyzer_test::ignores_sweep_controls_1]);
+    t.start("ErrorAnalyzer.mpp_ordering");
+    parts(&[error_analyzer_test::mpp_ordering_1, error_analyzer_test::mpp_ordering_2, error_analyzer_test::mpp_ordering_3, error_analyzer_test::mpp_ordering_4, error_analyzer_test::mpp_ordering_5]);
+    t.start("ErrorAnalyzer.mpad");
+    parts(&[error_analyzer_test::mpad_1]);
+    t.start("ErrorAnalyzer.mxx");
+    parts(&[error_analyzer_test::mxx_1, error_analyzer_test::mxx_2]);
+    t.start("ErrorAnalyzer.myy");
+    parts(&[error_analyzer_test::myy_1, error_analyzer_test::myy_2]);
+    t.start("ErrorAnalyzer.mzz");
+    parts(&[error_analyzer_test::mzz_1, error_analyzer_test::mzz_2]);
+    t.start("ErrorAnalyzer.tagged_noise");
+    parts(&[error_analyzer_test::tagged_noise_1, error_analyzer_test::tagged_noise_2, error_analyzer_test::tagged_noise_3]);
+    t.start("ErrorAnalyzer.other_error_decomposition_fallback");
+    parts(&[error_analyzer_split_test::other_error_decomposition_fallback_1, error_analyzer_split_test::other_error_decomposition_fallback_2, error_analyzer_split_test::other_error_decomposition_fallback_3]);
+    t.start_at_width("ErrorAnalyzer.unitary_gates_match_frame_simulator", 64);
+    unitary_gates_match_frame_simulator::<1>(data);
+    t.start_at_width("ErrorAnalyzer.unitary_gates_match_frame_simulator", 128);
+    unitary_gates_match_frame_simulator::<2>(data);
+    t.start_at_width("ErrorAnalyzer.unitary_gates_match_frame_simulator", 256);
+    unitary_gates_match_frame_simulator::<4>(data);
+    t.start("ErrorAnalyzer.composite_error_analysis");
+    composite_error_analysis(data);
+    t.start("ErrorAnalyzer.loop_folding");
+    parts(&[error_analyzer_test::loop_folding_1, error_analyzer_test::loop_folding_2]);
+    loop_folding_period_127(data);
+    t.start("ErrorAnalyzer.exact_solved_pauli_channel_1_is_let_through");
+    exact_solved_pauli_channel_1(data);
+    t.start("ErrorAnalyzer.pauli_channel_threshold");
+    pauli_channel_threshold(data);
+    t.start("ErrorAnalyzer.pauli_channel_composite_errors");
+    pauli_channel_composite_errors(data);
+    t.start("ErrorAnalyzer.duplicate_records_in_detectors");
+    duplicate_records_in_detectors(data);
+    t.start("ErrorAnalyzer.context_clues_for_errors");
+    context_clues_for_errors(data);
+    t.start("ErrorAnalyzer.anticommuting_observable_error_message_help");
+    anticommuting_observable_error_message_help(data);
+    t.start("ErrorAnalyzer.measurement_before_beginning");
+    measurement_before_beginning(data);
+    t.start("ErrorAnalyzer.heralded_erase_conditional_division");
+    heralded_erase_conditional_division(data);
+    t.start("ErrorAnalyzer.heralded_erase");
+    heralded_erase_threshold(data);
+    parts(&[
+        error_analyzer_test::heralded_erase_2, error_analyzer_test::heralded_erase_3, error_analyzer_split_test::heralded_erase_4,
+        error_analyzer_test::heralded_erase_5, error_analyzer_split_test::heralded_erase_6,
+    ]);
+    t.start("ErrorAnalyzer.runs_on_general_circuit");
+    runs_on_general_circuit(data);
+    t.start("ErrorAnalyzer.heralded_pauli_channel_1");
+    heralded_pauli_channel_1_threshold(data);
+    parts(&[
+        error_analyzer_test::heralded_pauli_channel_1_2, error_analyzer_test::heralded_pauli_channel_1_3,
+        error_analyzer_test::heralded_pauli_channel_1_4,
+    ]);
+    t.start("ErrorAnalyzer.OBS_INCLUDE_PAULIS");
+    obs_include_paulis(data);
+}

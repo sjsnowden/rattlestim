@@ -1,0 +1,515 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/export_quirk_url.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `util_top/export_quirk_url.{h,cc}`: a circuit drawn as a link to the Quirk simulator.
+//!
+//! Where it departs from Stim, whose link shows another circuit:
+//! - `MYY` and `MZZ` take Y and Z parities. Stim draws all of `MXX`, `MYY` and `MZZ` as X parities, though it draws
+//!   `MPP Y0*Y1` with a Y parity.
+//! - `SPP !X0` is drawn as `SPP_DAG X0`, which it equals. Stim drops the `!`.
+//! - A product naming a qubit twice is multiplied out first (`X0*X0*Z1` is `Z1`). Stim draws the last factor of
+//!   each qubit. One that multiplies out to something anti-Hermitian is refused.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_decomposition::for_each_combined_targets_group;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::{GateType, GATE_IS_SINGLE_QUBIT_GATE, GATE_TARGETS_COMBINERS, GATE_TARGETS_PAIRS};
+use crate::gates::gates::GateDataMap;
+
+/// In the order Stim's gate numbers list them.
+const CUSTOM_GATE_DEFINITIONS: [(GateType, &str); 13] = [
+    (GateType::H_XY, r#"{"id":"~Hxy","name":"Hxy","matrix":"{{0,-√½-√½i},{√½-√½i,0}}"}"#),
+    (GateType::H_YZ, r#"{"id":"~Hyz","name":"Hyz","matrix":"{{-√½i,-√½},{√½,√½i}}"}"#),
+    (GateType::H_NXY, r#"{"id":"~Hnxy","name":"Hnxy","matrix":"{{0,√½+√½i},{√½-√½i,0}}"}"#),
+    (GateType::H_NXZ, r#"{"id":"~Hnxz","name":"Hnxz","matrix":"{{-√½,√½},{√½,√½}}"}"#),
+    (GateType::H_NYZ, r#"{"id":"~Hnyz","name":"Hnyz","matrix":"{{-√½,-√½i},{√½i,√½}}"}"#),
+    (GateType::C_XYZ, r#"{"id":"~Cxyz","name":"Cxyz","matrix":"{{½-½i,-½-½i},{½-½i,½+½i}}"}"#),
+    (GateType::C_ZYX, r#"{"id":"~Czyx","name":"Czyx","matrix":"{{½+½i,½+½i},{-½+½i,½-½i}}"}"#),
+    (GateType::C_NXYZ, r#"{"id":"~Cnxyz","name":"Cnxyz","matrix":"{{½+½i,½-½i},{-½-½i,½-½i}}"}"#),
+    (GateType::C_XNYZ, r#"{"id":"~Cxnyz","name":"Cxnyz","matrix":"{{½+½i,-½+½i},{½+½i,½-½i}}"}"#),
+    (GateType::C_XYNZ, r#"{"id":"~Cxynz","name":"Cxynz","matrix":"{{½-½i,½+½i},{-½+½i,½+½i}}"}"#),
+    (GateType::C_NZYX, r#"{"id":"~Cnzyx","name":"Cnzyx","matrix":"{{½+½i,-½-½i},{½-½i,½-½i}}"}"#),
+    (GateType::C_ZNYX, r#"{"id":"~Cznyx","name":"Cznyx","matrix":"{{½-½i,½-½i},{-½-½i,½+½i}}"}"#),
+    (GateType::C_ZYNX, r#"{"id":"~Czynx","name":"Czynx","matrix":"{{½-½i,-½+½i},{½+½i,½+½i}}"}"#),
+];
+
+fn quirk_name(g: GateType) -> &'static str {
+    match g {
+        GateType::H => "H",
+        GateType::H_XY => "~Hxy",
+        GateType::H_YZ => "~Hyz",
+        GateType::H_NXY => "~Hnxy",
+        GateType::H_NXZ => "~Hnxz",
+        GateType::H_NYZ => "~Hnyz",
+        GateType::I => "…",
+        GateType::X => "X",
+        GateType::Y => "Y",
+        GateType::Z => "Z",
+        GateType::C_XYZ => "~Cxyz",
+        GateType::C_NXYZ => "~Cnxyz",
+        GateType::C_XNYZ => "~Cxnyz",
+        GateType::C_XYNZ => "~Cxynz",
+        GateType::C_ZYX => "~Czyx",
+        GateType::C_NZYX => "~Cnzyx",
+        GateType::C_ZNYX => "~Cznyx",
+        GateType::C_ZYNX => "~Czynx",
+        GateType::SQRT_X => "X^½",
+        GateType::SQRT_X_DAG => "X^-½",
+        GateType::SQRT_Y => "Y^½",
+        GateType::SQRT_Y_DAG => "Y^-½",
+        GateType::S => "Z^½",
+        GateType::S_DAG => "Z^-½",
+        GateType::MX => "XDetector",
+        GateType::MY => "YDetector",
+        GateType::M => "ZDetector",
+        GateType::MRX => "XDetectControlReset",
+        GateType::MRY => "YDetectControlReset",
+        GateType::MR => "ZDetectControlReset",
+        GateType::RX => "XDetectControlReset",
+        GateType::RY => "YDetectControlReset",
+        GateType::R => "ZDetectControlReset",
+        _ => "",
+    }
+}
+
+/// The symbols of the two targets of a controlled or parity gate; the first also stands for a plain target of a
+/// product.
+fn control_target_type(g: GateType) -> (&'static str, &'static str) {
+    match g {
+        GateType::XCX => ("⊖", "X"),
+        GateType::XCY => ("⊖", "Y"),
+        GateType::XCZ => ("⊖", "Z"),
+        GateType::YCX => ("(/)", "X"),
+        GateType::YCY => ("(/)", "Y"),
+        GateType::YCZ => ("(/)", "Z"),
+        GateType::CX => ("•", "X"),
+        GateType::CY => ("•", "Y"),
+        GateType::CZ => ("•", "Z"),
+        GateType::SWAPCX => ("•", "X"),
+        GateType::CXSWAP => ("⊖", "Z"),
+        GateType::CZSWAP => ("•", "Z"),
+        GateType::ISWAP => ("zpar", "zpar"),
+        GateType::ISWAP_DAG => ("zpar", "zpar"),
+        GateType::SQRT_XX => ("xpar", "xpar"),
+        GateType::SQRT_YY => ("ypar", "ypar"),
+        GateType::SQRT_ZZ => ("zpar", "zpar"),
+        GateType::SQRT_XX_DAG => ("xpar", "xpar"),
+        GateType::SQRT_YY_DAG => ("ypar", "ypar"),
+        GateType::SQRT_ZZ_DAG => ("zpar", "zpar"),
+        GateType::MXX => ("xpar", "xpar"),
+        GateType::MYY => ("ypar", "ypar"),
+        GateType::MZZ => ("zpar", "zpar"),
+        _ => ("", ""),
+    }
+}
+
+fn phase_type(g: GateType) -> &'static str {
+    match g {
+        GateType::SQRT_XX => "i",
+        GateType::SQRT_YY => "i",
+        GateType::SQRT_ZZ => "i",
+        GateType::SQRT_XX_DAG => "-i",
+        GateType::SQRT_YY_DAG => "-i",
+        GateType::SQRT_ZZ_DAG => "-i",
+        GateType::SPP => "i",
+        GateType::SPP_DAG => "-i",
+        GateType::ISWAP => "i",
+        GateType::ISWAP_DAG => "-i",
+        _ => "",
+    }
+}
+
+/// Calls `callback` for each pair, product or single target that the instruction acts on.
+fn for_each_target_group<F: FnMut(&[GateTarget]) -> Result<(), String>>(
+    data: &GateDataMap,
+    inst: &CircuitInstruction<'_>,
+    callback: &mut F,
+) -> Result<(), String> {
+    let flags = data.get(inst.gate_type).flags;
+    let n = inst.targets.len();
+    if flags & GATE_TARGETS_COMBINERS != 0 {
+        for_each_combined_targets_group(inst, &mut |group| callback(group.targets))?;
+    } else if flags & (GATE_TARGETS_PAIRS | GATE_IS_SINGLE_QUBIT_GATE) != 0 {
+        let step = if flags & GATE_TARGETS_PAIRS != 0 { 2 } else { 1 };
+        let mut k = 0;
+        while k < n {
+            callback(&inst.targets[k..k + step])?;
+            k += step;
+        }
+    } else {
+        callback(inst.targets)?;
+    }
+    Ok(())
+}
+
+/// A product of Paulis multiplied out: one target for each qubit left, and whether the sign is negative.
+fn multiply_out(group: &[GateTarget]) -> Result<(Vec<GateTarget>, bool), String> {
+    let mut paulis: BTreeMap<u32, u8> = BTreeMap::new();
+    let mut log_i: u32 = 0;
+    for &t in group.iter() {
+        if !t.is_pauli_target() {
+            continue;
+        }
+        if t.is_inverted_result_target() {
+            log_i += 2;
+        }
+        // 1 is X, 2 is Z, 3 is Y.
+        let new: u8 = match t.pauli_type() {
+            'X' => 1,
+            'Z' => 2,
+            _ => 3,
+        };
+        let q = t.qubit_value();
+        let old = match paulis.get(&q) {
+            Some(&p) => p,
+            None => 0,
+        };
+        // XY = iZ, YZ = iX, ZX = iY; the other order gives -i.
+        log_i += match (old, new) {
+            (1, 3) | (3, 2) | (2, 1) => 1,
+            (3, 1) | (2, 3) | (1, 2) => 3,
+            _ => 0,
+        };
+        paulis.insert(q, old ^ new);
+    }
+    if log_i & 1 != 0 {
+        return Err("The product of Paulis is anti-Hermitian.".to_string());
+    }
+    // The qubits keep the order they are first named in, which decides where a wide circuit's parity is drawn.
+    let mut left = Vec::new();
+    for &t in group.iter() {
+        if !t.is_pauli_target() {
+            continue;
+        }
+        let q = t.qubit_value();
+        match paulis.remove(&q) {
+            Some(1) => left.push(GateTarget::x(q, false)),
+            Some(2) => left.push(GateTarget::z(q, false)),
+            Some(3) => left.push(GateTarget::y(q, false)),
+            _ => {}
+        }
+    }
+    Ok((left, log_i & 2 != 0))
+}
+
+struct QuirkExporter<'g> {
+    data: &'g GateDataMap,
+    num_qubits: usize,
+    col_offset: usize,
+    used: Vec<GateType>,
+    cols: BTreeMap<usize, BTreeMap<usize, &'static str>>,
+}
+
+impl<'g> QuirkExporter<'g> {
+    fn put(&mut self, col: usize, q: usize, what: &'static str) {
+        self.cols.entry(col).or_insert_with(BTreeMap::new).insert(q, what);
+    }
+
+    fn write_pauli_par_controls(&mut self, g: GateType, col: usize, targets: &[GateTarget]) {
+        for &t in targets.iter() {
+            if t.has_qubit_value() {
+                let what = match t.pauli_type() {
+                    'X' => "xpar",
+                    'Y' => "ypar",
+                    'Z' => "zpar",
+                    _ => control_target_type(g).0,
+                };
+                self.put(col, t.qubit_value() as usize, what);
+            }
+        }
+    }
+
+    fn pick_free_qubit(&self, targets: &[GateTarget]) -> usize {
+        if self.num_qubits <= 16 {
+            return self.num_qubits;
+        }
+        let mut qs = BTreeSet::new();
+        for &t in targets.iter() {
+            if t.has_qubit_value() {
+                qs.insert(t.qubit_value() as usize);
+            }
+        }
+        let mut q = 0;
+        while qs.contains(&q) {
+            q += 1;
+        }
+        q
+    }
+
+    fn pick_merge_qubit(&self, targets: &[GateTarget]) -> usize {
+        if self.num_qubits <= 16 {
+            return self.num_qubits;
+        }
+        for &t in targets.iter() {
+            if t.has_qubit_value() && t.qubit_value() <= 16 {
+                return t.qubit_value() as usize;
+            }
+        }
+        self.num_qubits
+    }
+
+    fn do_single_qubit_gate(&mut self, g: GateType, t: GateTarget) {
+        if !t.has_qubit_value() {
+            return;
+        }
+        let q = t.qubit_value() as usize;
+        let taken = (0..3).any(|k| match self.cols.get(&(self.col_offset + k)) {
+            Some(col) => col.contains_key(&q),
+            None => false,
+        });
+        if taken {
+            self.col_offset += 3;
+        }
+        let col = self.col_offset;
+        let n = quirk_name(g);
+        if n == "XDetectControlReset" {
+            self.put(col, q, n);
+            self.put(col + 1, q, "H");
+        } else if n == "YDetectControlReset" {
+            self.put(col, q, n);
+            self.put(col + 1, q, "~Hyz");
+            self.used.push(GateType::H_YZ);
+        } else if n == "ZDetectControlReset" {
+            self.put(col, q, n);
+        } else {
+            self.put(col + 1, q, n);
+        }
+    }
+
+    fn do_multi_phase_gate(&mut self, g: GateType, phase: &'static str, group: &[GateTarget]) {
+        self.col_offset += 3;
+        let q_free = self.pick_free_qubit(group);
+        let col = self.col_offset;
+        self.write_pauli_par_controls(g, col, group);
+        self.put(col, q_free, phase);
+        self.col_offset += 3;
+    }
+
+    fn do_multi_measure_gate(&mut self, g: GateType, group: &[GateTarget]) {
+        self.col_offset += 3;
+        let q_free = self.pick_merge_qubit(group);
+        let col = self.col_offset;
+        self.write_pauli_par_controls(g, col, group);
+        if q_free == self.num_qubits {
+            self.put(col, q_free, "X");
+            self.put(col + 1, q_free, "ZDetectControlReset");
+        } else {
+            self.write_pauli_par_controls(g, col + 2, group);
+            let r = match self.cols.get(&col).and_then(|c| c.get(&q_free)) {
+                Some(&r) => r,
+                None => "",
+            };
+            let (basis, detector) = if r == "xpar" {
+                ("Z", "XDetector")
+            } else if r == "ypar" {
+                ("X", "YDetector")
+            } else {
+                ("X", "ZDetector")
+            };
+            self.put(col, q_free, basis);
+            self.put(col + 1, q_free, detector);
+            self.put(col + 2, q_free, basis);
+        }
+        self.col_offset += 3;
+    }
+
+    fn do_controlled_gate(&mut self, g: GateType, t1: GateTarget, t2: GateTarget) {
+        if t1.has_qubit_value() && t2.has_qubit_value() {
+            self.col_offset += 3;
+            let (c, t) = control_target_type(g);
+            let col = self.col_offset;
+            self.put(col, t1.qubit_value() as usize, c);
+            self.put(col, t2.qubit_value() as usize, t);
+            self.col_offset += 3;
+        }
+    }
+
+    fn do_swap_plus_gate(&mut self, g: GateType, t1: GateTarget, t2: GateTarget) {
+        if t1.has_qubit_value() && t2.has_qubit_value() {
+            self.col_offset += 3;
+            let col = self.col_offset;
+            self.put(col, t1.qubit_value() as usize, "Swap");
+            self.put(col, t2.qubit_value() as usize, "Swap");
+            if g == GateType::ISWAP || g == GateType::ISWAP_DAG {
+                self.do_multi_phase_gate(g, phase_type(g), &[t1, t2]);
+            } else {
+                self.do_controlled_gate(g, t1, t2);
+            }
+            self.col_offset += 3;
+        }
+    }
+
+    fn do_group(&mut self, g: GateType, group: &[GateTarget], whole: &CircuitInstruction<'_>) -> Result<(), String> {
+        match g {
+            // Ignored.
+            GateType::DETECTOR
+            | GateType::OBSERVABLE_INCLUDE
+            | GateType::QUBIT_COORDS
+            | GateType::SHIFT_COORDS
+            | GateType::MPAD
+            | GateType::DEPOLARIZE1
+            | GateType::DEPOLARIZE2
+            | GateType::X_ERROR
+            | GateType::Y_ERROR
+            | GateType::Z_ERROR
+            | GateType::PAULI_CHANNEL_1
+            | GateType::PAULI_CHANNEL_2
+            | GateType::E
+            | GateType::ELSE_CORRELATED_ERROR
+            | GateType::HERALDED_ERASE
+            | GateType::HERALDED_PAULI_CHANNEL_1
+            | GateType::II
+            | GateType::I_ERROR
+            | GateType::II_ERROR => {}
+
+            GateType::TICK => self.col_offset += 3,
+
+            GateType::MX
+            | GateType::MY
+            | GateType::M
+            | GateType::MRX
+            | GateType::MRY
+            | GateType::MR
+            | GateType::RX
+            | GateType::RY
+            | GateType::R
+            | GateType::H
+            | GateType::H_XY
+            | GateType::H_YZ
+            | GateType::H_NXY
+            | GateType::H_NXZ
+            | GateType::H_NYZ
+            | GateType::I
+            | GateType::X
+            | GateType::Y
+            | GateType::Z
+            | GateType::C_XYZ
+            | GateType::C_NXYZ
+            | GateType::C_XNYZ
+            | GateType::C_XYNZ
+            | GateType::C_ZYX
+            | GateType::C_NZYX
+            | GateType::C_ZNYX
+            | GateType::C_ZYNX
+            | GateType::SQRT_X
+            | GateType::SQRT_X_DAG
+            | GateType::SQRT_Y
+            | GateType::SQRT_Y_DAG
+            | GateType::S
+            | GateType::S_DAG => self.do_single_qubit_gate(g, group[0]),
+
+            GateType::SQRT_XX
+            | GateType::SQRT_YY
+            | GateType::SQRT_ZZ
+            | GateType::SQRT_XX_DAG
+            | GateType::SQRT_YY_DAG
+            | GateType::SQRT_ZZ_DAG => self.do_multi_phase_gate(g, phase_type(g), group),
+
+            GateType::SPP | GateType::SPP_DAG => {
+                let (left, negated) = multiply_out(group)?;
+                if !left.is_empty() {
+                    let mut phase = phase_type(g);
+                    if negated {
+                        phase = if phase == "i" { "-i" } else { "i" };
+                    }
+                    self.do_multi_phase_gate(g, phase, &left);
+                }
+            }
+
+            GateType::XCX
+            | GateType::XCY
+            | GateType::XCZ
+            | GateType::YCX
+            | GateType::YCY
+            | GateType::YCZ
+            | GateType::CX
+            | GateType::CY
+            | GateType::CZ => self.do_controlled_gate(g, group[0], group[1]),
+
+            GateType::SWAP
+            | GateType::ISWAP
+            | GateType::CXSWAP
+            | GateType::SWAPCX
+            | GateType::CZSWAP
+            | GateType::ISWAP_DAG => self.do_swap_plus_gate(g, group[0], group[1]),
+
+            GateType::MXX | GateType::MYY | GateType::MZZ => self.do_multi_measure_gate(g, group),
+
+            GateType::MPP => {
+                let (left, _negated) = multiply_out(group)?;
+                if !left.is_empty() {
+                    self.do_multi_measure_gate(g, &left);
+                }
+            }
+
+            _ => return Err(format!("Not supported in export_quirk_url: {}", whole.str(self.data))),
+        }
+        Ok(())
+    }
+
+    fn do_circuit(&mut self, circuit: &Circuit) -> Result<(), String> {
+        let data = self.data;
+        let mut failure: Result<(), String> = Ok(());
+        circuit.for_each_operation(&mut |full: CircuitInstruction<'_>| {
+            if failure.is_err() {
+                return;
+            }
+            self.used.push(full.gate_type);
+            failure = for_each_target_group(data, &full, &mut |group: &[GateTarget]| {
+                self.do_group(full.gate_type, group, &full)
+            });
+        });
+        failure
+    }
+}
+
+/// A link to Quirk showing the circuit's gates. Noise, detectors and classical control are not drawn.
+pub fn export_quirk_url(data: &GateDataMap, circuit: &Circuit) -> Result<String, String> {
+    let mut exporter = QuirkExporter {
+        data,
+        num_qubits: circuit.count_qubits(),
+        col_offset: 0,
+        used: Vec::new(),
+        cols: BTreeMap::new(),
+    };
+    exporter.do_circuit(circuit)?;
+
+    let mut out = String::from("https://algassert.com/quirk#circuit={\"cols\":[");
+    let mut has_col = false;
+    for col in exporter.cols.values() {
+        let mut entries: Vec<&str> = Vec::new();
+        for (&q, &what) in col.iter() {
+            while entries.len() <= q {
+                entries.push("");
+            }
+            entries[q] = what;
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        if has_col {
+            out.push(',');
+        }
+        has_col = true;
+        let shown: Vec<String> =
+            entries.iter().map(|e| if e.is_empty() { "1".to_string() } else { format!("\"{}\"", e) }).collect();
+        out.push_str(&format!("[{}]", shown.join(",")));
+    }
+    out.push(']');
+    let mut has_custom_gates = false;
+    for &(g, definition) in CUSTOM_GATE_DEFINITIONS.iter() {
+        if exporter.used.contains(&g) {
+            out.push_str(if has_custom_gates { "," } else { ",\"gates\":[" });
+            has_custom_gates = true;
+            out.push_str(definition);
+        }
+    }
+    if has_custom_gates {
+        out.push(']');
+    }
+    out.push('}');
+
+    Ok(out)
+}

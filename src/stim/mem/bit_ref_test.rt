@@ -1,0 +1,111 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/bit_ref.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use crate::mem::bit_ref::BitRef;
+use crate::util_bot::test_util::Runner;
+
+fn get() {
+    let mut word = [0u64];
+    assert_eq!(BitRef::new(&mut word, 5).get(), false);
+    word[0] = 1;
+    assert_eq!(BitRef::new(&mut word, 5).get(), false);
+    word[0] = 32;
+    assert_eq!(BitRef::new(&mut word, 5).get(), true);
+}
+
+fn set() {
+    let mut word = [u64::MAX];
+    BitRef::new(&mut word, 5).set(false);
+    assert_eq!(word[0], u64::MAX - 32);
+}
+
+/// Stim keeps two references into one word at once; Rattle's borrows are made one at a time.
+fn bit_xor() {
+    let mut word = [0u64];
+    BitRef::new(&mut word, 5).xor_assign(true);
+    assert_eq!(word[0], 32);
+    BitRef::new(&mut word, 5).xor_assign(true);
+    assert_eq!(word[0], 0);
+    BitRef::new(&mut word, 5).xor_assign(true);
+    assert_eq!(word[0], 32);
+    BitRef::new(&mut word, 5).xor_assign(false);
+    assert_eq!(word[0], 32);
+    BitRef::new(&mut word, 2).xor_assign(true);
+    assert_eq!(word[0], 36);
+    BitRef::new(&mut word, 5).xor_assign(false);
+    assert_eq!(word[0], 36);
+    BitRef::new(&mut word, 2).xor_assign(true);
+    assert_eq!(word[0], 32);
+    BitRef::new(&mut word, 5).xor_assign(true);
+    assert_eq!(word[0], 0);
+}
+
+fn bit_or() {
+    let mut word = [0u64];
+    BitRef::new(&mut word, 2).or_assign(false);
+    assert_eq!(word[0], 0);
+    BitRef::new(&mut word, 2).or_assign(true);
+    assert_eq!(word[0], 4);
+    BitRef::new(&mut word, 3).or_assign(true);
+    assert_eq!(word[0], 12);
+    word[0] = 0;
+    BitRef::new(&mut word, 3).or_assign(false);
+    assert_eq!(word[0], 0);
+    BitRef::new(&mut word, 3).or_assign(true);
+    assert_eq!(word[0], 8);
+    BitRef::new(&mut word, 3).or_assign(true);
+    assert_eq!(word[0], 8);
+    BitRef::new(&mut word, 3).or_assign(false);
+    assert_eq!(word[0], 8);
+}
+
+fn bit_andr() {
+    let mut word = [8u64];
+    BitRef::new(&mut word, 2).and_assign(false);
+    assert_eq!(word[0], 8);
+    BitRef::new(&mut word, 2).and_assign(true);
+    assert_eq!(word[0], 8);
+    BitRef::new(&mut word, 3).and_assign(true);
+    assert_eq!(word[0], 8);
+    BitRef::new(&mut word, 3).and_assign(false);
+    assert_eq!(word[0], 0);
+    BitRef::new(&mut word, 3).and_assign(false);
+    assert_eq!(word[0], 0);
+    BitRef::new(&mut word, 3).and_assign(true);
+    assert_eq!(word[0], 0);
+}
+
+/// Stim swaps two references into one word; here the two bits sit in two copies and are written back.
+fn swap_with() {
+    fn swap(word: &mut [u64; 1]) {
+        let b3 = BitRef::new(word, 3).get();
+        let b5 = BitRef::new(word, 5).get();
+        BitRef::new(word, 3).set(b5);
+        BitRef::new(word, 5).set(b3);
+    }
+    let mut word = [8u64];
+    swap(&mut word);
+    assert_eq!(word[0], 32);
+    swap(&mut word);
+    assert_eq!(word[0], 8);
+    word[0] = 0;
+    swap(&mut word);
+    assert_eq!(word[0], 0);
+    word[0] = u64::MAX;
+    swap(&mut word);
+    assert_eq!(word[0], u64::MAX);
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("bit_ref.get");
+    get();
+    t.start("bit_ref.set");
+    set();
+    t.start("bit_ref.bit_xor");
+    bit_xor();
+    t.start("bit_ref.bit_or");
+    bit_or();
+    t.start("bit_ref.bit_andr");
+    bit_andr();
+    t.start("bit_ref.swap_with");
+    swap_with();
+}

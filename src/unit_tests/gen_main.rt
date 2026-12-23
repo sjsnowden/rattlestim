@@ -1,0 +1,27 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Runs the ported unit tests of the generators and error matcher. A failed assertion aborts after the test's name was printed.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use stim::cmd;
+use stim::gates::gates::GateDataMap;
+use stim::simulators;
+use stim::r#gen;
+use stim::util_bot::test_util::Runner;
+use stim::util_top;
+
+fn main() {
+    let mut t = Runner::new();
+    let data = GateDataMap::new();
+    simulators::matched_error_test::run(&mut t, &data);
+    simulators::error_matcher_test::run(&mut t, &data);
+    cmd::command_explain_errors_test::run(&mut t, &data);
+    util_top::export_crumble_url_test::run(&mut t, &data);
+    r#gen::circuit_gen_params_test::run(&mut t);
+    r#gen::gen_rep_code_test::run(&mut t);
+    r#gen::gen_surface_code_test::run(&mut t);
+    r#gen::gen_color_code_test::run(&mut t);
+    cmd::command_gen_test::run(&mut t);
+    println!("{} tests passed", t.count);
+}

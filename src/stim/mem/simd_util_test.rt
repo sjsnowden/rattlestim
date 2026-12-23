@@ -1,0 +1,163 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_util.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! The transposes, tested as Stim does: each is a permutation of the bits of an address.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_util::{inplace_transpose_64x64, interleave_mask, spread_bytes_32_to_64};
+use crate::mem::simd_word::inplace_transpose_square;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn expect_permutation<const L: usize, F: Fn(&mut SimdBits<L>)>(a: usize, func: F, permutation: &[usize])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_eq!(permutation.len(), a);
+    let area = 1usize << a;
+    let mut rng = independent_test_rng();
+    let mut data = SimdBits::<L>::random(area, &mut rng);
+    let mut expected = SimdBits::<L>::new(area);
+    for k_in in 0..area {
+        let mut k_out = 0;
+        for bit in 0..a {
+            if (k_in >> bit) & 1 != 0 {
+                k_out ^= 1 << permutation[bit];
+            }
+        }
+        expected.set(k_out, data.get(k_in));
+    }
+    func(&mut data);
+    assert!(data.equals(&expected.words), "not the expected address bit permutation");
+}
+
+fn transpose_u64s<const L: usize>(data: &mut SimdBits<L>, offset: usize, stride: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut u: Vec<u64> = (0..data.num_u64_padded()).map(|k| data.u64_at(k)).collect();
+    inplace_transpose_64x64(&mut u[offset..], stride);
+    for k in 0..u.len() {
+        data.set_u64(k, u[k]);
+    }
+}
+
+fn inplace_transpose_64x64_test<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let data = SimdBits::<L>::random(64 * 64, &mut rng);
+    let mut copy = data.clone();
+    transpose_u64s::<L>(&mut copy, 0, 1);
+    for i in 0..64 {
+        for j in 0..64 {
+            assert_eq!(data.get(i * 64 + j), copy.get(j * 64 + i));
+        }
+    }
+}
+
+/// The permutation that swaps the two groups of `w` address bits above bit `low`, then `extra` as it is.
+/// These are Stim's tables, which it writes out for each width.
+fn swapped(low: usize, w: usize) -> Vec<usize> {
+    let mut p: Vec<usize> = (0..w).map(|k| w + low + k).collect();
+    if low != 0 {
+        p.push(w);
+    }
+    for k in 0..w {
+        p.push(k);
+    }
+    p
+}
+
+fn inplace_transpose<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    // log2 of the width.
+    let w: usize = if L == 4 { 8 } else if L == 2 { 7 } else { 6 };
+    let square = swapped(0, w);
+    expect_permutation::<L, _>(2 * w, |d: &mut SimdBits<L>| inplace_transpose_square(&mut d.words, 0, 1), &square);
+    let mut two = swapped(0, w);
+    two.push(2 * w);
+    expect_permutation::<L, _>(
+        2 * w + 1,
+        |d: &mut SimdBits<L>| {
+            inplace_transpose_square(&mut d.words, 0, 1);
+            inplace_transpose_square(&mut d.words, 64 * L, 1);
+        },
+        &two,
+    );
+    let strided = swapped(1, w);
+    expect_permutation::<L, _>(
+        2 * w + 1,
+        |d: &mut SimdBits<L>| {
+            inplace_transpose_square(&mut d.words, 0, 2);
+            inplace_transpose_square(&mut d.words, 1, 2);
+        },
+        &strided,
+    );
+}
+
+fn square_transpose<const L: usize>(d: &mut SimdBits<L>, n: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut t = SimdBitTable::<L>::new(n, n);
+    t.data = d.clone();
+    t.do_square_transpose();
+    *d = t.data;
+}
+
+fn simd_bit_table_transpose<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    expect_permutation::<L, _>(18, |d| square_transpose::<L>(d, 512), &[
+        9, 10, 11, 12, 13, 14, 15, 16, 17, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+    ]);
+    expect_permutation::<L, _>(20, |d| square_transpose::<L>(d, 1024), &[
+        10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+    ]);
+    expect_permutation::<L, _>(
+        18,
+        |d| {
+            let mut t = SimdBitTable::<L>::new(256, 1024);
+            t.data = d.clone();
+            *d = t.transposed().data;
+        },
+        &[8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0, 1, 2, 3, 4, 5, 6, 7],
+    );
+}
+
+fn interleave_and_spread<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_eq!(interleave_mask(1), 0x5555555555555555);
+    assert_eq!(interleave_mask(2), 0x3333333333333333);
+    assert_eq!(interleave_mask(4), 0x0F0F0F0F0F0F0F0F);
+    assert_eq!(interleave_mask(32), 0x00000000FFFFFFFF);
+    assert_eq!(spread_bytes_32_to_64(0x12345678), 0x0012003400560078);
+}
+
+fn at_width<const L: usize>(t: &mut Runner)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("simd_util.inplace_transpose_64x64", 64 * L);
+    inplace_transpose_64x64_test::<L>();
+    t.start_at_width("simd_util.inplace_transpose", 64 * L);
+    inplace_transpose::<L>();
+    t.start_at_width("simd_util.simd_bit_table_transpose", 64 * L);
+    simd_bit_table_transpose::<L>();
+    t.start_at_width("simd_util.interleave_and_spread", 64 * L);
+    interleave_and_spread::<L>();
+}
+
+pub fn run(t: &mut Runner) {
+    at_width::<1>(t);
+    at_width::<2>(t);
+    at_width::<4>(t);
+}

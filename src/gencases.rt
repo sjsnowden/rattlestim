@@ -1,0 +1,87 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! `rattlestim gencases`, which `check_gen.sh` runs: one case a line on standard input, `op\targ\t...`, a newline
+//! in an argument written as the byte 1, and one line of answer for each. A refusal is the word `error`. Stim has no
+//! such command.
+
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+
+use stim::circuit::circuit::Circuit;
+use stim::cmd::command_gen::generate_circuit;
+use stim::dem::detector_error_model::DetectorErrorModel;
+use stim::gates::gates::GateDataMap;
+use stim::r#gen::circuit_gen_params::CircuitGenParameters;
+use stim::simulators::error_matcher::ErrorMatcher;
+use stim::util_top::export_crumble_url::export_crumble_url;
+
+fn number<T: std::str::FromStr>(text: &str) -> Result<T, String> {
+    text.parse().map_err(|_| format!("not a number: {text}"))
+}
+
+fn case(data: &GateDataMap, fields: &[String]) -> Result<String, String> {
+    match fields[0].as_str() {
+        "generate" if fields.len() == 9 => {
+            let code = fields[1].as_str();
+            let mut params = CircuitGenParameters::new(number(&fields[3])?, number(&fields[4])?, &fields[2]);
+            params.after_clifford_depolarization = number(&fields[5])?;
+            params.before_round_data_depolarization = number(&fields[6])?;
+            params.before_measure_flip_probability = number(&fields[7])?;
+            params.after_reset_flip_probability = number(&fields[8])?;
+            params.validate_params()?;
+            Ok(generate_circuit(data, code, &params)?.circuit.str(data))
+        }
+        "explain" if fields.len() == 4 => {
+            let filter = match fields[2].strip_prefix('+') {
+                Some(text) => Some(DetectorErrorModel::from_text(text)?),
+                None => None,
+            };
+            let circuit = Circuit::from_text(data, &fields[3])?;
+            let single = fields[1] == "1";
+            let mut text = String::new();
+            for e in ErrorMatcher::explain_errors_from_circuit(data, &circuit, filter.as_ref(), single)? {
+                text.push_str(&e.str());
+                text.push('\n');
+            }
+            Ok(text)
+        }
+        "crumble" if fields.len() == 4 => {
+            let circuit = Circuit::from_text(data, &fields[3])?;
+            let mut marks = BTreeMap::new();
+            for entry in fields[2].split('\u{2}').filter(|e| !e.is_empty()) {
+                let mut parts = entry.splitn(3, '|');
+                let k: i32 = number(parts.next().unwrap_or(""))?;
+                let single = parts.next() == Some("1");
+                let filter = match parts.next().and_then(|f| f.strip_prefix('+')) {
+                    Some(text) => Some(DetectorErrorModel::from_text(text)?),
+                    None => None,
+                };
+                let errors = ErrorMatcher::explain_errors_from_circuit(data, &circuit, filter.as_ref(), single)?;
+                marks.insert(k, errors);
+            }
+            Ok(export_crumble_url(data, &circuit, fields[1] == "1", &marks))
+        }
+        _ => Err("unknown case".to_string()),
+    }
+}
+
+pub fn main_gencases() {
+    let data = GateDataMap::new();
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(_) => std::process::exit(1),
+        };
+        let fields: Vec<String> = line.split('\t').map(|f| f.replace('\u{1}', "\n")).collect();
+        let answer = match case(&data, &fields) {
+            Ok(answer) => answer.replace('\n', "\u{1}"),
+            Err(_) => "error".to_string(),
+        };
+        if writeln!(stdout, "{answer}").is_err() || stdout.flush().is_err() {
+            std::process::exit(1);
+        }
+    }
+}

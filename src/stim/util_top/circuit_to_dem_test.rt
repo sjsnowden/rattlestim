@@ -1,0 +1,113 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_to_dem.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `circuit_to_dem.test.cc`.
+
+#![dialect(Rust)]
+
+use crate::circuit::circuit::Circuit;
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::gates::gates::GateDataMap;
+use crate::util_bot::test_util::Runner;
+use crate::util_top::circuit_to_dem::{circuit_to_dem, DemOptions};
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    let parse = |text: &str| Circuit::from_text(&data, text).unwrap();
+    let model = |text: &str| DetectorErrorModel::from_text(text).unwrap();
+    let options = DemOptions::default_options();
+    let mut approx = DemOptions::default_options();
+    approx.approximate_disjoint_errors_threshold = 1.0;
+
+    t.start("circuit_to_dem.heralded_noise_basis");
+    let actual = circuit_to_dem(&data, &parse(r#"
+            MXX 0 1
+            MZZ 0 1
+            HERALDED_PAULI_CHANNEL_1(0.25, 0, 0, 0) 0
+            MXX 0 1
+            MZZ 0 1
+            DETECTOR(2) rec[-3]
+            DETECTOR(3) rec[-2] rec[-5]
+            DETECTOR(5) rec[-1] rec[-4]
+        "#), options).unwrap();
+    assert!(actual.text() == model(r#"
+            error(0.25) D0
+            detector(2) D0
+            detector(3) D1
+            detector(5) D2
+        "#).text());
+    let actual = circuit_to_dem(&data, &parse(r#"
+            MXX 0 1
+            MZZ 0 1
+            HERALDED_PAULI_CHANNEL_1(0, 0.25, 0, 0) 0
+            MXX 0 1
+            MZZ 0 1
+            DETECTOR(2) rec[-3]
+            DETECTOR(3) rec[-2] rec[-5]
+            DETECTOR(5) rec[-1] rec[-4]
+        "#), options).unwrap();
+    assert!(actual.text() == model(r#"
+            error(0.25) D0 D2
+            detector(2) D0
+            detector(3) D1
+            detector(5) D2
+        "#).text());
+    let actual = circuit_to_dem(&data, &parse(r#"
+            MXX 0 1
+            MZZ 0 1
+            HERALDED_PAULI_CHANNEL_1(0, 0, 0.25, 0) 0
+            MXX 0 1
+            MZZ 0 1
+            DETECTOR(2) rec[-3]
+            DETECTOR(3) rec[-2] rec[-5]
+            DETECTOR(5) rec[-1] rec[-4]
+        "#), options).unwrap();
+    assert!(actual.text() == model(r#"
+            error(0.25) D0 D1 D2
+            detector(2) D0
+            detector(3) D1
+            detector(5) D2
+        "#).text());
+    let actual = circuit_to_dem(&data, &parse(r#"
+            MXX 0 1
+            MZZ 0 1
+            HERALDED_PAULI_CHANNEL_1(0, 0, 0, 0.25) 0
+            MXX 0 1
+            MZZ 0 1
+            DETECTOR(2) rec[-3]
+            DETECTOR(3) rec[-2] rec[-5]
+            DETECTOR(5) rec[-1] rec[-4]
+        "#), options).unwrap();
+    assert!(actual.text() == model(r#"
+            error(0.25) D0 D1
+            detector(2) D0
+            detector(3) D1
+            detector(5) D2
+        "#).text());
+    let actual = circuit_to_dem(&data, &parse(r#"
+            MXX 0 1
+            MZZ 0 1
+            HERALDED_PAULI_CHANNEL_1(0.125, 0, 0.25, 0) 0
+            MXX 0 1
+            MZZ 0 1
+            DETECTOR(2) rec[-3]
+            DETECTOR(3) rec[-2] rec[-5]
+            DETECTOR(5) rec[-1] rec[-4]
+        "#), approx).unwrap();
+    assert!(actual.text() == model(r#"
+            error(0.125) D0
+            error(0.25) D0 D1 D2
+            detector(2) D0
+            detector(3) D1
+            detector(5) D2
+        "#).text());
+    assert!(circuit_to_dem(&data, &parse(r#"
+            MXX 0 1
+            MZZ 0 1
+            HERALDED_PAULI_CHANNEL_1(0.125, 0, 0.25, 0) 0
+            MXX 0 1
+            MZZ 0 1
+            DETECTOR(2) rec[-3]
+            DETECTOR(3) rec[-2] rec[-5]
+            DETECTOR(5) rec[-1] rec[-4]
+        "#), options).is_err());
+}

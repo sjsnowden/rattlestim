@@ -1,0 +1,42 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_explain_errors.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `command_explain_errors.cc`.
+
+#![dialect(Rust)]
+
+use crate::circuit::circuit::Circuit;
+use crate::cmd::command_io::{read_file, read_path_or_stdin, read_text_file, text_of, Sink};
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::error_matcher::ErrorMatcher;
+use crate::util_bot::arg_parse::{check_for_unknown_arguments, find_bool_argument, find_path_argument};
+
+pub fn command_explain_errors<F: FnMut(&[u8])>(
+    data: &GateDataMap,
+    args: &[String],
+    stdin: &dyn Fn() -> Result<Vec<u8>, String>,
+    write: &mut F,
+) -> Result<(), String> {
+    check_for_unknown_arguments(&["--dem_filter", "--single", "--out", "--in"], &[], "explain_errors", args)?;
+    let input = find_path_argument("--in", args)?;
+    let in_file = match input {
+        Some(path) => Some(read_file(path)?),
+        None => None,
+    };
+    let mut out = Sink::new(find_path_argument("--out", args)?)?;
+    let single = find_bool_argument("--single", args)?;
+    let filter = match find_path_argument("--dem_filter", args)? {
+        Some(path) => Some(DetectorErrorModel::from_text(&read_text_file(path)?)?),
+        None => None,
+    };
+    let circuit = Circuit::from_text(data, &text_of(match in_file {
+        Some(bytes) => bytes,
+        None => read_path_or_stdin(None, stdin)?,
+    })?)?;
+    let mut text = String::new();
+    for e in ErrorMatcher::explain_errors_from_circuit(data, &circuit, filter.as_ref(), single)? {
+        text.push_str(&e.str());
+        text.push('\n');
+    }
+    out.done(text.as_bytes(), write)
+}

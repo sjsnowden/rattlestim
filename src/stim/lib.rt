@@ -1,0 +1,22 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! A port of Stim 1.16.0's bit-packed memory, gates table and frame sampler to Rattle.
+//! The file split follows Stim's `src/stim/`.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod circuit;
+pub mod cmd;
+pub mod dem;
+pub mod gates;
+pub mod r#gen;
+pub mod io;
+pub mod mem;
+pub mod noise;
+pub mod search;
+pub mod simulators;
+pub mod stabilizers;
+pub mod util_bot;
+pub mod util_top;
+pub mod main_namespaced;
+pub mod main_namespaced_test;

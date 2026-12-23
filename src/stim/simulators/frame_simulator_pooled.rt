@@ -1,0 +1,244 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/frame_simulator.inl, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! The frame simulator's noise as rule D2 (docs/DESIGN.md) draws it. Each function here does what its namesake in
+//! `frame_simulator.rt` does, with the hits taken from the batch's cursor (`pooled.rt`). The places of a circuit are
+//! its noisy targets in the order it runs them, so repeat blocks need no unrolling. A chain of correlated errors is
+//! drawn link by link, each link a place, and a shot in which a link fired is closed to the links after it, which
+//! gives the chain the law of one place with several outcomes.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::gates::gate_type::GateType;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::simulators::frame_simulator::{flip_bit, FrameSimulator};
+use crate::simulators::pooled::{Cursor, Groups, Stream, BATCH_SHOTS};
+use crate::circuit::gate_target::*;
+
+/// The probability that one place of the instruction fires, or `None` if it is not noise the sampler draws.
+pub fn rate_of(inst: &CircuitInstruction<'_>) -> Option<f64> {
+    match inst.gate_type {
+        GateType::DEPOLARIZE1
+        | GateType::DEPOLARIZE2
+        | GateType::X_ERROR
+        | GateType::Y_ERROR
+        | GateType::Z_ERROR
+        | GateType::E
+        | GateType::ELSE_CORRELATED_ERROR
+        | GateType::HERALDED_ERASE => Some(inst.args[0]),
+        // The outcomes are disjoint; a sum that rounding has carried past 1 is 1.
+        GateType::PAULI_CHANNEL_1 | GateType::PAULI_CHANNEL_2 | GateType::HERALDED_PAULI_CHANNEL_1 => {
+            Some(inst.args.iter().sum::<f64>().min(1.0))
+        }
+        // The flip probability of a measurement. MPP and the pair measurements run as these.
+        GateType::M
+        | GateType::MX
+        | GateType::MY
+        | GateType::MR
+        | GateType::MRX
+        | GateType::MRY
+        | GateType::MXX
+        | GateType::MYY
+        | GateType::MZZ
+        | GateType::MPP
+        | GateType::MPAD => Some(if inst.args.is_empty() { 0.0 } else { inst.args[0] }),
+        _ => None,
+    }
+}
+
+fn collect_rates(circuit: &Circuit, out: &mut Vec<f64>) {
+    for op in circuit.operations.iter() {
+        if let Some(p) = rate_of(&op.view()) {
+            out.push(p);
+        }
+    }
+    for block in circuit.blocks.iter() {
+        collect_rates(block, out);
+    }
+}
+
+/// The cursor a circuit's batches are drawn with: its groups are those of every rate written in the circuit.
+pub fn cursor_for_circuit(circuit: &Circuit) -> Cursor {
+    let mut rates = Vec::new();
+    collect_rates(circuit, &mut rates);
+    Cursor::new(Groups::new(rates.into_iter()))
+}
+
+/// The first outcome `k` with `u < weights[0] + ... + weights[k]`, or the last.
+fn choose(weights: &[f64], u: f64) -> usize {
+    let mut sum = 0.0;
+    for (k, &w) in weights.iter().enumerate() {
+        sum += w;
+        if u < sum {
+            return k;
+        }
+    }
+    // Rounding only.
+    let mut last = weights.len() - 1;
+    while last > 0 && weights[last] == 0.0 {
+        last -= 1;
+    }
+    last
+}
+
+impl<'g, const L: usize> FrameSimulator<'g, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub(crate) fn pooled_cursor(&mut self) -> &mut Cursor {
+        match &mut self.pooled {
+            Some(c) => c,
+            None => panic!("not pooled"),
+        }
+    }
+
+    /// Draws `places` places of rate `p`; `body(self, place, shot, stream)` for each hit.
+    fn pooled_draw<F: FnMut(&mut FrameSimulator<'g, L>, usize, usize, &mut Stream)>(
+        &mut self,
+        p: f64,
+        places: usize,
+        mut body: F,
+    ) {
+        // The cursor is taken out while the frames are written to.
+        let mut cursor = match self.pooled.take() {
+            Some(c) => c,
+            None => panic!("not pooled"),
+        };
+        cursor.draw(p, places, |k, shot, stream| body(self, k, shot, stream));
+        self.pooled = Some(cursor);
+    }
+
+    /// The random bits of one row, one for each shot of the batch.
+    pub(crate) fn pooled_randomize(&mut self, x: bool, q: usize) {
+        let row = if x { self.x_table.row_mut(q) } else { self.z_table.row_mut(q) };
+        let stream = match &mut self.pooled {
+            Some(c) => &mut c.stream,
+            None => panic!("not pooled"),
+        };
+        for k in 0..BATCH_SHOTS / 64 {
+            bits::set_u64(row, k, stream.next_u64());
+        }
+    }
+
+    pub(crate) fn pooled_pauli_error(&mut self, inst: CircuitInstruction<'_>, flip_x: bool, flip_z: bool) {
+        let targets = inst.targets;
+        self.pooled_draw(inst.args[0], targets.len(), |sim, k, shot, _| {
+            let q = targets[k].data as usize;
+            if flip_x {
+                flip_bit(&mut sim.x_table, q, shot, true);
+            }
+            if flip_z {
+                flip_bit(&mut sim.z_table, q, shot, true);
+            }
+        });
+    }
+
+    pub(crate) fn pooled_depolarize1(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        self.pooled_draw(inst.args[0], targets.len(), |sim, k, shot, stream| {
+            let p = 1 + stream.below(3);
+            let q = targets[k].data as usize;
+            flip_bit(&mut sim.x_table, q, shot, p & 1 != 0);
+            flip_bit(&mut sim.z_table, q, shot, p & 2 != 0);
+        });
+    }
+
+    pub(crate) fn pooled_depolarize2(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        self.pooled_draw(inst.args[0], targets.len() / 2, |sim, k, shot, stream| {
+            let p = 1 + stream.below(15);
+            let t1 = targets[2 * k].data as usize;
+            let t2 = targets[2 * k + 1].data as usize;
+            flip_bit(&mut sim.x_table, t1, shot, p & 1 != 0);
+            flip_bit(&mut sim.z_table, t1, shot, p & 2 != 0);
+            flip_bit(&mut sim.x_table, t2, shot, p & 4 != 0);
+            flip_bit(&mut sim.z_table, t2, shot, p & 8 != 0);
+        });
+    }
+
+    /// `PAULI_CHANNEL_1` (`q` = 1) and `PAULI_CHANNEL_2` (`q` = 2): one place with disjoint outcomes. Outcome
+    /// `pauli` has two bits for each qubit, the first qubit's the higher: 1 is X, 2 is Y, 3 is Z.
+    pub(crate) fn pooled_pauli_channel(&mut self, inst: CircuitInstruction<'_>, q: usize) {
+        let targets = inst.targets;
+        let total = match rate_of(&inst) {
+            Some(t) => t,
+            None => return,
+        };
+        let args = inst.args;
+        self.pooled_draw(total, targets.len() / q, |sim, k, shot, stream| {
+            let pauli = 1 + choose(args, stream.uniform() * total);
+            for j in 0..q {
+                let t = targets[k * q + j].data as usize;
+                let z = (pauli >> (2 * (q - j - 1))) & 2 != 0;
+                let y = (pauli >> (2 * (q - j - 1))) & 1 != 0;
+                flip_bit(&mut sim.x_table, t, shot, z ^ y);
+                flip_bit(&mut sim.z_table, t, shot, z);
+            }
+        });
+    }
+
+    /// One link of a chain: `E` or `ELSE_CORRELATED_ERROR`.
+    pub(crate) fn pooled_correlated_error(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        self.pooled_draw(inst.args[0], 1, |sim, _, shot, _| {
+            if bits::get(&sim.last_correlated_error_occurred.words, shot) {
+                return;
+            }
+            sim.last_correlated_error_occurred.set(shot, true);
+            for t in targets.iter() {
+                let q = t.qubit_value() as usize;
+                if t.data & TARGET_PAULI_X_BIT != 0 {
+                    flip_bit(&mut sim.x_table, q, shot, true);
+                }
+                if t.data & TARGET_PAULI_Z_BIT != 0 {
+                    flip_bit(&mut sim.z_table, q, shot, true);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn pooled_heralded_erase(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        self.reserve_heralds(targets.len());
+        let stored = self.m_record.stored;
+        self.pooled_draw(inst.args[0], targets.len(), |sim, k, shot, stream| {
+            let q = targets[k].qubit_value() as usize;
+            let r = stream.next_u64();
+            flip_bit(&mut sim.x_table, q, shot, r & 1 != 0);
+            flip_bit(&mut sim.z_table, q, shot, r & 2 != 0);
+            sim.m_record.storage.set(stored + k, shot, true);
+        });
+        self.m_record.stored += targets.len();
+        self.m_record.unwritten += targets.len();
+    }
+
+    pub(crate) fn pooled_heralded_pauli_channel_1(&mut self, inst: CircuitInstruction<'_>) {
+        let targets = inst.targets;
+        self.reserve_heralds(targets.len());
+        let stored = self.m_record.stored;
+        let total = inst.args.iter().sum::<f64>().min(1.0);
+        let args = inst.args;
+        self.pooled_draw(total, targets.len(), |sim, k, shot, stream| {
+            let q = targets[k].qubit_value() as usize;
+            sim.m_record.storage.set(stored + k, shot, true);
+            // I, X, Y, Z.
+            let pauli = choose(args, stream.uniform() * total);
+            flip_bit(&mut sim.x_table, q, shot, pauli == 1 || pauli == 2);
+            flip_bit(&mut sim.z_table, q, shot, pauli == 2 || pauli == 3);
+        });
+        self.m_record.stored += targets.len();
+        self.m_record.unwritten += targets.len();
+    }
+
+    /// `MeasureRecordBatch::reserve_noisy_space_for_results`: a row for each target, holding its flips.
+    pub(crate) fn pooled_noisy_results(&mut self, inst: &CircuitInstruction<'_>) {
+        let count = inst.targets.len();
+        self.reserve_heralds(count);
+        let p = if inst.args.is_empty() { 0.0 } else { inst.args[0] };
+        let stored = self.m_record.stored;
+        self.pooled_draw(p, count, |sim, k, shot, _| {
+            sim.m_record.storage.set(stored + k, shot, true);
+        });
+    }
+}

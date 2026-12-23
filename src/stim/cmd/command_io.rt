@@ -1,0 +1,78 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! What the commands share where Stim uses `FILE*`: an input is read whole from a path or from standard input, and
+//! output goes to a file or to `write`, which stands for standard output.
+
+use std::io::Read;
+
+use crate::io::raii_file::RaiiFile;
+
+/// As `fopen` and reading: a directory opens and gives nothing.
+pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    if std::path::Path::new(path).is_dir() {
+        return Ok(Vec::new());
+    }
+    std::fs::read(path).map_err(|_| format!("Failed to open '{path}'"))
+}
+
+pub fn read_text_file(path: &str) -> Result<String, String> {
+    text_of(read_file(path)?)
+}
+
+pub fn read_path_or_stdin(path: Option<&str>, stdin: &dyn Fn() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    match path {
+        Some(p) => read_file(p),
+        None => stdin(),
+    }
+}
+
+pub fn read_stdin() -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    match std::io::stdin().read_to_end(&mut bytes) {
+        Ok(_) => Ok(bytes),
+        Err(_) => Err("can't read standard input".to_string()),
+    }
+}
+
+pub fn text_of(bytes: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|_| "the input is not text".to_string())
+}
+
+/// The bytes of an output are written once they are this many.
+const CHUNK: usize = 1 << 20;
+
+pub struct Sink {
+    pub file: RaiiFile,
+    failed: bool,
+}
+
+impl Sink {
+    /// With no path, what is written goes to `write`.
+    pub fn new(path: Option<&str>) -> Result<Sink, String> {
+        Ok(Sink { file: RaiiFile::create(path)?, failed: false })
+    }
+
+    pub fn put<F: FnMut(&[u8])>(&mut self, bytes: &[u8], write: &mut F) {
+        if self.file.is_open() {
+            self.failed |= self.file.write(bytes).is_err();
+        } else {
+            write(bytes);
+        }
+    }
+
+    /// Writes out `bytes` and empties it if it has grown long.
+    pub fn drain<F: FnMut(&[u8])>(&mut self, bytes: &mut Vec<u8>, write: &mut F) {
+        if bytes.len() >= CHUNK {
+            self.put(bytes, write);
+            bytes.clear();
+        }
+    }
+
+    pub fn done<F: FnMut(&[u8])>(&mut self, bytes: &[u8], write: &mut F) -> Result<(), String> {
+        self.put(bytes, write);
+        if self.failed {
+            return Err("can't write a file".to_string());
+        }
+        self.file.done();
+        Ok(())
+    }
+}

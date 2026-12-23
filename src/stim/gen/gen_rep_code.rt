@@ -1,0 +1,114 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/gen/gen_rep_code.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `gen_rep_code.{h,cc}`.
+
+use std::collections::BTreeMap;
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_target::TARGET_RECORD_BIT;
+use crate::gates::gates::GateDataMap;
+use crate::r#gen::circuit_gen_params::{CircuitGenParameters, GeneratedCircuit};
+
+pub fn generate_rep_code_circuit(data: &GateDataMap, params: &CircuitGenParameters) -> Result<GeneratedCircuit, String> {
+    if params.task != "memory" {
+        return Err(format!(
+            "Unrecognized task '{}'. Known repetition_code tasks:\n    'memory': Initialize |0>, protect with parity measurements, measure.\n",
+            params.task
+        ));
+    }
+    if params.rounds < 1 {
+        return Err("Need rounds >= 1.".to_string());
+    }
+    if params.distance < 2 {
+        return Err("Need a distance >= 2.".to_string());
+    }
+    // A bound of the port: the qubits must fit a target.
+    if params.distance > 1 << 22 {
+        return Err("The distance is too large.".to_string());
+    }
+
+    let m: u32 = params.distance - 1;
+    let n: u32 = m * 2 + 1;
+
+    // Lay out qubits and determine interaction targets.
+    let mut all_qubits: Vec<u32> = Vec::new();
+    let mut data_qubits: Vec<u32> = Vec::new();
+    let mut cnot_targets_1: Vec<u32> = Vec::new();
+    let mut cnot_targets_2: Vec<u32> = Vec::new();
+    let mut measurement_qubits: Vec<u32> = Vec::new();
+    for q in 0..n {
+        all_qubits.push(q);
+        if q % 2 == 0 {
+            data_qubits.push(q);
+        } else {
+            measurement_qubits.push(q);
+            cnot_targets_1.push(q - 1);
+            cnot_targets_1.push(q);
+            cnot_targets_2.push(q + 1);
+            cnot_targets_2.push(q);
+        }
+    }
+
+    // Build the repeated actions that make up the repetition code cycle.
+    let mut cycle_actions = Circuit::new();
+    params.append_begin_round_tick(data, &mut cycle_actions, &data_qubits)?;
+    params.append_unitary_2(data, &mut cycle_actions, "CNOT", &cnot_targets_1)?;
+    cycle_actions.safe_append_u(data, "TICK", &[], &[])?;
+    params.append_unitary_2(data, &mut cycle_actions, "CNOT", &cnot_targets_2)?;
+    cycle_actions.safe_append_u(data, "TICK", &[], &[])?;
+    params.append_measure_reset(data, &mut cycle_actions, &measurement_qubits, 'Z')?;
+
+    // Build the start of the circuit, getting a state that's ready to cycle.
+    // In particular, the first cycle has different detectors and so has to be handled special.
+    let mut head = Circuit::new();
+    params.append_reset(data, &mut head, &all_qubits, 'Z')?;
+    head.append(data, &cycle_actions);
+    for k in 0..m {
+        head.safe_append_u(data, "DETECTOR", &[(m - k) | TARGET_RECORD_BIT], &[2.0 * k as f64 + 1.0, 0.0])?;
+    }
+
+    // Build the repeated body of the circuit, including the detectors comparing to previous cycles.
+    let mut body = cycle_actions.clone();
+    body.safe_append_u(data, "SHIFT_COORDS", &[], &[0.0, 1.0])?;
+    for k in 0..m {
+        body.safe_append_u(
+            data,
+            "DETECTOR",
+            &[(m - k) | TARGET_RECORD_BIT, (2 * m - k) | TARGET_RECORD_BIT],
+            &[2.0 * k as f64 + 1.0, 0.0],
+        )?;
+    }
+
+    // Build the end of the circuit, getting out of the cycle state and terminating.
+    // In particular, the data measurements create detectors that have to be handled special.
+    // Also, the tail is responsible for identifying the logical observable.
+    let mut tail = Circuit::new();
+    params.append_measure(data, &mut tail, &data_qubits, 'Z')?;
+    for k in 0..m {
+        tail.safe_append_u(
+            data,
+            "DETECTOR",
+            &[(m - k) | TARGET_RECORD_BIT, (m - k + 1) | TARGET_RECORD_BIT, (2 * m - k + 1) | TARGET_RECORD_BIT],
+            &[2.0 * k as f64 + 1.0, 1.0],
+        )?;
+    }
+    tail.safe_append_u(data, "OBSERVABLE_INCLUDE", &[1 | TARGET_RECORD_BIT], &[0.0])?;
+
+    // Combine to form final circuit.
+    let mut full_circuit = head;
+    full_circuit.append(data, &body.repeated(params.rounds - 1)?);
+    full_circuit.append(data, &tail);
+
+    // Produce a 2d layout.
+    let mut layout = BTreeMap::new();
+    for k in 0..n {
+        layout.insert((k, 0), (if k & 1 == 0 { 'd' } else { 'Z' }, k));
+    }
+    layout.insert((0, 0), ('L', 0));
+
+    Ok(GeneratedCircuit {
+        circuit: full_circuit,
+        layout,
+        hint_str: "# Legend:\n#     d# = data qubit\n#     L# = data qubit with logical observable crossing\n#     Z# = measurement qubit\n".to_string(),
+    })
+}

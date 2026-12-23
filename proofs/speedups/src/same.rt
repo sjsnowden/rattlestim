@@ -1,0 +1,138 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! The theorems: each function runs the old code on one copy of the memory and the new code on another.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::memory::{SimdBitTable, SimdBits, SimdWord};
+use crate::writer::SampleFormat;
+use crate::{new, old};
+
+pub fn flip_bit<const L: usize>(
+    before: &mut SimdBitTable<L>,
+    after: &mut SimdBitTable<L>,
+    major: usize,
+    minor: usize,
+    value: bool,
+)
+where
+    LaneCount<L>: SupportedLaneCount,
+    requires { before.old ≡ after.old }
+    ensures { before.new ≡ after.new }
+    total_if { specs.Width L }
+    panics_only_if {
+        ¬ (specs.Width L × before.old.num_simd_words_minor * (64 * L) < 2 ^ 64 × specs.InTable L before.old major minor)
+    }
+{
+    old::flip_bit(before, major, minor, value);
+    new::flip_bit(after, major, minor, value);
+}
+
+/// When `flip_bit` panics, before the speedup (`use_new` false) or after it. No clause mentions `use_new`. If the call
+/// returns, the bit is in the table; if it panics, the bit isn't. `total_if` says where it is proved to end: Rattle's
+/// library doesn't say that a failed `assert!` ends.
+pub fn flip_bit_panics<const L: usize>(
+    use_new: bool,
+    table: &mut SimdBitTable<L>,
+    major: usize,
+    minor: usize,
+    value: bool,
+)
+where
+    LaneCount<L>: SupportedLaneCount,
+    requires { specs.Width L × specs.IsRectangle L table.old }
+    ensures returned { specs.InTable L table.old major minor }
+    ensures value { table.new ≡ specs.flip_bit L table.old major minor value }
+    ensures shape { specs.IsRectangle L table.new }
+    total_if { minor < table.old.num_simd_words_minor * (64 * L) }
+    panics_only_if { ¬ specs.InTable L table.old major minor }
+{
+    if use_new {
+        new::flip_bit(table, major, minor, value);
+    } else {
+        old::flip_bit(table, major, minor, value);
+    }
+}
+
+/// Every table that `SimdBitTable::new` makes is one that `flip_bit_panics` speaks of.
+pub fn new_table<const L: usize>(min_bits_major: usize, min_bits_minor: usize) -> SimdBitTable<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+    ensures { specs.Width L → specs.IsRectangle L result }
+{
+    SimdBitTable::new(min_bits_major, min_bits_minor)
+}
+
+pub fn inplace_transpose_square<const L: usize>(
+    before: &mut [SimdWord<L>],
+    after: &mut [SimdWord<L>],
+    start: usize,
+    stride: usize,
+)
+where
+    LaneCount<L>: SupportedLaneCount,
+    requires { before.old ≡ after.old }
+    ensures { 0 < stride → before.new ≡ after.new }
+    total_if { specs.Width L }
+    panics_only_if { ¬ (specs.Width L × specs.HasSquare L start stride before.old) }
+{
+    old::inplace_transpose_square(before, start, stride);
+    new::inplace_transpose_square(after, start, stride);
+}
+
+pub fn exchange_low_indices<const L: usize>(before: &mut SimdBitTable<L>, after: &mut SimdBitTable<L>)
+where
+    LaneCount<L>: SupportedLaneCount,
+    requires { before.old ≡ after.old }
+    ensures { before.new ≡ after.new }
+    total_if { specs.Width L }
+    panics_only_if { ¬ (specs.Width L × specs.IsWhole L before.old) }
+{
+    before.old_exchange_low_indices();
+    after.new_exchange_low_indices();
+}
+
+/// The third speedup's table: only the lanes that `rows` rows fill are the same.
+pub fn transposed<const L: usize>(table: &SimdBitTable<L>, rows: usize) -> (SimdBitTable<L>, SimdBitTable<L>)
+where
+    LaneCount<L>: SupportedLaneCount,
+    ensures {
+        specs.Width L →
+        specs.SameLanes L (specs.lanes_for L table.now.num_simd_words_major rows)
+            (table.now.num_simd_words_minor * (64 * L)) result.0 result.1
+    }
+    total_if { specs.Width L }
+    panics_only_if { ¬ (specs.Width L × specs.CanTurn L table.now × 4 * ((rows + 63) / 64 * 64) < 2 ^ 64) }
+{
+    let before = table.transposed();
+    let after = table.transposed_of_first_rows(rows);
+    (before, after)
+}
+
+/// The third speedup: when both return, the bytes appended and the result are the same.
+pub fn write_table_data<const L: usize>(
+    before: &mut Vec<u8>,
+    after: &mut Vec<u8>,
+    num_shots: usize,
+    num_measurements: usize,
+    reference_sample: &SimdBits<L>,
+    table: &SimdBitTable<L>,
+    format: SampleFormat,
+    dets_prefix_1: u8,
+    dets_prefix_2: u8,
+    dets_prefix_transition: usize,
+) -> (Result<(), String>, Result<(), String>)
+where
+    LaneCount<L>: SupportedLaneCount,
+    requires { before.old ≡ after.old }
+    ensures { specs.Width L → before.new ≡ after.new × result.0 ≡ result.1 }
+{
+    let first = old::write_table_data(
+        before, num_shots, num_measurements, reference_sample, table, format, dets_prefix_1, dets_prefix_2,
+        dets_prefix_transition,
+    );
+    let second = new::write_table_data(
+        after, num_shots, num_measurements, reference_sample, table, format, dets_prefix_1, dets_prefix_2,
+        dets_prefix_transition,
+    );
+    (first, second)
+}

@@ -1,0 +1,123 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod Tables ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, [], cond, bit_and, bit_xor, drop, ◌%◌, ◌/◌, ◌^◌,◌<◌, ◌-◌, ◌≡◌, ◌≤◌, ℕ, refl, take, ◌*◌, ◌++◌, ◌+◌
+from Rattle.speedups.specs use Word, with_words
+from std.Path use ap, sym, ◌∙◌
+from Rattle.speedups.crate.needs use
+    memory-impl-SimdBitTable-L-row_mut-returns-clause-rest-goal,
+    memory-impl-SimdBitTable-L-row_mut-returns-clause-row-goal, old-flip_bit-returns-goal
+from Rattle.speedups.crate.proofs.Facts use get_inside, row_done, row_reached, set_inside
+from RattleLanguage.Target use address_space
+from Rattle.speedups.crate.proofs.Turning use below_quotient
+from native.Nat use div-mul-le_self, mod-eq_of_lt, mul-le-mul_right, mul_assoc, mul_comm
+use Rattle.speedups.crate.needs as needs
+from native.List use get_or, length, length-drop, length-take, set
+
+pub memory-impl-SimdBitTable-L-row_mut-returns-clause-row {𝓁} :
+    memory-impl-SimdBitTable-L-row_mut-returns-clause-row-goal {𝓁}
+memory-impl-SimdBitTable-L-row_mut-returns-clause-row generics known =
+  known.checked_subslice.ensures.picks.0
+  ∙ ap (λ words. drop (known.args.major_index * known.args.self.old.num_simd_words_minor)
+    (take ((known.args.major_index + 1) * known.args.self.old.num_simd_words_minor) words)) known.deref_mut.ensures.before
+
+pub memory-impl-SimdBitTable-L-row_mut-returns-clause-rest {𝓁} :
+    memory-impl-SimdBitTable-L-row_mut-returns-clause-rest-goal {𝓁}
+memory-impl-SimdBitTable-L-row_mut-returns-clause-rest generics known =
+  known.end-self ∙ ap (with_words known.args.self.old)
+    (sym known.deref_mut.ensures.after
+      ∙ known.checked_subslice.ensures.picks.1
+      ∙ (λ t.
+        (take (known.args.major_index * known.args.self.old.num_simd_words_minor)
+          (take ((known.args.major_index + 1) * known.args.self.old.num_simd_words_minor)
+            (known.deref_mut.ensures.before t))
+          ++ (known.end-value ∙ known.end-value-2) t)
+          ++ drop ((known.args.major_index + 1) * known.args.self.old.num_simd_words_minor)
+            (known.deref_mut.ensures.before t)))
+
+pub old-flip_bit-returns {𝓁} : old-flip_bit-returns-goal {𝓁}
+old-flip_bit-returns generics known =
+  known.row_mut.ensures.rest
+  ∙ ap (with_words known.args.table.old)
+    ((λ t. take s (take e ws)
+        ++ (known.end-value ∙ known.flip.ensures.value
+          ∙ (λ t. written (known.row_mut.ensures.row t))) t
+        ++ drop e ws)
+      ∙ set_inside ws s e q _ within
+      ∙ ap (λ word. set ws (s + q) (changed word)) (get_inside ws s e q [] within))
+  where
+    n : ℕ
+    n = known.args.table.old.num_simd_words_minor
+    ws : List Word
+    ws = known.args.table.old.«data».words
+    s : ℕ
+    s = known.args.major * n
+    e : ℕ
+    e = (known.args.major + 1) * n
+    q : ℕ
+    q = known.args.minor / (64 * generics.L)
+    changed : Word → Word
+    changed old =
+      set old ((known.args.minor / 64) % generics.L)
+        (bit_xor (get_or old ((known.args.minor / 64) % generics.L) 0)
+          (cond known.args.value 1 0 * 2 ^ bit_and known.args.minor 63 % 2 ^ 64))
+    written : List Word → List Word
+    written row = set row q (changed (get_or row q []))
+    within : s + q < e
+    within = grind only (known.flip.ensures.inside, ap length known.row_mut.ensures.row, length-drop s (take e ws),
+      length-take e ws)
+
+pub old-impl-SimdBitTable-L-old_exchange_low_indices-loop-maj_high-preserved {𝓁} :
+    needs.old-impl-SimdBitTable-L-old_exchange_low_indices-loop-maj_high-preserved-goal {𝓁}
+old-impl-SimdBitTable-L-old_exchange_low_indices-loop-maj_high-preserved generics known =
+  (row_done generics.L n known.loop-maj_high.maj_high known.loop-min_high.min_high _ known.loop-min_high.self-data-words
+      known.loop-maj_high.self-data-words known.args.self.old.«data».words next known.loop-min_high.is-between
+      known.loop-min_high-test.is known.loop-min_high.invariant.0 known.loop-maj_high.invariant.0,
+    known.loop-min_high.invariant.1,
+    λ width some. row_reached generics.L n known.loop-maj_high.maj_high known.loop-min_high.min_high _ _ width some next
+      known.loop-min_high-test.is
+      (known.loop-min_high.invariant.2 width (omega only (some, known.loop-min_high-test.is))))
+  where
+    n : ℕ
+    n = known.args.self.old.num_simd_words_minor
+    next : (known.loop-maj_high.maj_high + 1) % address_space known.target ≡ known.loop-maj_high.maj_high + 1
+    next = mod-eq_of_lt (omega only (known.loop-maj_high-test.is, known.ranges.self-num_simd_words_major))
+
+pub new-impl-SimdBitTable-L-new_exchange_low_indices-loop-maj_high-preserved {𝓁} :
+    needs.new-impl-SimdBitTable-L-new_exchange_low_indices-loop-maj_high-preserved-goal {𝓁}
+new-impl-SimdBitTable-L-new_exchange_low_indices-loop-maj_high-preserved generics known =
+  (row_done generics.L n known.loop-maj_high.maj_high known.loop-min_high.min_high _ known.loop-min_high.self-data-words
+      known.loop-maj_high.self-data-words known.args.self.old.«data».words next known.loop-min_high.is-between
+      known.loop-min_high-test.is known.loop-min_high.invariant.0 known.loop-maj_high.invariant.0,
+    known.loop-min_high.invariant.1,
+    λ width some. row_reached generics.L n known.loop-maj_high.maj_high known.loop-min_high.min_high _ _ width some next
+      known.loop-min_high-test.is
+      (known.loop-min_high.invariant.2 width (omega only (some, known.loop-min_high-test.is))))
+  where
+    n : ℕ
+    n = known.args.self.old.num_simd_words_minor
+    next : (known.loop-maj_high.maj_high + 1) % address_space known.target ≡ known.loop-maj_high.maj_high + 1
+    next = mod-eq_of_lt (omega only (known.loop-maj_high-test.is, known.ranges.self-num_simd_words_major))
+
+pub new-flip_bit-returns-clause-inside {𝓁} : needs.new-flip_bit-returns-clause-inside-goal {𝓁}
+new-flip_bit-returns-clause-inside generics known width (size, _) = (column, omega only (whole, last))
+  where
+    n : ℕ
+    n = known.args.table.old.num_simd_words_minor
+    words : ℕ
+    words = length known.args.table.old.«data».words
+    rows : ℕ
+    rows = 64 * generics.L * known.args.table.old.num_simd_words_major
+    column : known.args.minor / (64 * generics.L) < n
+    column = below_quotient (known.args.minor / (64 * generics.L)) known.args.minor (64 * generics.L) n
+      (div-mul-le_self known.args.minor (64 * generics.L))
+      (omega only (known.assert!if-minor-num_minor_bits_padded.is, known.assert!num_minor_bits_padded.ensures.value))
+    whole : words ≡ rows * n
+    whole = size ∙ mul_assoc n (64 * generics.L) known.args.table.old.num_simd_words_major ∙ mul_comm n rows
+    inside : known.args.major * n + known.args.minor / (64 * generics.L) < words
+    inside = grind only (known.check_bound.ensures.value, known.k.is, known.deref_mut.ensures.before)
+    row_in : known.args.major < rows
+    row_in = below_quotient known.args.major (known.args.major * n) n rows omega (omega only (inside, whole))
+    last : (known.args.major + 1) * n ≤ rows * n
+    last = mul-le-mul_right n (omega only row_in)

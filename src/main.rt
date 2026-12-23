@@ -1,0 +1,160 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! `rattlestim` answers the command line as `stim` does (`stim/main_namespaced.rt`), `diagram` aside.
+//! The word width is fixed when the program is built (`width.rs`); `rattlestim width` prints it.
+//! `rattlestim stab` (`stab.rt`) answers the cases of `check_stab.sh`.
+//! `rattlestim circuits` (`circuits.rt`) answers the cases of `check_circuits.sh`.
+//! `rattlestim gencases` (`gencases.rt`) answers the cases of `check_gen.sh`.
+//! `rattlestim noise` (`noise_cmd.rt`) puts the noise of a noise function into a noiseless circuit (rule D2 (docs/DESIGN.md)).
+//! `rattlestim reference_sample` prints the reference sample.
+//! The commands for what Stim offers only through Python are in `stim/cmd/command_library.rt`.
+
+mod circuits;
+mod flows;
+mod search;
+mod gencases;
+mod leftcases;
+mod noise_cmd;
+mod stab;
+mod width;
+
+use std::io::{Read, Write};
+
+use stim::cmd::command_library::{is_library_command, library_help, main_library};
+use stim::cmd::command_sample::command_reference_sample;
+use stim::dem::detector_error_model::DetectorErrorModel;
+use stim::gates::gates::GateDataMap;
+
+fn fail(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(1);
+}
+
+fn read_input(input: Option<&str>) -> String {
+    match input {
+        Some(path) => std::fs::read_to_string(path).unwrap_or_else(|_| fail("can't read the input file")),
+        None => {
+            let mut text = String::new();
+            if std::io::stdin().read_to_string(&mut text).is_err() {
+                fail("can't read standard input");
+            }
+            text
+        }
+    }
+}
+
+fn write_model(model: &DetectorErrorModel) {
+    let mut text = model.text();
+    text.push('\n');
+    let mut stdout = std::io::stdout();
+    if stdout.write_all(text.as_bytes()).is_err() || stdout.flush().is_err() {
+        fail("can't write the model");
+    }
+}
+
+/// `rattlestim dem [--in FILE]`: reads a detector error model and writes it back. Stim has no such command.
+fn main_dem(args: &[String]) {
+    let input = match args {
+        [] => None,
+        [flag, path] if flag == "--in" => Some(path.as_str()),
+        _ => fail("usage: rattlestim dem [--in FILE]"),
+    };
+    let text = read_input(input);
+    let model = DetectorErrorModel::from_text(&text).unwrap_or_else(|e| fail(&e));
+    write_model(&model);
+}
+
+/// The commands of `cmd/command_library.rt`, and help that names them. A command line is one of these commands if its
+/// first argument is its name and it does not ask for help. `None` leaves it to what follows.
+fn main_of_library(args: &[String]) -> Option<i32> {
+    let mut stdout = std::io::stdout();
+    let mut failed = false;
+    let mut write = |bytes: &[u8]| failed |= stdout.write_all(bytes).is_err() || stdout.flush().is_err();
+    let status = match library_help(&GateDataMap::new(), args) {
+        Some(text) => {
+            write(text.as_bytes());
+            0
+        }
+        None => {
+            let first = args.first()?;
+            if !is_library_command(first) || args.iter().any(|a| a == "--help" || a.starts_with("--help=")) {
+                return None;
+            }
+            main_library::<{ width::LANES }, _>(args, &mut write)
+        }
+    };
+    if status == 0 && failed {
+        fail("can't write the results");
+    }
+    Some(status)
+}
+
+/// Our own commands, which Stim has not. A command line is one of these if its first argument is one of the names
+/// and Stim finds no command and no help flag anywhere in it; every other command line is Stim's.
+fn main_ours(args: &[String]) -> bool {
+    let name = match args.first() {
+        Some(n) => n.as_str(),
+        None => return false,
+    };
+    if !matches!(name, "gencases" | "dem" | "width" | "stab" | "search" | "circuits" | "leftcases" | "reference_sample" | "noise")
+        || stim::main_namespaced::names_a_mode(args)
+    {
+        return false;
+    }
+    match name {
+        "gencases" => gencases::main_gencases(),
+        "dem" => main_dem(&args[1..]),
+        "width" => println!("{}", 64 * width::LANES),
+        "stab" => stab::run(),
+        "search" => search::run(),
+        "circuits" => circuits::run(),
+        "leftcases" => leftcases::run(),
+        "noise" => noise_cmd::main_noise(&args[1..]),
+        _ => main_reference_sample(&args[1..]),
+    }
+    true
+}
+
+/// `rattlestim reference_sample`.
+fn main_reference_sample(args: &[String]) {
+    let data = GateDataMap::new();
+    let mut stdout = std::io::stdout().lock();
+    let stdin = || {
+        let mut text = String::new();
+        match std::io::stdin().read_to_string(&mut text) {
+            Ok(_) => Ok(text),
+            Err(_) => Err("can't read standard input".to_string()),
+        }
+    };
+    let mut failed = false;
+    let mut write = |bytes: &[u8]| failed |= stdout.write_all(bytes).is_err();
+    command_reference_sample::<{ width::LANES }, _>(&data, args, &stdin, &mut write).unwrap_or_else(|e| fail(&e));
+    if failed || stdout.flush().is_err() {
+        fail("can't write the samples");
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(status) = main_of_library(&args) {
+        std::process::exit(status);
+    }
+    if main_ours(&args) {
+        return;
+    }
+    let mut stdout = std::io::stdout();
+    let mut failed = false;
+    let status = {
+        // Flushed after each write, so that `repl` answers each line as it comes.
+        let mut write = |bytes: &[u8]| failed |= stdout.write_all(bytes).is_err() || stdout.flush().is_err();
+        stim::main_namespaced::main::<{ width::LANES }, _>(&args, &mut write)
+    };
+    if status != 0 {
+        std::process::exit(status);
+    }
+    if failed {
+        fail("can't write the results");
+    }
+}

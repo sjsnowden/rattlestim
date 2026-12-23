@@ -1,0 +1,23 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Runs the unit tests of the detector error model and what builds it.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use stim::dem;
+use stim::mem::sparse_xor_vec_test;
+use stim::simulators::error_analyzer_test;
+use stim::simulators::sparse_rev_frame_tracker_test;
+use stim::util_bot::error_decomp_test;
+use stim::util_bot::test_util::Runner;
+
+fn main() {
+    let mut t = Runner::new();
+    dem::dem_instruction_test::run(&mut t);
+    dem::detector_error_model_test::run(&mut t);
+    sparse_xor_vec_test::run(&mut t);
+    sparse_rev_frame_tracker_test::run(&mut t);
+    error_analyzer_test::run(&mut t);
+    error_decomp_test::run(&mut t);
+    println!("{} tests passed", t.count);
+}

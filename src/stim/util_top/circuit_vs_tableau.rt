@@ -1,0 +1,303 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_vs_tableau.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `circuit_vs_tableau.{h,inl}`: a circuit's tableau, and a circuit for a tableau by each method.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::{GateType, GATE_IS_NOISY, GATE_IS_RESET, GATE_IS_UNITARY, GATE_PRODUCES_RESULTS};
+use crate::gates::gates::GateDataMap;
+use crate::simulators::graph_simulator::GraphSimulator;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::stabilizers::tableau::{gate_tableau, Tableau};
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// Compiles the circuit into a tableau. With `inverse`, the returned tableau is that of the inverse circuit.
+pub fn circuit_to_tableau<const L: usize>(
+    data: &GateDataMap,
+    circuit: &Circuit,
+    ignore_noise: bool,
+    ignore_measurement: bool,
+    ignore_reset: bool,
+    inverse: bool,
+) -> Result<Tableau<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let n = circuit.count_qubits();
+    let mut sim: TableauSimulator<L> = TableauSimulator::new(data, Mt19937_64::new(0), n, 0);
+    let mut result: Result<(), String> = Ok(());
+    circuit.for_each_operation(&mut |op| {
+        if result.is_err() {
+            return;
+        }
+        let flags = data.get(op.gate_type).flags;
+        if !ignore_measurement && flags & GATE_PRODUCES_RESULTS != 0 {
+            result = Err(format!(
+                "The circuit has no well-defined tableau because it contains measurement operations.\n\
+                 To ignore measurement operations, pass the argument ignore_measurement=True.\n\
+                 The first measurement operation is: {}",
+                op.str(data)
+            ));
+            return;
+        }
+        if !ignore_reset && flags & GATE_IS_RESET != 0 {
+            result = Err(format!(
+                "The circuit has no well-defined tableau because it contains reset operations.\n\
+                 To ignore reset operations, pass the argument ignore_reset=True.\n\
+                 The first reset operation is: {}",
+                op.str(data)
+            ));
+            return;
+        }
+        if !ignore_noise && flags & GATE_IS_NOISY != 0 && op.args.iter().any(|f| *f > 0.0) {
+            result = Err(format!(
+                "The circuit has no well-defined tableau because it contains noisy operations.\n\
+                 To ignore noisy operations, pass the argument ignore_noise=True.\n\
+                 The first noisy operation is: {}",
+                op.str(data)
+            ));
+            return;
+        }
+        if flags & GATE_IS_UNITARY != 0 {
+            result = sim.do_gate(op);
+        }
+    });
+    result?;
+    if !inverse {
+        return Ok(sim.inv_state.inverse(false));
+    }
+    Ok(sim.inv_state.clone())
+}
+
+/// Synthesizes a circuit for the tableau. The methods are `elimination`, `graph_state`, `mpp_state` and
+/// `mpp_state_unsigned`.
+pub fn tableau_to_circuit<const L: usize>(data: &GateDataMap, tableau: &Tableau<L>, method: &str) -> Result<Circuit, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    match method {
+        "elimination" => tableau_to_circuit_elimination_method(data, tableau),
+        "graph_state" => tableau_to_circuit_graph_method(data, tableau),
+        "mpp_state" => tableau_to_circuit_mpp_method(data, tableau, false),
+        "mpp_state_unsigned" => tableau_to_circuit_mpp_method(data, tableau, true),
+        _ => Err(format!(
+            "Unknown method: '{method}'. Known methods:\n    - 'elimination'\n    - 'graph_state'\n    - 'mpp_state'\n    - 'mpp_state_unsigned'\n"
+        )),
+    }
+}
+
+pub fn tableau_to_circuit_graph_method<const L: usize>(data: &GateDataMap, tableau: &Tableau<L>) -> Result<Circuit, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut sim = GraphSimulator::new(data, tableau.num_qubits);
+    sim.do_circuit(&tableau_to_circuit_elimination_method(data, tableau)?)?;
+    sim.to_circuit(true)
+}
+
+pub fn tableau_to_circuit_mpp_method<const L: usize>(
+    data: &GateDataMap,
+    tableau: &Tableau<L>,
+    skip_sign: bool,
+) -> Result<Circuit, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut result = Circuit::new();
+    let mut targets: Vec<GateTarget> = Vec::new();
+    let n = tableau.num_qubits;
+    // Measure each stabilizer with MPP.
+    for k in 0..n {
+        let stabilizer = tableau.zs.row(k);
+        let mut need_sign = stabilizer.sign;
+        for q in 0..n {
+            let x = stabilizer.x(q);
+            let z = stabilizer.z(q);
+            if x || z {
+                let q = q as u32;
+                targets.push(if x && z {
+                    GateTarget::y(q, need_sign)
+                } else if x {
+                    GateTarget::x(q, need_sign)
+                } else {
+                    GateTarget::z(q, need_sign)
+                });
+                targets.push(GateTarget::combiner());
+                need_sign = false;
+            }
+        }
+        // Not empty, as the stabilizers of a tableau are independent.
+        targets.pop();
+        result.safe_append(data, CircuitInstruction::new(GateType::MPP, &[], &targets, ""))?;
+        targets.clear();
+    }
+    if !skip_sign {
+        // Correct each stabilizer's sign with feedback.
+        let mut targets_x: Vec<GateTarget> = Vec::new();
+        let mut targets_y: Vec<GateTarget> = Vec::new();
+        let mut targets_z: Vec<GateTarget> = Vec::new();
+        for k in 0..n {
+            let destabilizer = tableau.xs.row(k);
+            for q in 0..n {
+                let out = match (destabilizer.x(q), destabilizer.z(q)) {
+                    (false, false) => continue,
+                    (true, false) => &mut targets_x,
+                    (false, true) => &mut targets_z,
+                    (true, true) => &mut targets_y,
+                };
+                out.push(GateTarget::rec(-((n - k) as i32)));
+                out.push(GateTarget::qubit(q as u32, false));
+            }
+        }
+        for (gate, list) in [(GateType::CX, &targets_x), (GateType::CY, &targets_y), (GateType::CZ, &targets_z)] {
+            if !list.is_empty() {
+                result.safe_append(data, CircuitInstruction::new(gate, &[], list, ""))?;
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// The tableau being cancelled and the circuit recorded while cancelling it.
+struct Elimination<'g, const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    data: &'g GateDataMap,
+    remaining: Tableau<L>,
+    recorded: Circuit,
+}
+
+impl<'g, const L: usize> Elimination<'g, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    fn apply(&mut self, gate: GateType, target: usize) -> Result<(), String> {
+        let op = gate_tableau::<L>(self.data.get(gate))?;
+        self.remaining.inplace_scatter_append(&op, &[target]);
+        let targets = [GateTarget::qubit(target as u32, false)];
+        self.recorded.safe_append(self.data, CircuitInstruction::new(gate, &[], &targets, ""))
+    }
+
+    fn apply2(&mut self, gate: GateType, target: usize, target2: usize) -> Result<(), String> {
+        let op = gate_tableau::<L>(self.data.get(gate))?;
+        self.remaining.inplace_scatter_append(&op, &[target, target2]);
+        let targets = [GateTarget::qubit(target as u32, false), GateTarget::qubit(target2 as u32, false)];
+        self.recorded.safe_append(self.data, CircuitInstruction::new(gate, &[], &targets, ""))
+    }
+
+    fn x_out(&self, inp: usize, out: usize) -> u8 {
+        let p = self.remaining.xs.row(inp);
+        p.x(out) as u8 + 2 * p.z(out) as u8
+    }
+
+    fn z_out(&self, inp: usize, out: usize) -> u8 {
+        let p = self.remaining.zs.row(inp);
+        p.x(out) as u8 + 2 * p.z(out) as u8
+    }
+}
+
+pub fn tableau_to_circuit_elimination_method<const L: usize>(
+    data: &GateDataMap,
+    tableau: &Tableau<L>,
+) -> Result<Circuit, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut e: Elimination<L> = Elimination { data, remaining: tableau.inverse(false), recorded: Circuit::new() };
+    let n = e.remaining.num_qubits;
+    for col in 0..n {
+        // Find a cell with an anti-commuting pair of Paulis.
+        let mut pivot_row = col;
+        while pivot_row < n {
+            let px = e.x_out(col, pivot_row);
+            let pz = e.z_out(col, pivot_row);
+            if px != 0 && pz != 0 && px != pz {
+                break;
+            }
+            pivot_row += 1;
+        }
+        // Ensured by unitarity of the tableau.
+        assert!(pivot_row < n);
+        // Move the pivot to the diagonal.
+        if pivot_row != col {
+            e.apply2(GateType::CX, pivot_row, col)?;
+            e.apply2(GateType::CX, col, pivot_row)?;
+            e.apply2(GateType::CX, pivot_row, col)?;
+        }
+        // Transform the pivot to XZ.
+        if e.z_out(col, col) == 3 {
+            e.apply(GateType::S, col)?;
+        }
+        if e.z_out(col, col) != 2 {
+            e.apply(GateType::H, col)?;
+        }
+        if e.x_out(col, col) != 1 {
+            e.apply(GateType::S, col)?;
+        }
+        // Use the pivot to remove all other terms in the X observable.
+        for row in col + 1..n {
+            if e.x_out(col, row) == 3 {
+                e.apply(GateType::S, row)?;
+            }
+        }
+        for row in col + 1..n {
+            if e.x_out(col, row) == 2 {
+                e.apply(GateType::H, row)?;
+            }
+        }
+        for row in col + 1..n {
+            if e.x_out(col, row) != 0 {
+                e.apply2(GateType::CX, col, row)?;
+            }
+        }
+        // Use the pivot to remove all other terms in the Z observable.
+        for row in col + 1..n {
+            if e.z_out(col, row) == 3 {
+                e.apply(GateType::S, row)?;
+            }
+        }
+        for row in col + 1..n {
+            if e.z_out(col, row) == 1 {
+                e.apply(GateType::H, row)?;
+            }
+        }
+        for row in col + 1..n {
+            if e.z_out(col, row) != 0 {
+                e.apply2(GateType::CX, row, col)?;
+            }
+        }
+    }
+    // Fix pauli signs.
+    let signs_copy = e.remaining.zs.signs.clone();
+    for col in 0..n {
+        if signs_copy.get(col) {
+            e.apply(GateType::H, col)?;
+        }
+    }
+    for col in 0..n {
+        if signs_copy.get(col) {
+            e.apply(GateType::S, col)?;
+            e.apply(GateType::S, col)?;
+        }
+    }
+    for col in 0..n {
+        if signs_copy.get(col) {
+            e.apply(GateType::H, col)?;
+        }
+    }
+    for col in 0..n {
+        if e.remaining.xs.signs.get(col) {
+            e.apply(GateType::S, col)?;
+            e.apply(GateType::S, col)?;
+        }
+    }
+    if e.recorded.count_qubits() < n {
+        e.apply(GateType::H, n - 1)?;
+        e.apply(GateType::H, n - 1)?;
+    }
+    Ok(e.recorded)
+}

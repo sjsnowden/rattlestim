@@ -1,0 +1,137 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! A device: rates read from a CSV table with the header `kind,qubits,round,rate`. `kind` is a name of `RATE_KINDS`,
+//! `qubits` one number or two with a space between, `round` a number from 1 or nothing for every round without a line
+//! of its own, `rate` a probability.
+//!
+//! After gates, after resets and before measurements, every place must be in the table. Noise at the start of rounds
+//! and while idling is there only if the table has a line of that kind, and then every place of it must be.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::noise::function::{checked_rate, standard_noise, Noise, NoiseFunction, Place, RateKind, RATE_KINDS};
+
+/// The kind's index, the qubits (the smaller first; the second `u32::MAX` for one qubit) and the round (0 for any).
+type Key = (usize, u32, u32, u64);
+
+pub struct TableNoise {
+    rates: BTreeMap<Key, f64>,
+    kinds: BTreeSet<usize>,
+    by_round: bool,
+}
+
+fn pair_key(a: u32, b: u32) -> (u32, u32) {
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn read_line(line: &str) -> Result<(Key, f64), String> {
+    let fields: Vec<&str> = line.split(',').map(|f| f.trim()).collect();
+    if fields.len() != 4 {
+        return Err("expected kind,qubits,round,rate".to_string());
+    }
+    let kind = match RATE_KINDS.iter().find(|k| k.name() == fields[0]) {
+        Some(k) => *k,
+        None => {
+            let kinds: Vec<&str> = RATE_KINDS.iter().map(|k| k.name()).collect();
+            return Err(format!("unknown kind '{}'; the kinds are {}", fields[0], kinds.join(", ")));
+        }
+    };
+    let mut qubits = Vec::new();
+    for word in fields[1].split_whitespace() {
+        match word.parse::<u32>() {
+            Ok(q) if q < (1 << 24) => qubits.push(q),
+            _ => return Err(format!("'{word}' is not a qubit")),
+        }
+    }
+    let takes_pairs = kind == RateKind::AfterGate || kind == RateKind::BeforeMeasure;
+    let (a, b) = match qubits.len() {
+        1 => (qubits[0], u32::MAX),
+        2 if takes_pairs && qubits[0] != qubits[1] => pair_key(qubits[0], qubits[1]),
+        _ => return Err(format!("'{}' are not the qubits of a {}", fields[1], kind.name())),
+    };
+    let round = if fields[2].is_empty() {
+        0
+    } else {
+        match fields[2].parse::<u64>() {
+            Ok(r) if r > 0 => r,
+            _ => return Err(format!("'{}' is not a round; rounds are counted from 1", fields[2])),
+        }
+    };
+    let rate = match fields[3].parse::<f64>() {
+        Ok(p) => checked_rate(p)?,
+        Err(_) => return Err(format!("'{}' is not a rate", fields[3])),
+    };
+    Ok(((kind.index(), a, b, round), rate))
+}
+
+impl TableNoise {
+    pub fn from_csv(text: &str) -> Result<TableNoise, String> {
+        let mut result = TableNoise { rates: BTreeMap::new(), kinds: BTreeSet::new(), by_round: false };
+        let mut lines = text.lines().enumerate();
+        match lines.next() {
+            Some((_, header)) if header.trim() == "kind,qubits,round,rate" => {}
+            _ => return Err("the table's line 1 must be the header kind,qubits,round,rate".to_string()),
+        }
+        for (k, line) in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let (key, rate) = read_line(line).map_err(|e| format!("the table's line {}: {e}", k + 1))?;
+            if result.rates.insert(key, rate).is_some() {
+                return Err(format!("the table's line {}: a second line for the same place", k + 1));
+            }
+            result.kinds.insert(key.0);
+            result.by_round |= key.3 != 0;
+        }
+        Ok(result)
+    }
+
+    fn rate(&self, kind: RateKind, qubits: &[u32], round: u64) -> Result<Option<f64>, String> {
+        let optional = !matches!(kind, RateKind::AfterGate | RateKind::AfterReset | RateKind::BeforeMeasure);
+        if optional && !self.kinds.contains(&kind.index()) {
+            return Ok(None);
+        }
+        let (a, b) = match qubits.len() {
+            1 => (qubits[0], u32::MAX),
+            2 => pair_key(qubits[0], qubits[1]),
+            _ => (u32::MAX, u32::MAX),
+        };
+        let found = self
+            .rates
+            .get(&(kind.index(), a, b, round))
+            .or_else(|| self.rates.get(&(kind.index(), a, b, 0)));
+        match found {
+            Some(&p) => Ok(Some(p)),
+            None => {
+                let names: Vec<String> = qubits.iter().map(|q| format!("{q}")).collect();
+                let word = if qubits.len() == 1 { "qubit" } else { "qubits" };
+                Err(format!(
+                    "the table has no rate for {} on {word} {} in round {round}",
+                    kind.name(),
+                    names.join(" ")
+                ))
+            }
+        }
+    }
+}
+
+impl NoiseFunction for TableNoise {
+    fn noise(&self, place: &Place<'_>) -> Result<Vec<Noise>, String> {
+        standard_noise(place, |kind| self.rate(kind, place.qubits, place.round))
+    }
+
+    fn round_start_noise(&self) -> bool {
+        self.kinds.contains(&RateKind::BeforeRound.index())
+    }
+
+    fn differs_by_round(&self) -> bool {
+        self.by_round
+    }
+
+    fn idles(&self) -> bool {
+        [RateKind::Idle, RateKind::IdleX, RateKind::IdleZ].iter().any(|k| self.kinds.contains(&k.index()))
+    }
+}

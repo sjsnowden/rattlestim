@@ -1,0 +1,1069 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/circuit/circuit.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! `circuit.test.cc`, under Stim's names. `inverse` is in `circuit_inverse_test.rt`; `counts` and `validations` are
+//! older tests of ours that gather cases Stim keeps apart.
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_target::*;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::util_bot::test_util::Runner;
+
+/// Stim's `generate_test_circuit_with_all_operations`.
+pub fn generate_test_circuit_with_all_operations(data: &GateDataMap) -> Circuit {
+    Circuit::from_text(data, r#"
+        QUBIT_COORDS(1, 2, 3) 0
+
+        # Pauli gates
+        I 0
+        X 1
+        Y 2
+        Z 3
+        TICK
+
+        # Single Qubit Clifford Gates
+        C_XYZ 0
+        C_NXYZ 1
+        C_XNYZ 2
+        C_XYNZ 3
+        C_ZYX 4
+        C_NZYX 5
+        C_ZNYX 6
+        C_ZYNX 7
+        H_XY 0
+        H_XZ 1
+        H_YZ 2
+        H_NXY 3
+        H_NXZ 4
+        H_NYZ 5
+        SQRT_X 0
+        SQRT_X_DAG 1
+        SQRT_Y 2
+        SQRT_Y_DAG 3
+        SQRT_Z 4
+        SQRT_Z_DAG 5
+        TICK
+
+        # Two Qubit Clifford Gates
+        CXSWAP 0 1
+        ISWAP 2 3
+        ISWAP_DAG 4 5
+        SWAP 6 7
+        SWAPCX 8 9
+        CZSWAP 10 11
+        SQRT_XX 0 1
+        SQRT_XX_DAG 2 3
+        SQRT_YY 4 5
+        SQRT_YY_DAG 6 7
+        SQRT_ZZ 8 9
+        SQRT_ZZ_DAG 10 11
+        II 12 13
+        XCX 0 1
+        XCY 2 3
+        XCZ 4 5
+        YCX 6 7
+        YCY 8 9
+        YCZ 10 11
+        ZCX 12 13
+        ZCY 14 15
+        ZCZ 16 17
+        TICK
+
+        # Noise Channels
+        CORRELATED_ERROR(0.01) X1 Y2 Z3
+        ELSE_CORRELATED_ERROR(0.02) X4 Y7 Z6
+        DEPOLARIZE1(0.02) 0
+        DEPOLARIZE2(0.03) 1 2
+        PAULI_CHANNEL_1(0.01, 0.02, 0.03) 3
+        PAULI_CHANNEL_2(0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.010, 0.011, 0.012, 0.013, 0.014, 0.015) 4 5
+        X_ERROR(0.01) 0
+        Y_ERROR(0.02) 1
+        Z_ERROR(0.03) 2
+        HERALDED_ERASE(0.04) 3
+        HERALDED_PAULI_CHANNEL_1(0.01, 0.02, 0.03, 0.04) 6
+        I_ERROR(0.06) 7
+        II_ERROR(0.07) 8 9
+        TICK
+
+        # Pauli Product Gates
+        MPP X0*Y1*Z2 Z0*Z1
+        SPP X0*Y1*Z2 X3
+        SPP_DAG X0*Y1*Z2 X2
+        TICK
+
+        # Collapsing Gates
+        MRX 0
+        MRY 1
+        MRZ 2
+        MX 3
+        MY 4
+        MZ 5 6
+        RX 7
+        RY 8
+        RZ 9
+        TICK
+
+        # Pair Measurement Gates
+        MXX 0 1 2 3
+        MYY 4 5
+        MZZ 6 7
+        TICK
+
+        # Control Flow
+        REPEAT 3 {
+            H 0
+            CX 0 1
+            S 1
+            TICK
+        }
+        TICK
+
+        # Annotations
+        MR 0
+        X_ERROR(0.1) 0
+        MR(0.01) 0
+        SHIFT_COORDS(1, 2, 3)
+        DETECTOR(1, 2, 3) rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        MPAD 0 1 0
+        OBSERVABLE_INCLUDE(1) Z2 Z3
+        TICK
+
+        # Inverted measurements.
+        MRX !0
+        MY !1
+        MZZ !2 3
+        OBSERVABLE_INCLUDE(1) rec[-1]
+        MYY !4 !5
+        MPP X6*!Y7*Z8
+        TICK
+
+        # Feedback
+        CX rec[-1] 0
+        CY sweep[0] 1
+        CZ 2 rec[-1]
+    "#).unwrap()
+}
+
+struct T {
+    data: GateDataMap,
+}
+
+impl T {
+    fn f(&self, text: &str) -> Circuit {
+        Circuit::from_text(&self.data, text).unwrap()
+    }
+
+    fn bad(&self, text: &str) {
+        assert!(Circuit::from_text(&self.data, text).is_err(), "accepted {text:?}");
+    }
+
+    fn built(&self, ops: &[(&str, &[u32], &[f64])]) -> Circuit {
+        let mut c = Circuit::new();
+        for (name, targets, args) in ops.iter() {
+            c.safe_append_u(&self.data, name, targets, args).unwrap();
+        }
+        c
+    }
+
+    fn expect(&self, text: &str, ops: &[(&str, &[u32], &[f64])]) {
+        assert!(self.f(text).equals(&self.built(ops)), "{text:?}");
+    }
+
+    fn from_text(&self) {
+        let x = TARGET_PAULI_X_BIT;
+        let z = TARGET_PAULI_Z_BIT;
+        let rec = TARGET_RECORD_BIT;
+        let inv = TARGET_INVERTED_BIT;
+        self.expect("# not an operation", &[]);
+        for text in ["H 0", "h 0", "H 0     ", "     H 0     ", "\tH 0\t\t", "H 0  # comment"] {
+            self.expect(text, &[("H", &[0], &[])]);
+        }
+        self.expect("H 23", &[("H", &[23], &[])]);
+        self.expect("DEPOLARIZE1(0.125) 4 5  # comment", &[("DEPOLARIZE1", &[4, 5], &[0.125])]);
+        self.expect("  \t Cnot 5 6  # comment   ", &[("ZCX", &[5, 6], &[])]);
+        for text in [
+            "H a", "H(1)", "X_ERROR 1", "H 9999999999999999999999999999999999999999999", "H -1", "CNOT 0 a",
+            "CNOT 0 99999999999999999999999999999999", "CNOT 0 -1", "DETECTOR 1 2", "CX 1 1", "SWAP 1 1",
+            "DEPOLARIZE2(1) 1 1", "DETEstdCTOR rec[-1]", "DETECTOR rec[0]x", "DETECTOR rec[1]",
+            "DETECTOR rec[-999999999999]", "OBSERVABLE_INCLUDE rec[-1]", "OBSERVABLE_INCLUDE(-1) rec[-1]",
+            "CORRELATED_ERROR(1) B1", "CORRELATED_ERROR(1) X 1", "CORRELATED_ERROR(1) X\n", "CORRELATED_ERROR(1) 1",
+            "ELSE_CORRELATED_ERROR(1) 1 2", "CORRELATED_ERROR(1) 1 2", "CORRELATED_ERROR(1) A", "CNOT 0\nCNOT 1",
+        ] {
+            self.bad(text);
+        }
+        self.expect("", &[]);
+        self.expect("# Comment\n\n\n# More", &[]);
+        self.expect("H 0 \n H 1", &[("H_XZ", &[0, 1], &[])]);
+        self.expect("# EPR\nH 0\nCNOT 0 1", &[("H", &[0], &[]), ("ZCX", &[0, 1], &[])]);
+        self.expect("M 0 !0 1 !1", &[("M", &[0, inv, 1, 1 | inv], &[])]);
+        self.expect(
+            "H 0\nM 0\nM 1\nM 2\nSWAP 0 1\nM 0\nM 10\n",
+            &[("H", &[0], &[]), ("M", &[0, 1, 2], &[]), ("SWAP", &[0, 1], &[]), ("M", &[0, 10], &[])],
+        );
+        self.expect("DETECTOR rec[-5]", &[("DETECTOR", &[5 | rec], &[])]);
+        self.expect(
+            "CORRELATED_ERROR(0.125) X90 Y91 Z92 X93",
+            &[("CORRELATED_ERROR", &[90 | x, 91 | x | z, 92 | z, 93 | x], &[0.125])],
+        );
+        let parsed = self.f("M 0\nREPEAT 5 {\n  M 1 2\n  M 3\n} #####");
+        assert_eq!(parsed.operations.len(), 2);
+        assert_eq!(parsed.blocks.len(), 1);
+        assert_eq!(parsed.blocks[0].operations.len(), 1);
+        assert_eq!(parsed.blocks[0].operations[0].targets.len(), 3);
+    }
+
+    fn parse_mpp(&self) {
+        for text in [
+            "H *", "MPP 0", "MPP *", "MPP * X1", "MPP * X1 *", "MPP X1 *", "MPP X1 * * Y2", "MPP X1**Y2",
+            "MPP(1.1) X1**Y2", "MPP(-0.5) X1**Y2", "MPP X1*rec[-1]", "MPP rec[-1]", "MPP sweep[0]",
+        ] {
+            self.bad(text);
+        }
+        let c = self.f("MPP X1*Y2 Z3 * Z4\nMPP Z5");
+        assert_eq!(c.operations.len(), 1);
+        assert_eq!(c.operations[0].args.len(), 0);
+        let com = GateTarget::combiner();
+        assert_eq!(
+            c.operations[0].targets,
+            vec![
+                GateTarget::x(1, false),
+                com,
+                GateTarget::y(2, false),
+                GateTarget::z(3, false),
+                com,
+                GateTarget::z(4, false),
+                GateTarget::z(5, false)
+            ]
+        );
+        let c = self.f("MPP(0.125) X1*Y2 Z3 * Z4\nMPP Z5");
+        assert_eq!(c.operations[0].args, vec![0.125]);
+        assert_eq!(self.f("MPP X1*X1").operations[0].targets.len(), 3);
+    }
+
+    fn parse_spp(&self, name: &str) {
+        for rest in ["1", "rec[-1]", "sweep[0]", "rec[-1]*X0"] {
+            self.bad(&format!("{name} {rest}"));
+        }
+        assert_eq!(self.f(name).operations.len(), 1);
+        assert_eq!(self.f(&format!("{name} X0 X1*Y2*Z3")).operations.len(), 1);
+        let c = self.f(&format!("{name} X1 Z2"));
+        assert_eq!(c.operations[0].targets, vec![GateTarget::x(1, false), GateTarget::z(2, false)]);
+    }
+
+    fn parse_tag(&self) {
+        let c = self.f("H[test] 3 5");
+        assert_eq!(c.operations[0].gate_type, GateType::H);
+        assert_eq!(c.operations[0].tag, "test");
+        assert_eq!(c.operations[0].targets.len(), 2);
+        assert_eq!(self.f("H[] 3 5").operations[0].tag, "");
+        assert_eq!(self.f("H[test \\B\\C\\r\\n] 3 5").operations[0].tag, "test \\]\r\n");
+        assert_eq!(
+            self.f("H[test \\B\\C\\r\\n] 3 5").operations[0].view().str(&self.data),
+            "H[test \\B\\C\\r\\n] 3 5"
+        );
+        let c = self.f(
+            "X_ERROR[test](0.125)\nX_ERROR[no_fuse](0.125) 1\nX_ERROR(0.125) 2\nX_ERROR[](0.125) 3\nREPEAT[looper] 5 {\n    CX[within] 0 1\n}\n",
+        );
+        assert_eq!(c.operations.len(), 4);
+        assert_eq!(c.operations[0].tag, "test");
+        assert_eq!(c.operations[1].tag, "no_fuse");
+        assert_eq!(c.operations[2].targets, vec![GateTarget::qubit(2, false), GateTarget::qubit(3, false)]);
+        assert_eq!(c.operations[3].gate_type, GateType::REPEAT);
+        assert_eq!(c.operations[3].tag, "looper");
+        assert_eq!(c.operations[3].view().repeat_block_rep_count(), 5);
+        assert_eq!(
+            c.str(&self.data),
+            "X_ERROR[test](0.125)\nX_ERROR[no_fuse](0.125) 1\nX_ERROR(0.125) 2 3\nREPEAT[looper] 5 {\n    CX[within] 0 1\n}"
+        );
+    }
+
+    fn parse_sweep_bits(&self) {
+        self.bad("H sweep[0]");
+        self.bad("X sweep[0]");
+        let c = self.f("CNOT sweep[2] 5");
+        assert_eq!(c.operations[0].targets, vec![GateTarget::sweep_bit(2), GateTarget::qubit(5, false)]);
+    }
+
+    fn append_op_fuse(&self) {
+        let mut actual = self.built(&[("H", &[1], &[]), ("H", &[2, 3], &[])]);
+        assert!(actual.equals(&self.built(&[("H", &[1, 2, 3], &[])])));
+        actual.safe_append_u(&self.data, "R", &[0], &[]).unwrap();
+        actual.safe_append_u(&self.data, "R", &[], &[]).unwrap();
+        assert!(actual.equals(&self.built(&[("H", &[1, 2, 3], &[]), ("R", &[0], &[])])));
+        let r = TARGET_RECORD_BIT;
+        let c = self.built(&[("DETECTOR", &[2 | r, 2 | r], &[]), ("DETECTOR", &[1 | r, 1 | r], &[])]);
+        assert_eq!(c.operations.len(), 2);
+        let c = self.built(&[("TICK", &[], &[]), ("TICK", &[], &[])]);
+        assert_eq!(c.operations.len(), 2);
+        let mut actual = self.built(&[("M", &[0, 1], &[]), ("M", &[2, 3], &[])]);
+        assert!(actual.equals(&self.built(&[("M", &[0, 1, 2, 3], &[])])));
+        assert!(actual.safe_append_u(&self.data, "CNOT", &[0], &[]).is_err());
+        assert!(actual.safe_append_u(&self.data, "X", &[0], &[0.5]).is_err());
+    }
+
+    fn append_op_validation(&self) {
+        let x = TARGET_PAULI_X_BIT;
+        let z = TARGET_PAULI_Z_BIT;
+        let inv = TARGET_INVERTED_BIT;
+        let mut c = Circuit::new();
+        let data = &self.data;
+        let mut bad = |name: &str, targets: &[u32], args: &[f64]| {
+            assert!(Circuit::new().safe_append_u(data, name, targets, args).is_err(), "{name}");
+        };
+        bad("CNOT", &[0], &[]);
+        bad("REPEAT", &[100], &[]);
+        bad("X", &[x], &[]);
+        bad("X", &[z], &[]);
+        bad("X", &[inv], &[]);
+        bad("X", &[0], &[0.5]);
+        bad("M", &[x], &[]);
+        bad("M", &[z], &[]);
+        bad("M", &[0], &[1.5]);
+        bad("M", &[0], &[-1.5]);
+        bad("M", &[0], &[0.125, 0.25]);
+        bad("CORRELATED_ERROR", &[x], &[]);
+        bad("CORRELATED_ERROR", &[x], &[0.1, 0.2]);
+        bad("CORRELATED_ERROR", &[x | inv], &[]);
+        bad("CNOT", &[0, 0], &[]);
+        c.safe_append_u(data, "CNOT", &[0, 1], &[]).unwrap();
+        c.safe_append_u(data, "M", &[inv], &[]).unwrap();
+        c.safe_append_u(data, "M", &[inv], &[0.125]).unwrap();
+        c.safe_append_u(data, "CORRELATED_ERROR", &[x], &[0.1]).unwrap();
+        c.safe_append_u(data, "CORRELATED_ERROR", &[z], &[0.1]).unwrap();
+        c.safe_append_u(data, "X_ERROR", &[0], &[0.5]).unwrap();
+    }
+
+    fn validations(&self) {
+        for text in [
+            "REPEAT 100 {", "REPEAT 100 {{\n}", "REPEAT {\n}", "H {", "H {\n}", "TICK 1", "DETECTOR 1", "X_ERROR 1",
+            "X_ERROR(-0.1) 1", "X_ERROR(1.1) 1", "X_ERROR(0.1, 0.1) 1", "PAULI_CHANNEL_1 1", "PAULI_CHANNEL_1(0.1) 1",
+            "PAULI_CHANNEL_1(0.1,0.1) 1", "PAULI_CHANNEL_1(0.1,0.1,0.1,0.1) 1", "PAULI_CHANNEL_1(-1,0,0) 1",
+            "PAULI_CHANNEL_1(0.1,0.5,0.6) 1", "PAULI_CHANNEL_2(0.1,0,0,0,0,0,0,0,0,0,0.1,0,0,0,0.1) 1",
+            "PAULI_CHANNEL_2(0.4,0,0,0,0,0.4,0,0,0,0,0,0,0,0,0.4) 1 2",
+            "PAULI_CHANNEL_2(0,0,0,0,0,0,0,0,0,0,0,0,0,0) 1 2", "PAULI_CHANNEL_2(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0) 1 2",
+            "M 0\nXCX rec[-1] 1",
+        ] {
+            self.bad(text);
+        }
+        for text in [
+            "X_ERROR(0) 1", "X_ERROR(0.1) 1", "X_ERROR(1) 1", "PAULI_CHANNEL_1(0,0,0) 1",
+            "PAULI_CHANNEL_1(0.1,0.2,0.6) 1", "PAULI_CHANNEL_1(1,0,0) 1",
+            "PAULI_CHANNEL_1(0.33333333334,0.33333333334,0.33333333334) 1",
+            "PAULI_CHANNEL_2(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0) 1 2",
+            "PAULI_CHANNEL_2(0.1,0,0,0,0,0,0,0,0,0,0.1,0,0,0,0.1) 1 2", "H 0\r\nM 0\r\n",
+        ] {
+            self.f(text);
+        }
+        let r = TARGET_RECORD_BIT;
+        self.expect(
+            "ZCX 0 1\nZCX rec[-1] 1\nZCY rec[-2] 1\nZCZ rec[-4] 1",
+            &[("CX", &[0, 1, 1 | r, 1], &[]), ("CY", &[2 | r, 1], &[]), ("CZ", &[4 | r, 1], &[])],
+        );
+    }
+
+    fn counts(&self) {
+        let data = &self.data;
+        let stats = |text: &str| Circuit::from_text(data, text).unwrap().compute_stats(data);
+        assert_eq!(stats("").num_qubits, 0);
+        let nested = "H 0\nM 0 1\nREPEAT 2 {\n X 1\n REPEAT 3 {\n  Y 2\n  M 2\n }\n}";
+        assert_eq!(stats(nested).num_qubits, 3);
+        assert_eq!(stats(nested).num_measurements, 8);
+        // Ensure not unrolling to compute.
+        let deep = |body: &str, levels: usize| {
+            format!("M 0 1\n{}{body}\n{}", "REPEAT 999999 {\n".repeat(levels), "}\n".repeat(levels))
+        };
+        assert_eq!(stats(&deep("CY sweep[77] 3\nM 2", 5)).num_sweep_bits, 78);
+        assert_eq!(stats("REPEAT 2 {\n CY 100 3\n}").num_sweep_bits, 0);
+        assert_eq!(stats(&deep("CNOT rec[-5] 0", 5)).max_lookback, 5);
+        assert_eq!(stats("M 0 1 2\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(5) rec[-1]").num_observables, 6);
+        assert_eq!(stats(&deep("DETECTOR rec[-1]", 13)).num_detectors, u64::MAX);
+        assert_eq!(stats(&deep("M 0", 9)).num_measurements, u64::MAX);
+        assert_eq!(stats("MPP X0 Z1 Y2").num_measurements, 3);
+        assert_eq!(stats("MPP X0 Z1*Y2").num_measurements, 2);
+        assert_eq!(stats("MPP X0*X1*X2*X3*X4 Z5 Z6").num_measurements, 3);
+        assert_eq!(stats("MXX 0 1 2 3").num_measurements, 2);
+        assert_eq!(stats("MPP X0*X1 Z0*Z1 Y0*Y1").num_measurements, 3);
+        assert_eq!(stats("HERALDED_ERASE(0.01) 0 1 2").num_measurements, 3);
+    }
+}
+
+impl T {
+    fn throws(&self, gate: &str, targets: &[u32], args: &[f64]) {
+        assert!(Circuit::new().safe_append_u(&self.data, gate, targets, args).is_err(), "{gate}");
+    }
+
+    fn same(&self, a: &Circuit, text: &str) {
+        let b = self.f(text);
+        assert!(a.equals(&b), "{} != {text}", a.str(&self.data));
+    }
+
+    fn st_append_circuit(&self) {
+        let c1 = self.built(&[("X", &[0, 1], &[]), ("M", &[0, 1, 2, 4], &[])]);
+        let c2 = self.built(&[("M", &[7], &[])]);
+        let mut actual = c1.clone();
+        actual.append(&self.data, &c2);
+        assert_eq!(actual.operations.len(), 2);
+        self.same(&actual, "X 0 1\nM 0 1 2 4 7");
+        actual = actual.repeated(4).unwrap();
+        assert_eq!(actual.str(&self.data), "REPEAT 4 {\n    X 0 1\n    M 0 1 2 4 7\n}");
+    }
+
+    fn st_str(&self) {
+        let r = TARGET_RECORD_BIT;
+        let x = TARGET_PAULI_X_BIT;
+        let z = TARGET_PAULI_Z_BIT;
+        let c = self.built(&[
+            ("tick", &[], &[]),
+            ("CNOT", &[2, 3], &[]),
+            ("CNOT", &[5 | r, 3], &[]),
+            ("CY", &[6 | TARGET_SWEEP_BIT, 4], &[]),
+            ("M", &[1, 3, 2], &[]),
+            ("DETECTOR", &[7 | r], &[]),
+            ("OBSERVABLE_INCLUDE", &[11 | r, 1 | r], &[17.0]),
+            ("X_ERROR", &[19], &[0.5]),
+            ("CORRELATED_ERROR", &[23 | x, 27 | z, 29 | x | z], &[0.25]),
+        ]);
+        assert_eq!(
+            c.str(&self.data),
+            "TICK\nCX 2 3 rec[-5] 3\nCY sweep[6] 4\nM 1 3 2\nDETECTOR rec[-7]\nOBSERVABLE_INCLUDE(17) rec[-11] rec[-1]\nX_ERROR(0.5) 19\nE(0.25) X23 Z27 Y29"
+        );
+    }
+
+    fn st_repeat_validation(&self) {
+        for text in ["REPEAT 100 {", "REPEAT 100 {{\n}", "REPEAT {\n}", "H {", "H {\n}"] {
+            self.bad(text);
+        }
+        for text in ["REPEAT 100 {", "REPEAT {\n}"] {
+            assert!(Circuit::new().append_from_text(&self.data, text).is_err());
+        }
+    }
+
+    fn st_tick_validation(&self) {
+        self.bad("TICK 1");
+        self.throws("TICK", &[1], &[]);
+    }
+
+    fn st_detector_validation(&self) {
+        self.bad("DETECTOR 1");
+        self.throws("DETECTOR", &[1], &[]);
+    }
+
+    fn st_x_error_validation(&self) {
+        for text in ["X_ERROR(0) 1", "X_ERROR(0.1) 1", "X_ERROR(1) 1"] {
+            self.f(text);
+        }
+        for text in ["X_ERROR 1", "X_ERROR(-0.1) 1", "X_ERROR(1.1) 1", "X_ERROR(0.1, 0.1) 1"] {
+            self.bad(text);
+        }
+    }
+
+    fn st_pauli_err_1_validation(&self) {
+        for text in [
+            "PAULI_CHANNEL_1(0,0,0) 1", "PAULI_CHANNEL_1(0.1,0.2,0.6) 1", "PAULI_CHANNEL_1(1,0,0) 1",
+            "PAULI_CHANNEL_1(0.33333333334,0.33333333334,0.33333333334) 1",
+        ] {
+            self.f(text);
+        }
+        for text in [
+            "PAULI_CHANNEL_1 1", "PAULI_CHANNEL_1(0.1) 1", "PAULI_CHANNEL_1(0.1,0.1) 1",
+            "PAULI_CHANNEL_1(0.1,0.1,0.1,0.1) 1", "PAULI_CHANNEL_1(-1,0,0) 1", "PAULI_CHANNEL_1(0.1,0.5,0.6) 1",
+        ] {
+            self.bad(text);
+        }
+    }
+
+    fn st_pauli_err_2_validation(&self) {
+        self.f("PAULI_CHANNEL_2(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0) 1 2");
+        self.f("PAULI_CHANNEL_2(0.1,0,0,0,0,0,0,0,0,0,0.1,0,0,0,0.1) 1 2");
+        for text in [
+            "PAULI_CHANNEL_2(0.1,0,0,0,0,0,0,0,0,0,0.1,0,0,0,0.1) 1",
+            "PAULI_CHANNEL_2(0.4,0,0,0,0,0.4,0,0,0,0,0,0,0,0,0.4) 1 2",
+            "PAULI_CHANNEL_2(0,0,0,0,0,0,0,0,0,0,0,0,0,0) 1 2",
+            "PAULI_CHANNEL_2(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0) 1 2",
+        ] {
+            self.bad(text);
+        }
+    }
+
+    fn st_qubit_coords(&self) {
+        self.bad("TICK 1");
+        self.throws("TICK", &[1], &[]);
+    }
+
+    fn st_classical_controls(&self) {
+        self.bad("M 0\nXCX rec[-1] 1");
+        let r = TARGET_RECORD_BIT;
+        self.expect(
+            "ZCX 0 1\nZCX rec[-1] 1\nZCY rec[-2] 1\nZCZ rec[-4] 1",
+            &[("CX", &[0, 1, 1 | r, 1], &[]), ("CY", &[2 | r, 1], &[]), ("CZ", &[4 | r, 1], &[])],
+        );
+    }
+
+    fn for_each(&self, reverse: bool, flat_names: &[(&str, &[u32])]) {
+        let c = self.f("H 0\nM 0 1\nREPEAT 2 {\n X 1\n REPEAT 3 {\n  Y 2\n }\n}");
+        let mut ops: Vec<String> = Vec::new();
+        {
+            let data = &self.data;
+            let mut push = |op: crate::circuit::circuit_instruction::CircuitInstruction<'_>| ops.push(op.str(data));
+            if reverse {
+                c.for_each_operation_reverse(&mut push);
+            } else {
+                c.for_each_operation(&mut push);
+            }
+        }
+        let expected: Vec<String> = flat_names
+            .iter()
+            .map(|(name, targets)| self.built(&[(name, targets, &[])]).str(&self.data))
+            .collect();
+        assert_eq!(ops, expected);
+    }
+
+    fn st_for_each_operation(&self) {
+        let y: (&str, &[u32]) = ("Y", &[2]);
+        let x: (&str, &[u32]) = ("X", &[1]);
+        self.for_each(false, &[("H", &[0]), ("M", &[0, 1]), x, y, y, y, x, y, y, y]);
+    }
+
+    fn st_for_each_operation_reverse(&self) {
+        let y: (&str, &[u32]) = ("Y", &[2]);
+        let x: (&str, &[u32]) = ("X", &[1]);
+        self.for_each(true, &[y, y, y, x, y, y, y, x, ("M", &[0, 1]), ("H", &[0])]);
+    }
+
+    fn nine_to_the_sixth(&self, levels: usize, body: &str, head: &str) -> Circuit {
+        self.f(&format!("{head}{}{body}\n{}", "REPEAT 999999 {\n".repeat(levels), "}\n".repeat(levels)))
+    }
+
+    fn st_count_qubits(&self) {
+        assert_eq!(Circuit::new().count_qubits(), 0);
+        let c = self.f("H 0\nM 0 1\nREPEAT 2 {\n X 1\n REPEAT 3 {\n  Y 2\n  M 2\n }\n}");
+        assert_eq!(c.count_qubits(), 3);
+        assert_eq!(c.compute_stats(&self.data).num_qubits, 3);
+        // Ensure not unrolling to compute.
+        let deep = self.nine_to_the_sixth(4, "X 1\nREPEAT 999999 {\n Y 2\n M 2\n}", "H 0\nM 0 1\n");
+        assert_eq!(deep.count_qubits(), 3);
+    }
+
+    fn st_count_sweep_bits(&self) {
+        let data = &self.data;
+        assert_eq!(Circuit::new().count_sweep_bits(data), 0);
+        let body = |a: &str, b: &str| {
+            format!("H 0\nM 0 1\nREPEAT 2 {{\n X 1\n REPEAT 3 {{\n  CY {a} 3\n  CY {b} 3\n  M 2\n }}\n}}")
+        };
+        assert_eq!(self.f(&body("100", "80")).count_sweep_bits(data), 0);
+        assert_eq!(self.f(&body("sweep[100]", "sweep[80]")).count_sweep_bits(data), 101);
+        // Ensure not unrolling to compute.
+        let c = self.nine_to_the_sixth(4, "X 1\nREPEAT 999999 {\n CY sweep[77] 3\n M 2\n}", "H 0\nM 0 1\n");
+        assert_eq!(c.count_sweep_bits(data), 78);
+        assert_eq!(c.compute_stats(data).num_sweep_bits, 78);
+    }
+
+    fn st_count_detectors_num_observables(&self) {
+        let data = &self.data;
+        assert_eq!(Circuit::new().count_detectors(data), 0);
+        assert_eq!(Circuit::new().count_observables(data), 0);
+        let check = |c: &Circuit, detectors: u64, observables: u64| {
+            assert_eq!(c.count_detectors(data), detectors);
+            assert_eq!(c.count_observables(data), observables);
+            assert_eq!(c.compute_stats(data).num_detectors, detectors);
+            assert_eq!(c.compute_stats(data).num_observables, observables);
+        };
+        check(&self.f("M 0 1 2\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(5) rec[-1]"), 1, 6);
+        // Ensure not unrolling to compute.
+        let body = "DETECTOR rec[-1]\nOBSERVABLE_INCLUDE(2) rec[-1]";
+        let c = self.f(&format!("M 0 1\n{}{body}\n{}", "REPEAT 1000 {\n".repeat(4), "}\n".repeat(4)));
+        check(&c, 1000000000000, 3);
+        check(&self.nine_to_the_sixth(13, "DETECTOR rec[-1]", "M 0 1\n"), u64::MAX, 0);
+    }
+
+    fn st_max_lookback(&self) {
+        let data = &self.data;
+        assert_eq!(Circuit::new().max_lookback(data), 0);
+        assert_eq!(self.f("M 0 1 2 3 4 5 6").max_lookback(data), 0);
+        let c = self.f("M 0 1 2 3 4 5 6\nREPEAT 2 {\n CNOT rec[-4] 0\n REPEAT 3 {\n  CNOT rec[-1] 0\n }\n}");
+        assert_eq!(c.max_lookback(data), 4);
+        // Ensure not unrolling to compute.
+        assert_eq!(self.nine_to_the_sixth(5, "CNOT rec[-5] 0", "M 0 1 2 3 4 5\n").max_lookback(data), 5);
+    }
+
+    fn st_count_measurements(&self) {
+        let data = &self.data;
+        assert_eq!(Circuit::new().count_measurements(data), 0);
+        let c = self.f("H 0\nM 0 1\nREPEAT 2 {\n X 1\n REPEAT 3 {\n  Y 2\n  M 2\n }\n}");
+        assert_eq!(c.count_measurements(data), 8);
+        assert_eq!(c.compute_stats(data).num_measurements, 8);
+        // Ensure not unrolling to compute.
+        assert_eq!(
+            self.nine_to_the_sixth(3, "M 0", "").count_measurements(data),
+            999999u64 * 999999u64 * 999999u64
+        );
+        let c = self.nine_to_the_sixth(9, "M 0", "");
+        assert_eq!(c.count_measurements(data), u64::MAX);
+        assert_eq!(c.compute_stats(data).num_measurements, u64::MAX);
+        let count = |text: &str| self.f(text).count_measurements(data);
+        assert_eq!(count("MPP X0 Z1 Y2"), 3);
+        assert_eq!(count("MPP X0 Z1*Y2"), 2);
+        assert_eq!(count("MPP X0*X1*X2*X3*X4 Z5 Z6"), 3);
+        let first = |text: &str| self.f(text).operations[0].view().count_measurement_results(data);
+        assert_eq!(first("MPP X0*X1*X2*X3*X4 Z5 Z6"), 3);
+        assert_eq!(first("MXX 0 1 2 3"), 2);
+        assert_eq!(first("MYY 0 1 2 3"), 2);
+        assert_eq!(first("MZZ 0 1 2 3"), 2);
+        assert_eq!(count("MPP X0*X1 Z0*Z1 Y0*Y1"), 3);
+        assert_eq!(count("HERALDED_ERASE(0.01) 0 1 2"), 3);
+    }
+
+    fn st_preserves_repetition_blocks(&self) {
+        let c = self.f("H 0\nM 0 1\nREPEAT 2 {\n X 1\n REPEAT 3 {\n  Y 2\n  M 2\n  X 0\n }\n}");
+        assert_eq!(c.operations.len(), 3);
+        assert_eq!(c.blocks.len(), 1);
+        assert_eq!(c.blocks[0].operations.len(), 2);
+        assert_eq!(c.blocks[0].blocks.len(), 1);
+        assert_eq!(c.blocks[0].blocks[0].operations.len(), 3);
+        assert_eq!(c.blocks[0].blocks[0].blocks.len(), 0);
+    }
+
+    fn st_multiplication_repeats(&self) {
+        let c = self.f("H 0\nM 0 1");
+        self.same(&c.repeated(2).unwrap(), "REPEAT 2 {\n H 0\n M 0 1\n}");
+        self.same(&c.repeated(2).unwrap().repeated(3).unwrap(), "REPEAT 6 {\n H 0\n M 0 1\n}");
+        assert!(c.repeated(0).unwrap().equals(&Circuit::new()));
+        assert!(c.repeated(1).unwrap().equals(&c));
+        let copy = c.clone();
+        let c = c.repeated(1).unwrap();
+        assert!(c.equals(&copy));
+        assert!(c.repeated(0).unwrap().equals(&Circuit::new()));
+    }
+
+    fn st_self_addition(&self) {
+        let add = |mut c: Circuit| {
+            c.append_self(&self.data);
+            c
+        };
+        let c = add(self.f("X 0"));
+        assert_eq!(c.operations.len(), 1);
+        assert_eq!(c.blocks.len(), 0);
+        self.same(&c, "X 0 0");
+        let c = add(self.f("X 0\nY 0"));
+        assert_eq!(c.operations.len(), 4);
+        assert_eq!(c.blocks.len(), 0);
+        assert_eq!(c.operations[0], c.operations[2]);
+        assert_eq!(c.operations[1], c.operations[3]);
+        self.same(&c, "X 0\nY 0\nX 0\nY 0");
+        let c = add(self.f("X 0\nREPEAT 2 {\n Y 0\n}"));
+        assert_eq!(c.operations.len(), 4);
+        assert_eq!(c.blocks.len(), 1);
+        assert_eq!(c.operations[0], c.operations[2]);
+        assert_eq!(c.operations[1], c.operations[3]);
+    }
+
+    fn st_addition_shares_blocks(&self) {
+        let mut c1 = self.f("X 0\nREPEAT 2 {\n X 1\n}");
+        let c2 = self.f("X 2\nREPEAT 2 {\n X 3\n}");
+        let c3 = self.f("X 0\nREPEAT 2 {\n X 1\n}\nX 2\nREPEAT 2 {\n X 3\n}");
+        let mut sum = c1.clone();
+        sum.append(&self.data, &c2);
+        assert!(sum.equals(&c3));
+        c1.append(&self.data, &c2);
+        assert!(c1.equals(&c3));
+    }
+
+    fn st_big_rep_count(&self) {
+        let n = 1234567890123456789u64;
+        let c = self.f("REPEAT 1234567890123456789 {\n    M 1\n}");
+        assert_eq!(c.operations[0].targets.len(), 3);
+        assert_eq!(c.operations[0].targets[0].data, 0);
+        assert_eq!(c.operations[0].targets[1].data, (n & 0xFFFF_FFFF) as u32);
+        assert_eq!(c.operations[0].targets[2].data, (n >> 32) as u32);
+        assert_eq!(c.str(&self.data), "REPEAT 1234567890123456789 {\n    M 1\n}");
+        assert_eq!(c.count_measurements(&self.data), n);
+        assert!(c.repeated(12345).is_err());
+    }
+
+    fn st_zero_repetitions_not_allowed(&self) {
+        self.bad("REPEAT 0 {\n M 0\n OBSERVABLE_INCLUDE(0) rec[-1]\n}");
+    }
+
+    fn st_negative_float_coordinates(&self) {
+        let c = self.f("SHIFT_COORDS(-1, -2, -3)\nQUBIT_COORDS(1, -2) 1\nQUBIT_COORDS(-3.5) 1");
+        assert_eq!(c.operations[0].args[2], -3.0);
+        assert_eq!(c.operations[2].args[0], -3.5);
+        self.bad("M(-0.1) 0");
+        assert_eq!(self.f("QUBIT_COORDS(1e20) 0").operations[0].args[0], 1e20);
+        assert_eq!(self.f("QUBIT_COORDS(1E+20) 0").operations[0].args[0], 1E+20);
+        self.bad("QUBIT_COORDS(1e10000) 0");
+    }
+
+    fn st_py_get_slice(&self) {
+        let c = self.f(
+            "H 0\nCNOT 0 1\nM(0.125) 0 1\nREPEAT 100 {\n E(0.25) X0 Y5\n REPEAT 20 {\n  H 0\n }\n}\nH 1\nREPEAT 999 {\n H 2\n}",
+        );
+        let big = "REPEAT 100 {\n E(0.25) X0 Y5\n REPEAT 20 {\n  H 0\n }\n}";
+        assert!(c.py_get_slice(0, 1, 6).equals(&c));
+        self.same(&c.py_get_slice(0, 1, 4), &format!("H 0\nCNOT 0 1\nM(0.125) 0 1\n{big}"));
+        self.same(&c.py_get_slice(2, 1, 3), &format!("M(0.125) 0 1\n{big}\nH 1"));
+        self.same(&c.py_get_slice(4, -1, 3), &format!("H 1\n{big}\nM(0.125) 0 1"));
+        self.same(&c.py_get_slice(5, -2, 3), &format!("REPEAT 999 {{\n H 2\n}}\n{big}\nCNOT 0 1"));
+        let mut c2 = c.clone();
+        let c3 = c2.py_get_slice(0, 1, 6);
+        c2.clear();
+        assert!(c.equals(&c3));
+    }
+
+    /// Stim also asserts that the block moved in is left empty; here it is moved and can't be named after.
+    fn st_append_repeat_block(&self) {
+        let mut c = Circuit::new();
+        let b = self.f("X 0");
+        let a = self.f("Y 0");
+        c.append_repeat_block(100, b.clone(), "").unwrap();
+        self.same(&c, "REPEAT 100 {\n X 0\n}");
+        c.append_repeat_block(200, a.clone(), "").unwrap();
+        self.same(&c, "REPEAT 100 {\n X 0\n}\nREPEAT 200 {\n Y 0\n}");
+        c.append_repeat_block(400, b, "").unwrap();
+        assert!(!a.operations.is_empty());
+        self.same(&c, "REPEAT 100 {\n X 0\n}\nREPEAT 200 {\n Y 0\n}\nREPEAT 400 {\n X 0\n}");
+        assert!(c.append_repeat_block(0, a.clone(), "").is_err());
+        assert!(c.append_repeat_block(0, a, "").is_err());
+    }
+
+    fn st_aliased_noiseless_circuit(&self) {
+        let data = &self.data;
+        let mut initial = self.f(
+            "H 0\nX_ERROR(0.1) 0\nM(0.05) 0\nM(0.15) 1\nREPEAT 100 {\n CNOT 0 1\n DEPOLARIZE2(0.1) 0 1\n MPP(0.1) X0*X1 Z0 Z1\n}",
+        );
+        let noiseless = initial.aliased_noiseless_circuit(data);
+        self.same(&noiseless, "H 0\nM 0 1\nREPEAT 100 {\n CNOT 0 1\n MPP X0*X1 Z0 Z1\n}");
+        let c1 = initial.without_noise(data).unwrap();
+        let c2 = c1.clone();
+        assert!(c1.equals(&noiseless));
+        initial.clear();
+        assert!(c1.equals(&c2));
+        self.same(&self.f("H 0\nX_ERROR(0.01) 0\nH 0").without_noise(data).unwrap(), "H 0 0");
+    }
+
+    fn st_noiseless_heralded_erase(&self) {
+        let data = &self.data;
+        let noisy = self.f("M 0 1\nMPAD 1\nHERALDED_ERASE(0.01) 2 3 0 1\nMPAD 1\nM 2 0\nDETECTOR rec[-1] rec[-8]");
+        let noiseless = self.f("M 0 1\nMPAD 1 0 0 0 0 1\nM 2 0\nDETECTOR rec[-1] rec[-8]");
+        assert!(noisy.aliased_noiseless_circuit(data).equals(&noiseless));
+        assert!(noisy.without_noise(data).unwrap().equals(&noiseless));
+    }
+
+    fn st_validate_nan_probability(&self) {
+        self.throws("X_ERROR", &[0], &[f64::NAN]);
+    }
+
+    fn st_validate_mpad(&self) {
+        let mut c = Circuit::new();
+        c.append_from_text(&self.data, "MPAD 0 1").unwrap();
+        assert!(c.append_from_text(&self.data, "MPAD 2").is_err());
+        assert!(c.append_from_text(&self.data, "MPAD sweep[-1]").is_err());
+    }
+
+    fn st_get_final_qubit_coords(&self) {
+        let coords = |text: &str| -> Vec<(u64, Vec<f64>)> {
+            self.f(text).get_final_qubit_coords().into_iter().collect()
+        };
+        assert!(Circuit::new().get_final_qubit_coords().is_empty());
+        assert_eq!(coords("QUBIT_COORDS(1, 2) 3"), vec![(3, vec![1.0, 2.0])]);
+        assert_eq!(coords("SHIFT_COORDS(10, 20, 30)\nQUBIT_COORDS(4, 5) 3"), vec![(3, vec![14.0, 25.0])]);
+        assert_eq!(
+            coords(
+                "QUBIT_COORDS(1, 2, 3, 4) 1\nREPEAT 100 {\n SHIFT_COORDS(10, 20, 30)\n}\nQUBIT_COORDS(4, 5) 3\nQUBIT_COORDS(6) 4",
+            ),
+            vec![(1, vec![1.0, 2.0, 3.0, 4.0]), (3, vec![1004.0, 2005.0]), (4, vec![1006.0])]
+        );
+    }
+
+    fn st_get_final_qubit_coords_huge_repetition_count_efficiency(&self) {
+        let c = self.f(
+            "QUBIT_COORDS(0) 0\nREPEAT 1000 {\n QUBIT_COORDS(1, 1) 1\n REPEAT 2000 {\n  QUBIT_COORDS(2, 0.5) 2\n  REPEAT 4000 {\n   QUBIT_COORDS(3) 3\n   REPEAT 8000 {\n    QUBIT_COORDS(4) 4\n    SHIFT_COORDS(100)\n    QUBIT_COORDS(5) 5\n   }\n   SHIFT_COORDS(10)\n   QUBIT_COORDS(6) 6\n  }\n  QUBIT_COORDS(7) 7\n }\n QUBIT_COORDS(8) 8\n}\nQUBIT_COORDS(9) 9",
+        );
+        let actual: Vec<(u64, Vec<f64>)> = c.get_final_qubit_coords().into_iter().collect();
+        let v = |x: u64| x as f64;
+        assert_eq!(
+            actual,
+            vec![
+                (0, vec![0.0]),
+                (1, vec![v(6400080000000001 - 6400080000000), 1.0]),
+                (2, vec![v(6400080000000002 - 3200040000), 0.5]),
+                (3, vec![v(6400080000000003 - 800010)]),
+                (4, vec![v(6400080000000004 - 110)]),
+                (5, vec![v(6400080000000005 - 10)]),
+                (6, vec![v(6400080000000006)]),
+                (7, vec![v(6400080000000007)]),
+                (8, vec![v(6400080000000008)]),
+                (9, vec![v(6400080000000009)]),
+            ]
+        );
+        // Precision sanity check.
+        assert_eq!(6400080000000009u64, 6400080000000009u64 as f64 as u64);
+    }
+
+    fn st_count_ticks(&self) {
+        let data = &self.data;
+        assert_eq!(Circuit::new().count_ticks(data), 0);
+        assert_eq!(self.f("TICK").count_ticks(data), 1);
+        assert_eq!(self.f("TICK\nTICK").count_ticks(data), 2);
+        assert_eq!(self.f("TICK\nH 0\nTICK").count_ticks(data), 2);
+        let c = self.f(
+            "TICK\nREPEAT 1000 {\n REPEAT 2000 {\n  REPEAT 1000 {\n   TICK\n  }\n  TICK\n  TICK\n  TICK\n }\n}\nTICK",
+        );
+        assert_eq!(c.count_ticks(data), 2006000002);
+        assert_eq!(c.compute_stats(data).num_ticks, 2006000002);
+    }
+
+    fn st_coords_of_detector(&self) {
+        let data = &self.data;
+        let c = self.f(
+            "TICK\nREPEAT 1000 {\n REPEAT 2000 {\n  REPEAT 1000 {\n   DETECTOR(0, 0, 0, 4)\n   SHIFT_COORDS(1, 0, 0)\n  }\n  DETECTOR(0, 0, 0, 3)\n  SHIFT_COORDS(0, 1, 0)\n }\n DETECTOR(0, 0, 0, 2)\n SHIFT_COORDS(0, 0, 1)\n}\nDETECTOR(0, 0, 0, 1)",
+        );
+        let cases: [(u64, [f64; 4]); 6] = [
+            (0, [0.0, 0.0, 0.0, 4.0]),
+            (1, [1.0, 0.0, 0.0, 4.0]),
+            (999, [999.0, 0.0, 0.0, 4.0]),
+            (1000, [1000.0, 0.0, 0.0, 3.0]),
+            (1001, [1000.0, 1.0, 0.0, 4.0]),
+            (1002, [1001.0, 1.0, 0.0, 4.0]),
+        ];
+        for (k, v) in cases {
+            assert_eq!(c.coords_of_detector(data, k).unwrap(), v.to_vec(), "{k}");
+        }
+        assert!(c.get_detector_coordinates(data, &[4000000000]).is_err());
+        let result: Vec<(u64, Vec<f64>)> =
+            c.get_detector_coordinates(data, &[0, 1, 999, 1000, 1001, 1002]).unwrap().into_iter().collect();
+        let expected: Vec<(u64, Vec<f64>)> = cases.iter().map(|(k, v)| (*k, v.to_vec())).collect();
+        assert_eq!(result, expected);
+    }
+
+    fn st_final_coord_shift(&self) {
+        let c = self.f(
+            "REPEAT 1000 {\n REPEAT 2000 {\n  REPEAT 3000 {\n   SHIFT_COORDS(0, 0, 1)\n  }\n  SHIFT_COORDS(1)\n }\n SHIFT_COORDS(0, 1)\n}",
+        );
+        assert_eq!(c.final_coord_shift(), vec![2000000.0, 1000.0, 6000000000.0]);
+    }
+
+    fn st_concat_fuse(&self) {
+        let mut c3 = self.f("H 0");
+        c3.append(&self.data, &self.f("H 1"));
+        assert_eq!(c3.operations.len(), 1);
+        self.same(&c3, "H 0 1");
+    }
+
+    fn st_concat_self_fuse(&self) {
+        let mut c = self.f("H 0");
+        c.append_self(&self.data);
+        assert_eq!(c.operations.len(), 1);
+        self.same(&c, "H 0 0");
+    }
+
+    fn st_assignment_copies_operations(&self) {
+        let c1 = self.f("H 0 1\nS 0");
+        let mut c2 = self.f("TICK");
+        assert_eq!(c1.operations.len(), 2);
+        assert_eq!(c2.operations.len(), 1);
+        assert!(!c1.equals(&c2));
+        c2 = c1.clone();
+        assert_eq!(c2.operations.len(), 2);
+        assert!(c1.equals(&c2));
+    }
+
+    fn st_flattened(&self) {
+        let flat = |c: Circuit| c.flattened(&self.data).unwrap();
+        assert!(flat(Circuit::new()).equals(&Circuit::new()));
+        assert!(flat(self.f("SHIFT_COORDS(1, 2)")).equals(&Circuit::new()));
+        self.same(&flat(self.f("H 1")), "H 1");
+        assert!(flat(self.f("REPEAT 100 {\n}")).equals(&Circuit::new()));
+        self.same(&flat(self.f("REPEAT 3 {\nH 0\n}")), "H 0 0 0");
+    }
+
+    fn st_approx_equals(&self) {
+        let base = "H 0\nX_ERROR(0.02) 0\nQUBIT_COORDS(0.08, 0.06) 0";
+        let r = self.f(base);
+        let near = |text: &str, atol: f64| r.approx_equals(&self.f(text), atol);
+        assert!(r.approx_equals(&r, 1e-4));
+        assert!(r.approx_equals(&r, 0.0));
+        assert!(!near("H 0\nX_ERROR(0.021) 0\nQUBIT_COORDS(0.08, 0.06) 0", 1e-4));
+        assert!(!near("H 0\nX_ERROR(0.02) 0\nQUBIT_COORDS(0.081, 0.06) 0", 1e-4));
+        assert!(!near("H 0\nX_ERROR(0.02) 0\nQUBIT_COORDS(0.08, 0.06) 0\nTICK", 1e-4));
+        assert!(!near("H 0\nX_ERROR(0.02) 0\nREPEAT 1 {\n QUBIT_COORDS(0.08, 0.06) 0\n}", 1e-4));
+        assert!(near("H 0\nX_ERROR(0.021) 0\nQUBIT_COORDS(0.081, 0.06) 0", 1e-2));
+        assert!(!near("H 1\nX_ERROR(0.02) 0\nQUBIT_COORDS(0.08, 0.06) 0", 100.0));
+        assert!(!near("H 0\nQUBIT_COORDS(0.08, 0.06) 0\nX_ERROR(0.02) 0", 100.0));
+        let rep2 = self.f("H 0\nX_ERROR(0.02) 0\nREPEAT 1 {\n QUBIT_COORDS(0.08, 0.06) 0\n}");
+        assert!(!r.approx_equals(&rep2, 100.0));
+        assert!(rep2.approx_equals(&rep2, 0.0));
+    }
+
+    fn st_equality(&self) {
+        let a = self.f("H 0\nREPEAT 100 {\n X_ERROR(0.25) 1\n}");
+        let b = self.f("H 1\nREPEAT 100 {\n X_ERROR(0.25) 1\n}");
+        let c = self.f("H 0\nREPEAT 100 {\n X_ERROR(0.125) 1\n}");
+        assert!(!a.equals(&b) && !a.equals(&c) && !b.equals(&c));
+        assert!(a.equals(&a.clone()) && b.equals(&b.clone()) && c.equals(&c.clone()));
+    }
+
+    fn st_parse_windows_newlines(&self) {
+        assert!(self.f("H 0\r\nCX 0 1\r\n").equals(&self.f("H 0\nCX 0 1\n")));
+    }
+
+    fn st_generate_test_circuit_with_all_operations(&self) {
+        let c = generate_test_circuit_with_all_operations(&self.data);
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(GateType::NOT_A_GATE as u32);
+        for op in c.operations.iter() {
+            seen.insert(op.gate_type as u32);
+        }
+        assert_eq!(seen.len(), crate::gates::gate_type::NUM_DEFINED_GATES);
+    }
+
+    fn st_insert_circuit(&self) {
+        let base = "CX 0 1\nH 0\nS 0\nCX 0 1";
+        let ins = self.f("H 1\nX 3\nS 2");
+        let at = |k: usize| {
+            let mut c = self.f(base);
+            c.safe_insert_circuit(&self.data, k, &ins).unwrap();
+            c
+        };
+        assert_eq!(at(2).operations.len(), 5);
+        self.same(&at(2), "CX 0 1\nH 0 1\nX 3\nS 2 0\nCX 0 1");
+        self.same(&at(0), "H 1\nX 3\nS 2\nCX 0 1\nH 0\nS 0\nCX 0 1");
+        self.same(&at(4), "CX 0 1\nH 0\nS 0\nCX 0 1\nH 1\nX 3\nS 2");
+    }
+
+    fn st_insert_instruction(&self) {
+        let check = |k: usize, text: &str, expected: &str| {
+            let mut c = self.f("CX 0 1\nH 0\nS 0\nCX 0 1");
+            let one = self.f(text);
+            c.safe_insert(&self.data, k, one.operations[0].view()).unwrap();
+            self.same(&c, expected);
+        };
+        check(2, "H 1", "CX 0 1\nH 0 1\nS 0\nCX 0 1");
+        check(2, "S 1", "CX 0 1\nH 0\nS 1 0\nCX 0 1");
+        check(2, "X 1", "CX 0 1\nH 0\nX 1\nS 0\nCX 0 1");
+        check(0, "X 1", "X 1\nCX 0 1\nH 0\nS 0\nCX 0 1");
+        check(4, "X 1", "CX 0 1\nH 0\nS 0\nCX 0 1\nX 1");
+    }
+
+    fn st_without_tags(&self) {
+        let c = self.f("H[test-1] 0\nREPEAT[test-2] 100 {\n REPEAT[test-3] 100 {\n  M[test-4](0.125) 0\n }\n}");
+        self.same(&c.without_tags(&self.data).unwrap(), "H 0\nREPEAT 100 {\n REPEAT 100 {\n  M(0.125) 0\n }\n}");
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    let s = T { data: GateDataMap::new() };
+    t.start("circuit.from_text");
+    s.from_text();
+    t.start("circuit.parse_mpp");
+    s.parse_mpp();
+    t.start("circuit.parse_spp");
+    s.parse_spp("SPP");
+    t.start("circuit.parse_spp_dag");
+    s.parse_spp("SPP_DAG");
+    t.start("circuit.parse_tag");
+    s.parse_tag();
+    t.start("circuit.parse_sweep_bits");
+    s.parse_sweep_bits();
+    t.start("circuit.append_op_fuse");
+    s.append_op_fuse();
+    t.start("circuit.append_op_validation");
+    s.append_op_validation();
+    t.start("circuit.validations");
+    s.validations();
+    t.start("circuit.counts");
+    s.counts();
+    t.start("circuit.append_circuit");
+    s.st_append_circuit();
+    t.start("circuit.str");
+    s.st_str();
+    t.start("circuit.repeat_validation");
+    s.st_repeat_validation();
+    t.start("circuit.tick_validation");
+    s.st_tick_validation();
+    t.start("circuit.detector_validation");
+    s.st_detector_validation();
+    t.start("circuit.x_error_validation");
+    s.st_x_error_validation();
+    t.start("circuit.pauli_err_1_validation");
+    s.st_pauli_err_1_validation();
+    t.start("circuit.pauli_err_2_validation");
+    s.st_pauli_err_2_validation();
+    t.start("circuit.qubit_coords");
+    s.st_qubit_coords();
+    t.start("circuit.classical_controls");
+    s.st_classical_controls();
+    t.start("circuit.for_each_operation");
+    s.st_for_each_operation();
+    t.start("circuit.for_each_operation_reverse");
+    s.st_for_each_operation_reverse();
+    t.start("circuit.count_qubits");
+    s.st_count_qubits();
+    t.start("circuit.count_sweep_bits");
+    s.st_count_sweep_bits();
+    t.start("circuit.count_detectors_num_observables");
+    s.st_count_detectors_num_observables();
+    t.start("circuit.max_lookback");
+    s.st_max_lookback();
+    t.start("circuit.count_measurements");
+    s.st_count_measurements();
+    t.start("circuit.preserves_repetition_blocks");
+    s.st_preserves_repetition_blocks();
+    t.start("circuit.multiplication_repeats");
+    s.st_multiplication_repeats();
+    t.start("circuit.self_addition");
+    s.st_self_addition();
+    t.start("circuit.addition_shares_blocks");
+    s.st_addition_shares_blocks();
+    t.start("circuit.big_rep_count");
+    s.st_big_rep_count();
+    t.start("circuit.zero_repetitions_not_allowed");
+    s.st_zero_repetitions_not_allowed();
+    t.start("circuit.negative_float_coordinates");
+    s.st_negative_float_coordinates();
+    t.start("circuit.py_get_slice");
+    s.st_py_get_slice();
+    t.start("circuit.append_repeat_block");
+    s.st_append_repeat_block();
+    t.start("circuit.aliased_noiseless_circuit");
+    s.st_aliased_noiseless_circuit();
+    t.start("circuit.noiseless_heralded_erase");
+    s.st_noiseless_heralded_erase();
+    t.start("circuit.validate_nan_probability");
+    s.st_validate_nan_probability();
+    t.start("circuit.validate_mpad");
+    s.st_validate_mpad();
+    t.start("circuit.get_final_qubit_coords");
+    s.st_get_final_qubit_coords();
+    t.start("circuit.get_final_qubit_coords_huge_repetition_count_efficiency");
+    s.st_get_final_qubit_coords_huge_repetition_count_efficiency();
+    t.start("circuit.count_ticks");
+    s.st_count_ticks();
+    t.start("circuit.coords_of_detector");
+    s.st_coords_of_detector();
+    t.start("circuit.final_coord_shift");
+    s.st_final_coord_shift();
+    t.start("circuit.concat_fuse");
+    s.st_concat_fuse();
+    t.start("circuit.concat_self_fuse");
+    s.st_concat_self_fuse();
+    t.start("circuit.assignment_copies_operations");
+    s.st_assignment_copies_operations();
+    t.start("circuit.flattened");
+    s.st_flattened();
+    t.start("circuit.approx_equals");
+    s.st_approx_equals();
+    t.start("circuit.equality");
+    s.st_equality();
+    t.start("circuit.parse_windows_newlines");
+    s.st_parse_windows_newlines();
+    t.start("circuit.generate_test_circuit_with_all_operations");
+    s.st_generate_test_circuit_with_all_operations();
+    t.start("circuit.insert_circuit");
+    s.st_insert_circuit();
+    t.start("circuit.insert_instruction");
+    s.st_insert_instruction();
+    t.start("circuit.without_tags");
+    s.st_without_tags();
+}

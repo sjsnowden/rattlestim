@@ -1,0 +1,432 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/gates/gates.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `gates/gates.h` and `gates.cc`. The data is in the `gate_data_*` files.
+//!
+//! Not here: `Gate::tableau` and `Gate::flows`, which need Stim's tableaus and flows.
+
+use crate::gates::gate_data_annotations::add_gate_data_annotations;
+use crate::gates::gate_data_blocks::add_gate_data_blocks;
+use crate::gates::gate_data_collapsing::add_gate_data_collapsing;
+use crate::gates::gate_data_controlled::add_gate_data_controlled;
+use crate::gates::gate_data_hada::add_gate_data_hada;
+use crate::gates::gate_data_heralded::add_gate_data_heralded;
+use crate::gates::gate_data_noisy::add_gate_data_noisy;
+use crate::gates::gate_data_pair_measure::add_gate_data_pair_measure;
+use crate::gates::gate_data_pauli::add_gate_data_pauli;
+use crate::gates::gate_data_pauli_product::add_gate_data_pauli_product;
+use crate::gates::gate_data_period_3::add_gate_data_period_3;
+use crate::gates::gate_data_period_4::add_gate_data_period_4;
+use crate::gates::gate_data_pp::add_gate_data_pp;
+use crate::gates::gate_data_swaps::add_gate_data_swaps;
+use crate::gates::gate_type::*;
+use crate::stabilizers::flow::Flow;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::{gate_tableau, Tableau};
+use std::simd::{LaneCount, SupportedLaneCount};
+
+/// Used for gates' argument count to indicate that a gate takes a variable number of
+/// arguments.
+pub const ARG_COUNT_SYGIL_ANY: u8 = 0xFF;
+
+/// Used for gates' argument count to indicate that a gate takes 0 parens arguments or 1
+/// parens argument.
+pub const ARG_COUNT_SYGIL_ZERO_OR_ONE: u8 = 0xFE;
+
+pub fn gate_name_to_hash(text: &str) -> u16 {
+    // HACK: A collision is considered to be an error.
+    // Just do *anything* that makes all the defined gates have different values.
+    const CONST1: u64 = 2126;
+    const CONST2: u64 = 9883;
+    const CONST3: u64 = 8039;
+    const CONST4: u64 = 9042;
+    const CONST5: u64 = 4916;
+    const CONST6: u64 = 4048;
+    const CONST7: u64 = 7081;
+
+    let v = text.as_bytes();
+    let n = v.len();
+    let c = |k: usize| (v[k] | 0x20) as u64;
+    let mut result = n as u64;
+    if n > 0 {
+        result ^= c(0) * CONST1;
+        result += c(n - 1) * CONST2;
+    }
+    if n > 2 {
+        result ^= c(1) * CONST3;
+        result += c(2) * CONST4;
+    }
+    if n > 4 {
+        result ^= c(3) * CONST5;
+        result += c(4) * CONST6;
+    }
+    if n > 5 {
+        result ^= c(5) * CONST7;
+    }
+    (result & 0x1FF) as u16
+}
+
+#[derive(Clone, Copy)]
+pub struct Gate {
+    /// The canonical name of the gate, used when printing it to a circuit file.
+    pub name: &'static str,
+    pub id: GateType,
+    /// The id of the gate inverse to this one, or at least the closest thing to an inverse.
+    pub best_candidate_inverse_id: GateType,
+    /// The number of parens arguments the gate expects.
+    pub arg_count: u8,
+    pub flags: u16,
+    pub category: &'static str,
+    pub help: &'static str,
+    /// Rows of `(real, imaginary)`. (Size 0 if the gate is not unitary.)
+    pub unitary_data: &'static [&'static [(f32, f32)]],
+    /// A shorthand description of the stabilizer flows of the gate.
+    pub flow_data: &'static [&'static str],
+    pub h_s_cx_m_r_decomposition: Option<&'static str>,
+}
+
+fn atan2_of(z: (f32, f32)) -> f32 {
+    z.1.atan2(z.0)
+}
+
+fn cx_div(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let d = b.0 * b.0 + b.1 * b.1;
+    ((a.0 * b.0 + a.1 * b.1) / d, (a.1 * b.0 - a.0 * b.1) / d)
+}
+
+impl Gate {
+    pub fn not_a_gate() -> Gate {
+        Gate {
+            name: "",
+            id: GateType::NOT_A_GATE,
+            best_candidate_inverse_id: GateType::NOT_A_GATE,
+            arg_count: 0,
+            flags: NO_GATE_FLAG,
+            category: "",
+            help: "",
+            unitary_data: &[],
+            flow_data: &[],
+            h_s_cx_m_r_decomposition: None,
+        }
+    }
+
+    pub fn hadamard_conjugated(&self, ignoring_sign: bool) -> GateType {
+        use GateType::*;
+        let id = self.id;
+        match id {
+            DETECTOR | OBSERVABLE_INCLUDE | TICK | QUBIT_COORDS | SHIFT_COORDS | MPAD | H | H_NXZ | DEPOLARIZE1
+            | DEPOLARIZE2 | Y_ERROR | I | II | I_ERROR | II_ERROR | Y | SQRT_YY | SQRT_YY_DAG | MYY | SWAP => id,
+            MY | MRY | RY | YCY => if ignoring_sign { id } else { NOT_A_GATE },
+            ISWAP | CZSWAP | ISWAP_DAG => NOT_A_GATE,
+            XCY => if ignoring_sign { CY } else { NOT_A_GATE },
+            CY => if ignoring_sign { XCY } else { NOT_A_GATE },
+            YCX => if ignoring_sign { YCZ } else { NOT_A_GATE },
+            YCZ => if ignoring_sign { YCX } else { NOT_A_GATE },
+            H_XY => H_NYZ,
+            H_NYZ => H_XY,
+            H_YZ => H_NXY,
+            H_NXY => H_YZ,
+            C_XYZ => C_ZNYX,
+            C_ZNYX => C_XYZ,
+            C_XNYZ => C_ZYX,
+            C_ZYX => C_XNYZ,
+            C_NXYZ => C_ZYNX,
+            C_ZYNX => C_NXYZ,
+            C_XYNZ => C_NZYX,
+            C_NZYX => C_XYNZ,
+            X => Z,
+            Z => X,
+            SQRT_Y => SQRT_Y_DAG,
+            SQRT_Y_DAG => SQRT_Y,
+            MX => M,
+            M => MX,
+            MRX => MR,
+            MR => MRX,
+            RX => R,
+            R => RX,
+            XCX => CZ,
+            XCZ => CX,
+            CX => XCZ,
+            CZ => XCX,
+            X_ERROR => Z_ERROR,
+            Z_ERROR => X_ERROR,
+            SQRT_X => S,
+            SQRT_X_DAG => S_DAG,
+            S => SQRT_X,
+            S_DAG => SQRT_X_DAG,
+            SQRT_XX => SQRT_ZZ,
+            SQRT_XX_DAG => SQRT_ZZ_DAG,
+            SQRT_ZZ => SQRT_XX,
+            SQRT_ZZ_DAG => SQRT_XX_DAG,
+            CXSWAP => SWAPCX,
+            SWAPCX => CXSWAP,
+            MXX => MZZ,
+            MZZ => MXX,
+            _ => NOT_A_GATE,
+        }
+    }
+
+    pub fn is_symmetric(&self) -> bool {
+        use GateType::*;
+        if self.flags & GATE_IS_SINGLE_QUBIT_GATE != 0 {
+            return true;
+        }
+        if self.flags & GATE_TARGETS_PAIRS != 0 {
+            return matches!(
+                self.id,
+                II | II_ERROR | XCX | YCY | CZ | DEPOLARIZE2 | SWAP | ISWAP | CZSWAP | ISWAP_DAG | MXX | MYY | MZZ
+                    | SQRT_XX | SQRT_YY | SQRT_ZZ | SQRT_XX_DAG | SQRT_YY_DAG | SQRT_ZZ_DAG
+            );
+        }
+        false
+    }
+
+    pub fn has_known_unitary_matrix(&self) -> bool {
+        (self.flags & GATE_IS_UNITARY != 0) && (self.flags & (GATE_IS_SINGLE_QUBIT_GATE | GATE_TARGETS_PAIRS) != 0)
+    }
+
+    /// `{theta, phi, lambda}` with `U = RotZ(phi) * RotY(theta) * RotZ(lambda)` up to global phase.
+    /// `None` where Stim throws for a gate without 1q unitary data.
+    pub fn to_euler_angles(&self) -> Option<[f32; 3]> {
+        if self.unitary_data.len() != 2 {
+            return None;
+        }
+        let a = self.unitary_data[0][0];
+        let b = self.unitary_data[0][1];
+        let c = self.unitary_data[1][0];
+        let d = self.unitary_data[1][1];
+        let pi = 3.14159265359f32;
+        Some(if a == (0.0, 0.0) {
+            [pi, 0.0, atan2_of(cx_div((-b.0, -b.1), c))]
+        } else if b == (0.0, 0.0) {
+            [0.0, 0.0, atan2_of(cx_div(d, a))]
+        } else {
+            [pi / 2.0, atan2_of(cx_div(c, a)), atan2_of(cx_div((-b.0, -b.1), a))]
+        })
+    }
+
+    /// `{x, y, z, a}`: the unit axis of the rotation and its angle in radians.
+    pub fn to_axis_angle(&self) -> Option<[f32; 4]> {
+        if self.unitary_data.len() != 2 {
+            return None;
+        }
+        let a = self.unitary_data[0][0];
+        let b = self.unitary_data[0][1];
+        let c = self.unitary_data[1][0];
+        let d = self.unitary_data[1][1];
+        // x = b + c; y = b*i + c*-i; z = a - d; s = (a + d) * -i
+        let x = (b.0 + c.0, b.1 + c.1);
+        let y = (-b.1 + c.1, b.0 - c.0);
+        let z = (a.0 - d.0, a.1 - d.1);
+        let s = (a.1 + d.1, -(a.0 + d.0));
+        let mut p = (1.0f32, 0.0f32);
+        if s.1 != 0.0 {
+            p = s;
+        }
+        if x.1 != 0.0 {
+            p = x;
+        }
+        if y.1 != 0.0 {
+            p = y;
+        }
+        if z.1 != 0.0 {
+            p = z;
+        }
+        let norm = (p.1 * p.1 + p.0 * p.0).sqrt();
+        let p = (p.0 / norm * 2.0, p.1 / norm * 2.0);
+        let x = cx_div(x, p);
+        let y = cx_div(y, p);
+        let z = cx_div(z, p);
+        let s = cx_div(s, p);
+        assert!(x.1 == 0.0);
+        assert!(y.1 == 0.0);
+        assert!(z.1 == 0.0);
+        assert!(s.1 == 0.0);
+        let mut rx = x.0;
+        let mut ry = y.0;
+        let mut rz = z.0;
+        let mut rs = s.0;
+
+        // At this point it's more of a quaternion. Normalize the axis.
+        let r = (rx * rx + ry * ry + rz * rz).sqrt();
+        if r == 0.0 {
+            rx = 1.0;
+        } else {
+            rx /= r;
+            ry /= r;
+            rz /= r;
+        }
+        if (rx < 0.0) as u32 + (ry < 0.0) as u32 + (rz < 0.0) as u32 > 1 {
+            rx = -rx;
+            ry = -ry;
+            rz = -rz;
+            rs = -rs;
+        }
+        Some([rx, ry, rz, rs.acos() * 2.0])
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct GateDataMapHashEntry {
+    pub id: GateType,
+    pub expected_name: &'static str,
+}
+
+/// Stim's global `GATE_DATA` is one of these; here it is built by `new` and passed to what needs it.
+pub struct GateDataMap {
+    pub hashed_name_to_gate_type_table: Vec<GateDataMapHashEntry>,
+    pub items: Vec<Gate>,
+}
+
+impl GateDataMap {
+    pub fn new() -> GateDataMap {
+        let mut map = GateDataMap {
+            hashed_name_to_gate_type_table: vec![
+                GateDataMapHashEntry { id: GateType::NOT_A_GATE, expected_name: "" };
+                512
+            ],
+            items: vec![Gate::not_a_gate(); NUM_DEFINED_GATES],
+        };
+        map.items[0].name = "NOT_A_GATE";
+
+        add_gate_data_annotations(&mut map);
+        add_gate_data_blocks(&mut map);
+        add_gate_data_collapsing(&mut map);
+        add_gate_data_controlled(&mut map);
+        add_gate_data_hada(&mut map);
+        add_gate_data_heralded(&mut map);
+        add_gate_data_noisy(&mut map);
+        add_gate_data_pauli(&mut map);
+        add_gate_data_period_3(&mut map);
+        add_gate_data_period_4(&mut map);
+        add_gate_data_pp(&mut map);
+        add_gate_data_swaps(&mut map);
+        add_gate_data_pair_measure(&mut map);
+        add_gate_data_pauli_product(&mut map);
+        for k in 1..NUM_DEFINED_GATES {
+            assert!(!map.items[k].name.is_empty(), "Uninitialized gate id: {k}.");
+        }
+        map
+    }
+
+    pub fn add_gate(&mut self, gate: Gate) {
+        let h = gate_name_to_hash(gate.name) as usize;
+        let hash_loc = &mut self.hashed_name_to_gate_type_table[h];
+        assert!(hash_loc.expected_name.is_empty(), "GATE COLLISION {} vs {}", gate.name, hash_loc.expected_name);
+        hash_loc.id = gate.id;
+        hash_loc.expected_name = gate.name;
+        self.items[gate.id as usize] = gate;
+    }
+
+    pub fn add_gate_alias(&mut self, alt_name: &'static str, canon_name: &'static str) {
+        let canon = self.hashed_name_to_gate_type_table[gate_name_to_hash(canon_name) as usize];
+        assert!(!canon.expected_name.is_empty(), "MISSING CANONICAL GATE {canon_name}");
+        let hash_loc = &mut self.hashed_name_to_gate_type_table[gate_name_to_hash(alt_name) as usize];
+        assert!(hash_loc.expected_name.is_empty(), "GATE COLLISION {alt_name} vs {}", hash_loc.expected_name);
+        hash_loc.id = canon.id;
+        hash_loc.expected_name = alt_name;
+    }
+
+    #[inline]
+    pub fn get(&self, g: GateType) -> &Gate {
+        &self.items[g as usize]
+    }
+
+    /// Looks a gate up by any of its names, ignoring case. `None` where Stim throws "Gate not found".
+    pub fn at(&self, text: &str) -> Option<&Gate> {
+        let entry = &self.hashed_name_to_gate_type_table[gate_name_to_hash(text) as usize];
+        if case_insensitive_mismatch(text, entry.expected_name) {
+            return None;
+        }
+        // Canonicalize.
+        Some(self.get(entry.id))
+    }
+
+    pub fn has(&self, text: &str) -> bool {
+        self.at(text).is_some()
+    }
+
+    /// `Gate::inverse`; `None` where Stim throws "has no inverse".
+    pub fn inverse(&self, gate: &Gate) -> Option<&Gate> {
+        if (gate.flags & GATE_IS_UNITARY != 0) || gate.id == GateType::TICK {
+            return Some(self.get(gate.best_candidate_inverse_id));
+        }
+        None
+    }
+}
+
+fn case_insensitive_mismatch(text1: &str, text2: &str) -> bool {
+    let a = text1.as_bytes();
+    let b = text2.as_bytes();
+    if a.len() != b.len() {
+        return true;
+    }
+    let mut failed = false;
+    for k in 0..a.len() {
+        failed |= a[k].to_ascii_uppercase() != b[k];
+    }
+    failed
+}
+
+impl Gate {
+    /// `Gate::tableau`; `Err` where Stim throws.
+    pub fn tableau<const L: usize>(&self) -> Result<Tableau<L>, String>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        gate_tableau::<L>(self)
+    }
+
+    /// `Gate::flows`: of a unitary gate, read off its tableau; of another, as the gate table states them.
+    pub fn flows<const L: usize>(&self) -> Result<Vec<Flow<L>>, String>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let mut result = Vec::new();
+        if self.has_known_unitary_matrix() {
+            let t = gate_tableau::<L>(self)?;
+            let pairs: &[&str] = if self.flags & GATE_TARGETS_PAIRS != 0 { &["X_", "Z_", "_X", "_Z"] } else { &["X", "Z"] };
+            for k in 0..pairs.len() {
+                let half = if k % 2 == 0 { &t.xs } else { &t.zs };
+                result.push(Flow {
+                    input: PauliString::from_str(pairs[k])?,
+                    output: half.row(k / 2).to_owned_string(),
+                    measurements: Vec::new(),
+                    observables: Vec::new(),
+                });
+            }
+            return Ok(result);
+        }
+        for c in self.flow_data.iter() {
+            result.push(Flow::from_str(c)?);
+        }
+        Ok(result)
+    }
+
+    /// `Gate::unitary`: rows of `(real, imaginary)`.
+    pub fn unitary(&self) -> Result<Vec<Vec<(f32, f32)>>, String> {
+        if self.unitary_data.len() != 2 && self.unitary_data.len() != 4 {
+            return Err(format!("{} doesn't have 1q or 2q unitary data.", self.name));
+        }
+        Ok(self.unitary_data.iter().map(|row| row.to_vec()).collect())
+    }
+}
+
+impl GateDataMap {
+    /// Every name of the gate, in the order of the hash table, as `GateData.aliases` of Stim's Python lists them
+    /// once sorted.
+    pub fn aliases(&self, gate: &Gate) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = self
+            .hashed_name_to_gate_type_table
+            .iter()
+            .filter(|e| !e.expected_name.is_empty() && e.id == gate.id)
+            .map(|e| e.expected_name)
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The gate that undoes this one as nearly as any does (`GateData.generalized_inverse`).
+    pub fn generalized_inverse(&self, gate: &Gate) -> &Gate {
+        self.get(gate.best_candidate_inverse_id)
+    }
+}

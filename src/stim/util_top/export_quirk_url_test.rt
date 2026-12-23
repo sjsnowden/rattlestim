@@ -1,0 +1,72 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/export_quirk_url.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `export_quirk_url.test.cc`. Stim's expected link for all operations is changed where it draws
+//! `MYY` and `MZZ` as X parities.
+
+#![dialect(Rust)]
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::tableau_simulator_test::ALL_OPERATIONS;
+use crate::util_bot::test_util::Runner;
+use crate::util_top::export_quirk_url::export_quirk_url;
+
+const ALL_OPERATIONS_URL: &str = r#"https://algassert.com/quirk#circuit={"cols":[["…","X","Y","Z"],["~Cxyz","~Cnxyz","~Cxnyz","~Cxynz","~Czyx","~Cnzyx","~Cznyx","~Czynx"],["~Hxy","H","~Hyz","~Hnxy","~Hnxz","~Hnyz"],["X^½","X^-½","Y^½","Y^-½","Z^½","Z^-½"],["Swap","Swap"],["⊖","Z"],[1,1,"Swap","Swap"],["i",1,"zpar","zpar"],[1,1,1,1,"Swap","Swap"],["-i",1,1,1,"zpar","zpar"],[1,1,1,1,1,1,"Swap","Swap"],[1,1,1,1,1,1,1,1],[1,1,1,1,1,1,1,1,"Swap","Swap"],[1,1,1,1,1,1,1,1,"•","X"],[1,1,1,1,1,1,1,1,1,1,"Swap","Swap"],[1,1,1,1,1,1,1,1,1,1,"•","Z"],["xpar","xpar","i"],["-i",1,"xpar","xpar"],["i",1,1,1,"ypar","ypar"],["-i",1,1,1,1,1,"ypar","ypar"],["i",1,1,1,1,1,1,1,"zpar","zpar"],["-i",1,1,1,1,1,1,1,1,1,"zpar","zpar"],["⊖","X"],[1,1,"⊖","Y"],[1,1,1,1,"⊖","Z"],[1,1,1,1,1,1,"(/)","X"],[1,1,1,1,1,1,1,1,"(/)","Y"],[1,1,1,1,1,1,1,1,1,1,"(/)","Z"],[1,1,1,1,1,1,1,1,1,1,1,1,"•","X"],[1,1,1,1,1,1,1,1,1,1,1,1,1,1,"•","Y"],[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,"•","Z"],["Z","ypar","zpar"],["XDetector"],["Z","ypar","zpar"],["X","zpar"],["ZDetector"],["X","zpar"],["xpar","ypar","zpar","i"],["i",1,1,"xpar"],["xpar","ypar","zpar","-i"],["-i",1,"xpar"],["XDetectControlReset","YDetectControlReset","ZDetectControlReset",1,1,1,1,"XDetectControlReset","YDetectControlReset","ZDetectControlReset"],["H","~Hyz",1,"XDetector","YDetector","ZDetector","ZDetector","H","~Hyz"],["Z","xpar"],["XDetector"],["Z","xpar"],[1,1,"Z","xpar"],[1,1,"XDetector"],[1,1,"Z","xpar"],[1,1,1,1,"X","ypar"],[1,1,1,1,"YDetector"],[1,1,1,1,"X","ypar"],[1,1,1,1,1,1,"X","zpar"],[1,1,1,1,1,1,"ZDetector"],[1,1,1,1,1,1,"X","zpar"],["H"],["•","X"],[1,"Z^½"],["H"],["•","X"],[1,"Z^½"],["H"],["•","X"],[1,"Z^½"],["ZDetectControlReset"],["ZDetectControlReset"],["XDetectControlReset"],["H","YDetector"],[1,1,"X","zpar"],[1,1,"ZDetector"],[1,1,"X","zpar"],[1,1,1,1,"X","ypar"],[1,1,1,1,"YDetector"],[1,1,1,1,"X","ypar"],[1,1,1,1,1,1,"Z","ypar","zpar"],[1,1,1,1,1,1,"XDetector"],[1,1,1,1,1,1,"Z","ypar","zpar"]],"gates":[{"id":"~Hxy","name":"Hxy","matrix":"{{0,-√½-√½i},{√½-√½i,0}}"},{"id":"~Hyz","name":"Hyz","matrix":"{{-√½i,-√½},{√½,√½i}}"},{"id":"~Hnxy","name":"Hnxy","matrix":"{{0,√½+√½i},{√½-√½i,0}}"},{"id":"~Hnxz","name":"Hnxz","matrix":"{{-√½,√½},{√½,√½}}"},{"id":"~Hnyz","name":"Hnyz","matrix":"{{-√½,-√½i},{√½i,√½}}"},{"id":"~Cxyz","name":"Cxyz","matrix":"{{½-½i,-½-½i},{½-½i,½+½i}}"},{"id":"~Czyx","name":"Czyx","matrix":"{{½+½i,½+½i},{-½+½i,½-½i}}"},{"id":"~Cnxyz","name":"Cnxyz","matrix":"{{½+½i,½-½i},{-½-½i,½-½i}}"},{"id":"~Cxnyz","name":"Cxnyz","matrix":"{{½+½i,-½+½i},{½+½i,½-½i}}"},{"id":"~Cxynz","name":"Cxynz","matrix":"{{½-½i,½+½i},{-½+½i,½+½i}}"},{"id":"~Cnzyx","name":"Cnzyx","matrix":"{{½+½i,-½-½i},{½-½i,½-½i}}"},{"id":"~Cznyx","name":"Cznyx","matrix":"{{½-½i,½-½i},{-½-½i,½+½i}}"},{"id":"~Czynx","name":"Czynx","matrix":"{{½-½i,-½+½i},{½+½i,½+½i}}"}]}"#;
+
+fn url(data: &GateDataMap, circuit: &str) -> String {
+    export_quirk_url(data, &Circuit::from_text(data, circuit).unwrap()).unwrap()
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+
+    t.start("export_quirk.simple");
+    assert!(url(&data, r#"
+        R 0
+        H 0 1
+        S 2
+        H 2
+        CX 0 1
+        M 1
+        SQRT_ZZ 2 3
+        MXX 0 1
+    "#) == r#"https://algassert.com/quirk#circuit={"cols":[["ZDetectControlReset"],["H","H","Z^½"],[1,1,"H"],["•","X"],[1,"ZDetector"],[1,1,"zpar","zpar","i"],["xpar","xpar",1,1,"X"],[1,1,1,1,"ZDetectControlReset"]]}"#);
+    assert!(url(&data, r#"
+        MRY 0
+    "#) == r#"https://algassert.com/quirk#circuit={"cols":[["YDetectControlReset"],["~Hyz"]],"gates":[{"id":"~Hyz","name":"Hyz","matrix":"{{-√½i,-√½},{√½,√½i}}"}]}"#);
+    assert!(url(&data, r#"
+        R 0
+        H_XY 0 1
+        S 2
+        H 2
+        CX 0 1
+        M 1
+        SQRT_ZZ 2 3
+        MXX 0 1
+    "#) == r#"https://algassert.com/quirk#circuit={"cols":[["ZDetectControlReset"],["~Hxy","~Hxy","Z^½"],[1,1,"H"],["•","X"],[1,"ZDetector"],[1,1,"zpar","zpar","i"],["xpar","xpar",1,1,"X"],[1,1,1,1,"ZDetectControlReset"]],"gates":[{"id":"~Hxy","name":"Hxy","matrix":"{{0,-√½-√½i},{√½-√½i,0}}"}]}"#);
+    assert!(url(&data, r#"
+        R 0
+        H_XY 0
+        H_YZ 1
+        S 2
+        H 2
+        CX 0 1
+        M 1
+        SQRT_ZZ 2 3
+        MXX 0 1
+    "#) == r#"https://algassert.com/quirk#circuit={"cols":[["ZDetectControlReset"],["~Hxy","~Hyz","Z^½"],[1,1,"H"],["•","X"],[1,"ZDetector"],[1,1,"zpar","zpar","i"],["xpar","xpar",1,1,"X"],[1,1,1,1,"ZDetectControlReset"]],"gates":[{"id":"~Hxy","name":"Hxy","matrix":"{{0,-√½-√½i},{√½-√½i,0}}"},{"id":"~Hyz","name":"Hyz","matrix":"{{-√½i,-√½},{√½,√½i}}"}]}"#);
+
+    t.start("export_quirk.all_operations");
+    assert!(url(&data, ALL_OPERATIONS) == ALL_OPERATIONS_URL);
+
+    t.start("export_quirk_ours.pair_parities");
+    assert!(url(&data, "MYY 0 1") == url(&data, "MPP Y0*Y1"));
+    assert!(url(&data, "MZZ 0 1") == url(&data, "MPP Z0*Z1"));
+    assert!(url(&data, "MZZ 0 1") != url(&data, "MXX 0 1"));
+
+    t.start("export_quirk_ours.signs_and_repeats");
+    assert!(url(&data, "SPP !X0") == url(&data, "SPP_DAG X0"));
+    assert!(url(&data, "SPP X0*Z0*X1*Z1") == url(&data, "SPP_DAG Y0*Y1"));
+    assert!(url(&data, "MPP X0*X0*Z1") == url(&data, "MPP Z1"));
+    assert!(export_quirk_url(&data, &Circuit::from_text(&data, "SPP X0*Z0").unwrap()).is_err());
+}

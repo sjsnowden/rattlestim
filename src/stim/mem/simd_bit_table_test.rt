@@ -1,0 +1,335 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_bit_table.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use crate::mem::simd_bit_table::{lg, SimdBitTable};
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as range;
+use crate::mem::simd_word::min_bits_to_num_simd_words;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn creation<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut a = SimdBitTable::<L>::new(3, 3);
+    assert_eq!(a.str_n(3), "...\n...\n...");
+    a.set(1, 2, true);
+    assert_eq!(a.str_n(3), "...\n..1\n...");
+    assert_eq!(SimdBitTable::<L>::identity(3).str_n(3), "1..\n.1.\n..1");
+    assert_eq!(SimdBitTable::<L>::identity(2).str_n(2), "1.\n.1");
+    assert_eq!(SimdBitTable::<L>::identity(2).str_rc(3, 4), "1...\n.1..\n....");
+    assert_eq!(&SimdBitTable::<L>::identity(2).str()[0..5], "1....");
+    assert_eq!(SimdBitTable::<L>::new(0, 5).str(), "");
+    assert_eq!(&SimdBitTable::<L>::new(5, 0).str()[0..3], "\n\n\n");
+    assert_eq!(
+        SimdBitTable::<L>::from_text("\n            1.\n            0._1\n            .1..\n        ", 0, 0).unwrap().str_n(5),
+        "1....\n...1.\n.1...\n.....\n....."
+    );
+    let t = SimdBitTable::<L>::from_text("", 512, 256).unwrap();
+    assert_eq!(t.num_minor_bits_padded(), 256);
+    assert_eq!(t.num_major_bits_padded(), 512);
+}
+
+fn equality<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut a = SimdBitTable::<L>::new(3, 3);
+    let b = SimdBitTable::<L>::new(3, 3);
+    let c = SimdBitTable::<L>::new(511, 1000);
+    let mut d = SimdBitTable::<L>::new(511, 1000);
+    assert!(a.equals(&b));
+    assert!(c.equals(&d));
+    assert!(!a.equals(&c));
+    a.set(0, 1, true);
+    assert!(!a.equals(&b));
+    d.set(500, 900, true);
+    assert!(!c.equals(&d));
+}
+
+fn multiplication<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m1 = SimdBitTable::<L>::new(3, 3);
+    let mut m2 = SimdBitTable::<L>::new(3, 3);
+    m1.set(0, 2, true);
+    m2.set(2, 1, true);
+    let m3 = m1.square_mat_mul(&m2, 3);
+    assert!(m3.get(0, 1));
+    assert_eq!(m1.str_n(3), "..1\n...\n...");
+    assert_eq!(m2.str_n(3), "...\n...\n.1.");
+    assert_eq!(m3.str_n(3), ".1.\n...\n...");
+}
+
+fn xor_row_into<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m = SimdBitTable::<L>::new(500, 500);
+    m.set(0, 10, true);
+    m.set(0, 490, true);
+    m.set(5, 490, true);
+    m.xor_row_into(0, 1);
+    m.xor_row_into(5, 1);
+    assert_eq!(m.get(1, 10), true);
+    assert_eq!(m.get(1, 490), false);
+}
+
+fn check_inverse<const L: usize>(m: &SimdBitTable<L>, expected: &str)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let inv = m.inverse_assuming_lower_triangular(4);
+    assert!(m.square_mat_mul(&inv, 4).equals(&SimdBitTable::<L>::identity(4)));
+    assert!(inv.square_mat_mul(m, 4).equals(&SimdBitTable::<L>::identity(4)));
+    assert_eq!(inv.str_n(4), expected);
+}
+
+fn inverse_assuming_lower_triangular<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m = SimdBitTable::<L>::identity(4);
+    m.set(3, 1, true);
+    assert_eq!(m.str_n(4), "1...\n.1..\n..1.\n.1.1");
+    check_inverse(&m, "1...\n.1..\n..1.\n.1.1");
+    m.set(3, 0, true);
+    assert_eq!(m.str_n(4), "1...\n.1..\n..1.\n11.1");
+    check_inverse(&m, "1...\n.1..\n..1.\n11.1");
+    m.set(1, 0, true);
+    assert_eq!(m.str_n(4), "1...\n11..\n..1.\n11.1");
+    check_inverse(&m, "1...\n11..\n..1.\n.1.1");
+}
+
+fn transposed<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m = SimdBitTable::<L>::identity(4);
+    m.set(3, 1, true);
+    assert_eq!(m.str_n(4), "1...\n.1..\n..1.\n.1.1");
+    let mut trans = m.clone();
+    trans.do_square_transpose();
+    assert_eq!(trans.str_n(4), "1...\n.1.1\n..1.\n...1");
+    let mut trans2 = trans.clone();
+    trans2.do_square_transpose();
+    assert!(trans2.equals(&m));
+}
+
+fn random<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut t = SimdBitTable::<L>::random(100, 90, &mut rng);
+    let zero90 = SimdBits::<L>::new(90);
+    assert!(!range::equals(t.row(99), &zero90.words));
+    assert!(range::equals(t.row(100), &zero90.words));
+    t = t.transposed();
+    let zero100 = SimdBits::<L>::new(100);
+    assert!(!range::equals(t.row(89), &zero100.words));
+    assert!(range::equals(t.row(90), &zero100.words));
+    assert!(!SimdBitTable::<L>::random(10, 10, &mut rng).equals(&SimdBitTable::<L>::random(10, 10, &mut rng)));
+}
+
+fn slice_maj<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let m = SimdBitTable::<L>::random(100, 64, &mut rng);
+    let s = m.slice_maj(5, 15);
+    assert!(range::equals(s.row(0), m.row(5)));
+    assert!(range::equals(s.row(9), m.row(14)));
+    assert!(!range::not_zero(s.row(10)));
+}
+
+fn text<const L: usize>(s: &str) -> SimdBitTable<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    SimdBitTable::<L>::from_text(s, 0, 0).unwrap()
+}
+
+fn from_concat_major<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let a = text::<L>("000111\n101011\n111111\n000000\n");
+    let b = text::<L>("100000\n000001\n000100\n");
+    let want = text::<L>("000111\n101011\n111111\n000000\n100000\n000001\n000100\n");
+    assert!(a.concat_major(&b, 4, 3).unwrap().equals(&want));
+}
+
+fn from_quadrants<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut t = SimdBitTable::<L>::new(2, 2);
+    let z = SimdBitTable::<L>::new(2, 2);
+    t.set(1, 0, true);
+    let q = SimdBitTable::<L>::from_quadrants;
+    assert_eq!(q(2, &t, &z, &z, &z).str_n(4), "....\n1...\n....\n....");
+    assert_eq!(q(2, &z, &t, &z, &z).str_n(4), "....\n..1.\n....\n....");
+    assert_eq!(q(2, &z, &z, &t, &z).str_n(4), "....\n....\n....\n1...");
+    assert_eq!(q(2, &z, &z, &z, &t).str_n(4), "....\n....\n....\n..1.");
+    assert_eq!(q(2, &t, &t, &t, &t).str_n(4), "....\n1.1.\n....\n1.1.");
+}
+
+fn lg_test<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let want = [0, 0, 1, 1, 2, 2, 2, 2, 3, 3];
+    for k in 0..10 {
+        assert_eq!(lg(k), want[k]);
+    }
+}
+
+fn destructive_resize<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut table = SimdBitTable::<L>::random(5, 7, &mut rng);
+    let prev = table.data.words.as_ptr();
+    table.destructive_resize(5, 7);
+    assert_eq!(table.data.words.as_ptr(), prev);
+    table.destructive_resize(1025, 7);
+    assert!(table.num_major_bits_padded() >= 1025);
+    assert!(table.num_minor_bits_padded() >= 7);
+}
+
+fn read_across_majors_at_minor_index<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let table = SimdBitTable::<L>::random(5, 7, &mut rng);
+    let slice = table.read_across_majors_at_minor_index(2, 5, 1);
+    assert!(slice.num_bits_padded() >= 4);
+    assert_eq!(slice.get(0), table.get(2, 1));
+    assert_eq!(slice.get(1), table.get(3, 1));
+    assert_eq!(slice.get(2), table.get(4, 1));
+    assert_eq!(slice.get(3), false);
+}
+
+fn overlap_identical<const L: usize>(a: &SimdBitTable<L>, b: &SimdBitTable<L>) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let w_min = a.num_simd_words_minor.min(b.num_simd_words_minor);
+    let n_maj = a.num_major_bits_padded().min(b.num_major_bits_padded());
+    (0..n_maj).all(|k| range::equals(&a.row(k)[..w_min], &b.row(k)[..w_min]))
+}
+
+fn zero_outside<const L: usize>(a: &SimdBitTable<L>, num_major_bits: usize, num_minor_bits: usize) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let major = min_bits_to_num_simd_words::<L>(num_major_bits);
+    let minor = min_bits_to_num_simd_words::<L>(num_minor_bits);
+    if a.num_simd_words_minor > minor {
+        for k in 0..a.num_simd_words_major {
+            if range::not_zero(&a.row(k)[minor..]) {
+                return false;
+            }
+        }
+    }
+    for k in a.num_simd_words_major..major {
+        if range::not_zero(a.row(k)) {
+            return false;
+        }
+    }
+    true
+}
+
+const SIZES: [(usize, usize, usize, usize); 16] = [
+    (0, 0, 0, 0),
+    (64, 0, 0, 0),
+    (0, 64, 0, 0),
+    (0, 0, 64, 0),
+    (0, 0, 0, 64),
+    (64, 64, 64, 64),
+    (512, 64, 64, 64),
+    (64, 512, 64, 64),
+    (64, 64, 512, 64),
+    (64, 64, 64, 512),
+    (512, 512, 64, 64),
+    (512, 64, 512, 64),
+    (512, 64, 64, 512),
+    (64, 512, 512, 64),
+    (64, 512, 64, 512),
+    (64, 64, 512, 512),
+];
+
+fn copy_into_different_size_table<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for &(w1, h1, _w2, _h2) in SIZES.iter() {
+        let src = SimdBitTable::<L>::random(w1, h1, &mut rng);
+        let mut dst = SimdBitTable::<L>::random(w1, h1, &mut rng);
+        src.copy_into_different_size_table(&mut dst);
+        assert!(overlap_identical(&src, &dst));
+    }
+}
+
+fn resize<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for &(w1, h1, w2, h2) in SIZES.iter() {
+        let src = SimdBitTable::<L>::random(w1, h1, &mut rng);
+        let mut dst = src.clone();
+        dst.resize(w2, h2);
+        assert!(overlap_identical(&src, &dst));
+        assert!(zero_outside(&dst, w1.min(w2), h1.min(h2)));
+    }
+}
+
+fn at_width<const L: usize>(t: &mut Runner)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("simd_bit_table.creation", 64 * L);
+    creation::<L>();
+    t.start_at_width("simd_bit_table.equality", 64 * L);
+    equality::<L>();
+    t.start_at_width("simd_bit_table.multiplication", 64 * L);
+    multiplication::<L>();
+    t.start_at_width("simd_bit_table.xor_row_into", 64 * L);
+    xor_row_into::<L>();
+    t.start_at_width("simd_bit_table.inverse_assuming_lower_triangular", 64 * L);
+    inverse_assuming_lower_triangular::<L>();
+    t.start_at_width("simd_bit_table.transposed", 64 * L);
+    transposed::<L>();
+    t.start_at_width("simd_bit_table.random", 64 * L);
+    random::<L>();
+    t.start_at_width("simd_bit_table.slice_maj", 64 * L);
+    slice_maj::<L>();
+    t.start_at_width("simd_bit_table.from_concat_major", 64 * L);
+    from_concat_major::<L>();
+    t.start_at_width("simd_bit_table.from_quadrants", 64 * L);
+    from_quadrants::<L>();
+    t.start_at_width("simd_bit_table.lg", 64 * L);
+    lg_test::<L>();
+    t.start_at_width("simd_bit_table.destructive_resize", 64 * L);
+    destructive_resize::<L>();
+    t.start_at_width("simd_bit_table.read_across_majors_at_minor_index", 64 * L);
+    read_across_majors_at_minor_index::<L>();
+    t.start_at_width("simd_bit_table.copy_into_different_size_table", 64 * L);
+    copy_into_different_size_table::<L>();
+    t.start_at_width("simd_bit_table.resize", 64 * L);
+    resize::<L>();
+}
+
+pub fn run(t: &mut Runner) {
+    at_width::<1>(t);
+    at_width::<2>(t);
+    at_width::<4>(t);
+}

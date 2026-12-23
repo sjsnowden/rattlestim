@@ -1,0 +1,92 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_detect.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `command_detect.cc`: samples detection events and observable flips from a circuit.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::cmd::command_io::{read_file, read_path_or_stdin, text_of, Sink};
+use crate::cmd::command_sample::optionally_seeded_rng;
+use crate::gates::gates::GateDataMap;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::simulators::frame_simulator_util::{sample_batch_detection_events_writing_results_to_disk, DetectionOptions};
+use crate::util_bot::arg_parse::{
+    check_for_unknown_arguments, find_argument, find_bool_argument, find_format_argument, find_int64_argument,
+    find_path_argument,
+};
+
+pub fn command_detect<const L: usize, F: FnMut(&[u8])>(
+    gate_data: &GateDataMap,
+    args: &[String],
+    stdin: &dyn Fn() -> Result<Vec<u8>, String>,
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_for_unknown_arguments(
+        &["--seed", "--shots", "--append_observables", "--out_format", "--out", "--in", "--obs_out", "--obs_out_format"],
+        &["--detect", "--prepend_observables"],
+        "detect",
+        args,
+    )?;
+    let out_format = find_format_argument("--out_format", Some(SampleFormat::Format01), args)?;
+    let obs_out_format = find_format_argument("--obs_out_format", Some(SampleFormat::Format01), args)?;
+    let mut prepend_observables = find_bool_argument("--prepend_observables", args)?;
+    if prepend_observables {
+        eprintln!("[DEPRECATION] Avoid using `--prepend_observables`. Data readers assume observables are appended, not prepended.");
+    }
+    let append_observables = find_bool_argument("--append_observables", args)?;
+    let num_shots = if find_argument("--shots", args).is_some() {
+        find_int64_argument("--shots", 1, 0, i64::MAX, args)?
+    } else if find_argument("--detect", args).is_some() {
+        find_int64_argument("--detect", 1, 0, i64::MAX, args)?
+    } else {
+        1
+    } as usize;
+    if out_format == SampleFormat::FormatDets && !append_observables {
+        prepend_observables = true;
+    }
+    let in_path = find_path_argument("--in", args)?;
+    let out_path = find_path_argument("--out", args)?;
+    let obs_out_path = find_path_argument("--obs_out", args)?;
+    let in_file = match in_path {
+        Some(p) => Some(read_file(p)?),
+        None => None,
+    };
+    let mut out = Sink::new(out_path)?;
+    let mut obs_out = match obs_out_path {
+        Some(p) => Some(Sink::new(Some(p))?),
+        None => None,
+    };
+    if num_shots == 0 {
+        return Ok(());
+    }
+    let text = match in_file {
+        Some(bytes) => text_of(bytes)?,
+        None => text_of(read_path_or_stdin(None, stdin)?)?,
+    };
+    let circuit = Circuit::from_text(gate_data, &text)?;
+    let seed = match find_argument("--seed", args) {
+        None => None,
+        Some(_) => Some(find_int64_argument("--seed", 0, 0, i64::MAX, args)? as u64),
+    };
+    let mut rng = optionally_seeded_rng(seed);
+    let options = DetectionOptions {
+        prepend_observables,
+        append_observables,
+        format: out_format,
+        obs_out_format,
+        force_streaming: false,
+    };
+    sample_batch_detection_events_writing_results_to_disk::<L, F>(
+        gate_data,
+        &circuit,
+        num_shots,
+        options,
+        &mut rng,
+        &mut out,
+        obs_out.as_mut(),
+        write,
+    )
+}

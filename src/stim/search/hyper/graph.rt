@@ -1,0 +1,85 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/hyper/graph.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/hyper/graph.{h,cc}`: a node for each detector, and each error listed at every detector it flips.
+
+use crate::dem::dem_instruction::{DemInstruction, DemTarget};
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::mem::sparse_xor_vec::SparseXorVec;
+use crate::search::graphlike::edge::{obs_equal, ObsMask};
+use crate::search::hyper::edge::Edge;
+use crate::search::hyper::node::Node;
+
+#[derive(Clone)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub num_observables: usize,
+    pub distance_1_error_mask: ObsMask,
+}
+
+impl Graph {
+    pub fn new(node_count: usize, num_observables: usize) -> Graph {
+        Graph {
+            nodes: vec![Node { edges: Vec::new() }; node_count],
+            num_observables,
+            distance_1_error_mask: ObsMask::new(num_observables),
+        }
+    }
+
+    pub fn from_parts(nodes: Vec<Node>, num_observables: usize, distance_1_error_mask: ObsMask) -> Graph {
+        Graph { nodes, num_observables, distance_1_error_mask }
+    }
+
+    pub fn add_edge_from_dem_targets(&mut self, targets: &[DemTarget], dont_explore_edges_with_degree_above: usize) {
+        let mut edge =
+            Edge { nodes: SparseXorVec::new(), crossing_observable_mask: ObsMask::new(self.num_observables) };
+        for t in targets.iter() {
+            if t.is_relative_detector_id() {
+                edge.nodes.xor_item(t.val());
+            } else if t.is_observable_id() {
+                let id = t.val() as usize;
+                let value = !edge.crossing_observable_mask.get(id);
+                edge.crossing_observable_mask.set(id, value);
+            }
+        }
+        if edge.nodes.len() > dont_explore_edges_with_degree_above {
+            return;
+        }
+        if edge.nodes.is_empty() && edge.crossing_observable_mask.not_zero() {
+            self.distance_1_error_mask = edge.crossing_observable_mask.clone();
+        }
+        for &n in edge.nodes.sorted_items.iter() {
+            self.nodes[n as usize].edges.push(edge.clone());
+        }
+    }
+
+    pub fn from_dem(model: &DetectorErrorModel, dont_explore_edges_with_degree_above: usize) -> Graph {
+        let mut result = Graph::new(model.count_detectors() as usize, model.count_observables() as usize);
+        model.iter_flatten_error_instructions(&mut |e: DemInstruction<'_>| {
+            if e.arg_data[0] != 0.0 {
+                result.add_edge_from_dem_targets(e.target_data, dont_explore_edges_with_degree_above);
+            }
+        });
+        result
+    }
+
+    pub fn equals(&self, other: &Graph) -> bool {
+        if self.nodes.len() != other.nodes.len() {
+            return false;
+        }
+        for k in 0..self.nodes.len() {
+            if !self.nodes[k].equals(&other.nodes[k]) {
+                return false;
+            }
+        }
+        self.num_observables == other.num_observables
+            && obs_equal(&self.distance_1_error_mask, &other.distance_1_error_mask)
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::new();
+        for k in 0..self.nodes.len() {
+            out.push_str(&format!("{k}:\n{}", self.nodes[k].str()));
+        }
+        out
+    }
+}

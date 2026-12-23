@@ -1,0 +1,271 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! The type of a noise function, and the functions that come with it: flat, spread and (in `table.rt`) a table.
+
+use crate::gates::gate_type::GateType;
+
+/// The kind of noise a place takes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum PlaceKind {
+    /// After a unitary gate on one or two qubits.
+    AfterGate,
+    AfterReset,
+    BeforeMeasure,
+    /// At the start of a round, on each qubit.
+    BeforeRound,
+    /// On a qubit that waits while others are worked on.
+    Idle,
+}
+
+/// Where noise may go.
+pub struct Place<'a> {
+    pub kind: PlaceKind,
+    /// The operation: the gate, the reset or the measurement; `TICK` at the start of a round and for idling.
+    pub gate: GateType,
+    pub qubits: &'a [u32],
+    /// The round, from 1.
+    pub round: u64,
+    /// For idling, how long, in units of the time table; 1 without one.
+    pub duration: f64,
+}
+
+/// One noise instruction for a place: a noise gate and its arguments, put on the place's qubits. At a pair or
+/// product measurement there is no one qubit to put an error on: the answer is `X_ERROR` with the probability that
+/// the result is flipped.
+pub struct Noise {
+    pub gate: GateType,
+    pub args: Vec<f64>,
+}
+
+impl Noise {
+    pub fn new(gate: GateType, p: f64) -> Noise {
+        Noise { gate, args: vec![p] }
+    }
+}
+
+/// **A noise function**: from a place in a noiseless circuit to its noise. Write one against this type.
+pub trait NoiseFunction {
+    /// The noise at the place, in the order it is put there; none if the place has none. An error refuses the whole
+    /// circuit: a place the function cannot answer for is never taken as noiseless.
+    fn noise(&self, place: &Place<'_>) -> Result<Vec<Noise>, String>;
+
+    /// Whether it asks for noise at the start of rounds. Such noise goes on the data qubits, which the applier is
+    /// told how to find (`apply.rt`, `DataQubits`), and `BeforeRound` places are asked of those qubits only.
+    fn round_start_noise(&self) -> bool {
+        false
+    }
+
+    /// Whether answers differ between rounds; if not, a repeated block stays one. A function that asks for either
+    /// this or noise at the start of rounds needs to know what a round is.
+    fn differs_by_round(&self) -> bool {
+        false
+    }
+
+    /// Whether it has idle noise.
+    fn idles(&self) -> bool {
+        false
+    }
+}
+
+/// The names of rates, as the flags of `noise` and the lines of a table give them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RateKind {
+    AfterGate,
+    AfterReset,
+    BeforeMeasure,
+    BeforeRound,
+    /// Depolarizing noise while waiting.
+    Idle,
+    IdleX,
+    IdleZ,
+}
+
+pub const RATE_KINDS: [RateKind; 7] = [
+    RateKind::AfterGate,
+    RateKind::AfterReset,
+    RateKind::BeforeMeasure,
+    RateKind::BeforeRound,
+    RateKind::Idle,
+    RateKind::IdleX,
+    RateKind::IdleZ,
+];
+
+impl RateKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            RateKind::AfterGate => "after_gate",
+            RateKind::AfterReset => "after_reset",
+            RateKind::BeforeMeasure => "before_measure",
+            RateKind::BeforeRound => "before_round",
+            RateKind::Idle => "idle",
+            RateKind::IdleX => "idle_x",
+            RateKind::IdleZ => "idle_z",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            RateKind::AfterGate => 0,
+            RateKind::AfterReset => 1,
+            RateKind::BeforeMeasure => 2,
+            RateKind::BeforeRound => 3,
+            RateKind::Idle => 4,
+            RateKind::IdleX => 5,
+            RateKind::IdleZ => 6,
+        }
+    }
+}
+
+/// The idle rate of `t` steps of rate `r` in a row: for a flip of one kind `(1 - (1 - 2r)^t) / 2`, and for
+/// depolarizing noise on one qubit `(3/4)(1 - (1 - 4r/3)^t)`.
+fn waited(kind: RateKind, r: f64, t: f64) -> Result<f64, String> {
+    if t == 1.0 {
+        return Ok(r);
+    }
+    let full = if kind == RateKind::Idle { 0.75 } else { 0.5 };
+    let shrink = 1.0 - r / full;
+    if shrink < 0.0 && t != t.floor() {
+        return Err(format!("an idle rate of {r} has no meaning over a time that is not a whole number"));
+    }
+    Ok((full * (1.0 - shrink.powf(t))).clamp(0.0, 1.0))
+}
+
+/// The noise of a place from a rate for each kind: Stim's channels, as its circuit generators place them. `rate(kind)`
+/// is `None` where that kind has no noise.
+pub fn standard_noise<R: Fn(RateKind) -> Result<Option<f64>, String>>(
+    place: &Place<'_>,
+    rate: R,
+) -> Result<Vec<Noise>, String> {
+    let mut out = Vec::new();
+    let mut add = |gate: GateType, p: Option<f64>| {
+        if let Some(p) = p {
+            // A rate of 0 writes nothing, as in Stim's generators.
+            if p > 0.0 {
+                out.push(Noise::new(gate, p));
+            }
+        }
+    };
+    match place.kind {
+        PlaceKind::AfterGate => match place.qubits.len() {
+            1 => add(GateType::DEPOLARIZE1, rate(RateKind::AfterGate)?),
+            2 => add(GateType::DEPOLARIZE2, rate(RateKind::AfterGate)?),
+            n => {
+                if rate(RateKind::AfterGate)?.is_some() {
+                    return Err(format!("there is no noise for a gate on {n} qubits at once"));
+                }
+            }
+        },
+        // The flip that the basis does not absorb.
+        PlaceKind::AfterReset => {
+            let gate = match place.gate {
+                GateType::RX | GateType::MRX => GateType::Z_ERROR,
+                _ => GateType::X_ERROR,
+            };
+            add(gate, rate(RateKind::AfterReset)?);
+        }
+        PlaceKind::BeforeMeasure => {
+            let gate = match place.gate {
+                GateType::MX | GateType::MRX => GateType::Z_ERROR,
+                _ => GateType::X_ERROR,
+            };
+            add(gate, rate(RateKind::BeforeMeasure)?);
+        }
+        PlaceKind::BeforeRound => add(GateType::DEPOLARIZE1, rate(RateKind::BeforeRound)?),
+        PlaceKind::Idle => {
+            for (kind, gate) in [
+                (RateKind::Idle, GateType::DEPOLARIZE1),
+                (RateKind::IdleX, GateType::X_ERROR),
+                (RateKind::IdleZ, GateType::Z_ERROR),
+            ] {
+                if let Some(r) = rate(kind)? {
+                    add(gate, Some(waited(kind, r, place.duration)?));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The rate of one kind: the same everywhere, or drawn once for each qubit or pair.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Rate {
+    Flat(f64),
+    /// Log-uniform between the two.
+    Spread(f64, f64),
+}
+
+pub fn checked_rate(p: f64) -> Result<f64, String> {
+    if p >= 0.0 && p <= 1.0 {
+        Ok(p)
+    } else {
+        Err(format!("a rate must lie between 0 and 1, not be {p}"))
+    }
+}
+
+/// Flat noise and spread noise: a rate or none for each kind, the same in every round. Flat noise, the constant
+/// function, is the case with no spread.
+pub struct RateNoise {
+    pub rates: [Option<Rate>; 7],
+    /// The seed of the spread's own draws.
+    pub seed: u64,
+}
+
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+impl RateNoise {
+    /// Each rate is checked.
+    pub fn new(rates: [Option<Rate>; 7], seed: u64) -> Result<RateNoise, String> {
+        for r in rates.iter() {
+            match *r {
+                Some(Rate::Flat(p)) => {
+                    checked_rate(p)?;
+                }
+                Some(Rate::Spread(low, high)) => {
+                    checked_rate(low)?;
+                    checked_rate(high)?;
+                    if !(low > 0.0 && low <= high) {
+                        return Err(format!("a spread needs 0 < low <= high, not {low}:{high}"));
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(RateNoise { rates, seed })
+    }
+
+    /// The rate of a kind on these qubits. It depends on the seed, the kind and the qubits, whatever their order, and
+    /// on nothing else.
+    fn rate(&self, kind: RateKind, qubits: &[u32]) -> Option<f64> {
+        match self.rates[kind.index()]? {
+            Rate::Flat(p) => Some(p),
+            Rate::Spread(low, high) => {
+                let mut sorted = qubits.to_vec();
+                sorted.sort();
+                let mut h = mix(self.seed ^ mix(kind.index() as u64));
+                for &q in sorted.iter() {
+                    h = mix(h ^ q as u64);
+                }
+                let u = (h >> 11) as f64 / 9007199254740992.0;
+                Some((low * (high / low).powf(u)).clamp(low, high))
+            }
+        }
+    }
+}
+
+impl NoiseFunction for RateNoise {
+    fn noise(&self, place: &Place<'_>) -> Result<Vec<Noise>, String> {
+        standard_noise(place, |kind| Ok(self.rate(kind, place.qubits)))
+    }
+
+    fn round_start_noise(&self) -> bool {
+        self.rates[RateKind::BeforeRound.index()].is_some()
+    }
+
+    fn idles(&self) -> bool {
+        [RateKind::Idle, RateKind::IdleX, RateKind::IdleZ].iter().any(|k| self.rates[k.index()].is_some())
+    }
+}

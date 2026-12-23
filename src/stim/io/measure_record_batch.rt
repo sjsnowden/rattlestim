@@ -1,0 +1,206 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/measure_record_batch.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `measure_record_batch.{h,inl}`. A row is a result; a bit of a row is a shot.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::io::measure_record_batch_writer::MeasureRecordBatchWriter;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::mem::simd_word::SimdWord;
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::probability_util::biased_randomize_rows;
+
+/// `biased_randomize_bits` over the first `shots` bits of each of `num_rows` rows of vector words,
+/// which are `words.len() / num_rows` words apart. Stim casts the words to `uint64_t*` and fills them
+/// with their padding; here they are filled through a buffer that holds no padding words (rule D1 (docs/DESIGN.md)).
+pub fn biased_randomize_words<const L: usize>(
+    probability: f32,
+    words: &mut [SimdWord<L>],
+    num_rows: usize,
+    shots: usize,
+    rng: &mut Mt19937_64,
+)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    bits::clear(words);
+    if probability == 0.0 || num_rows == 0 {
+        return;
+    }
+    let row_words = (shots + 63) / 64;
+    let stride = words.len() / num_rows;
+    let mut buf = vec![0u64; num_rows * row_words];
+    biased_randomize_rows(probability, &mut buf, num_rows, shots, rng);
+    for r in 0..num_rows {
+        for k in 0..row_words {
+            bits::set_u64(&mut words[r * stride..(r + 1) * stride], k, buf[r * row_words + k]);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct MeasureRecordBatch<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_shots: usize,
+    /// How far back into the measurement record it is possible to look.
+    pub max_lookback: usize,
+    /// The number of results stored.
+    pub stored: usize,
+    /// How many of them have not been written out, and how many ever have.
+    pub unwritten: usize,
+    pub written: usize,
+    /// Which bits of a row are shots.
+    pub shot_mask: SimdBits<L>,
+    pub storage: SimdBitTable<L>,
+}
+
+impl<const L: usize> MeasureRecordBatch<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(num_shots: usize, max_lookback: usize) -> MeasureRecordBatch<L> {
+        let mut shot_mask = SimdBits::new(num_shots);
+        for k in 0..num_shots {
+            shot_mask.set(k, true);
+        }
+        MeasureRecordBatch {
+            num_shots,
+            max_lookback,
+            stored: 0,
+            unwritten: 0,
+            written: 0,
+            shot_mask,
+            storage: SimdBitTable::new(1, num_shots),
+        }
+    }
+
+    /// Room for `count` more results.
+    pub fn reserve_space_for_results(&mut self, count: usize) {
+        if self.stored + count > self.storage.num_major_bits_padded() {
+            let mut new_storage = SimdBitTable::new((self.stored + count) * 2, self.storage.num_minor_bits_padded());
+            let n = self.storage.data.words.len();
+            new_storage.data.words[0..n].copy_from_slice(&self.storage.data.words);
+            self.storage = new_storage;
+        }
+    }
+
+    /// Reserves a row for each target, filled with the flips the measurement's noise makes.
+    pub fn reserve_noisy_space_for_results(&mut self, inst: &CircuitInstruction<'_>, rng: &mut Mt19937_64) {
+        let count = inst.targets.len();
+        self.reserve_space_for_results(count);
+        let p: f32 = if inst.args.is_empty() { 0.0 } else { inst.args[0] as f32 };
+        let n = self.storage.num_simd_words_minor;
+        let start = self.stored * n;
+        biased_randomize_words(p, &mut self.storage.data.words[start..start + count * n], count, self.num_shots, rng);
+    }
+
+    pub fn xor_record_reserved_result(&mut self, result: &[SimdWord<L>]) {
+        let stored = self.stored;
+        let row = self.storage.row_mut(stored);
+        for k in 0..row.len() {
+            row[k] = (row[k] ^ result[k]) & self.shot_mask.words[k];
+        }
+        self.stored += 1;
+        self.unwritten += 1;
+    }
+
+    /// Records a copy of the row.
+    pub fn record_result(&mut self, result: &[SimdWord<L>]) {
+        self.reserve_space_for_results(1);
+        let stored = self.stored;
+        let row = self.storage.row_mut(stored);
+        for k in 0..row.len() {
+            row[k] = result[k] & self.shot_mask.words[k];
+        }
+        self.stored += 1;
+        self.unwritten += 1;
+    }
+
+    /// Records a row of zeros and returns it.
+    pub fn record_zero_result_to_edit(&mut self) -> &mut [SimdWord<L>] {
+        self.reserve_space_for_results(1);
+        self.stored += 1;
+        self.unwritten += 1;
+        let row = self.storage.row_mut(self.stored - 1);
+        bits::clear(row);
+        row
+    }
+
+    /// The row recorded `lookback` results ago.
+    pub fn lookback(&self, lookback: usize) -> &[SimdWord<L>] {
+        assert!(lookback <= self.stored, "Referred to a measurement record before the beginning of time.");
+        assert!(lookback != 0, "Lookback must be non-zero.");
+        assert!(lookback <= self.max_lookback, "Referred to a measurement record past the lookback limit.");
+        self.storage.row(self.stored - lookback)
+    }
+
+    /// Forgets the rows older than the last `keep`, once they are more than half of what is stored.
+    fn discard_all_but(&mut self, keep: usize) {
+        if (self.stored >> 1) > keep {
+            let n = self.storage.num_simd_words_minor;
+            let from = (self.stored - keep) * n;
+            self.storage.data.words.copy_within(from..from + keep * n, 0);
+            self.stored = keep;
+        }
+    }
+
+    pub fn mark_all_as_written(&mut self) {
+        self.unwritten = 0;
+        self.discard_all_but(self.max_lookback);
+    }
+
+    /// Whether the reference sample flips result `j` of the whole record.
+    fn flipped(ref_sample: &[SimdWord<L>], j: usize) -> bool {
+        j < ref_sample.len() * 64 * L && bits::get(ref_sample, j)
+    }
+
+    /// Writes out whole blocks of 256 unwritten results and forgets what is no longer needed.
+    pub fn intermediate_write_unwritten_results_to(&mut self, writer: &mut MeasureRecordBatchWriter, ref_sample: &[SimdWord<L>]) {
+        const WRITE_SIZE: usize = 256;
+        while self.unwritten >= WRITE_SIZE {
+            let start = self.stored - self.unwritten;
+            let mut slice = self.storage.slice_maj(start, start + WRITE_SIZE);
+            for k in 0..WRITE_SIZE {
+                if Self::flipped(ref_sample, self.written + k) {
+                    bits::xor_assign(slice.row_mut(k), &self.shot_mask.words);
+                }
+            }
+            writer.batch_write_bytes(&slice, WRITE_SIZE >> 6);
+            self.unwritten -= WRITE_SIZE;
+            self.written += WRITE_SIZE;
+        }
+        self.discard_all_but(self.max_lookback.max(self.unwritten));
+    }
+
+    /// Writes out the rest and ends the writers, whose output goes to `out`.
+    pub fn final_write_unwritten_results_to(
+        &mut self,
+        writer: &mut MeasureRecordBatchWriter,
+        ref_sample: &[SimdWord<L>],
+        out: &mut Vec<u8>,
+    ) {
+        let n = self.stored;
+        for k in n - self.unwritten..n {
+            let invert = Self::flipped(ref_sample, self.written);
+            if invert {
+                bits::xor_assign(self.storage.row_mut(k), &self.shot_mask.words);
+            }
+            writer.batch_write_bit(self.storage.row(k));
+            if invert {
+                bits::xor_assign(self.storage.row_mut(k), &self.shot_mask.words);
+            }
+            self.written += 1;
+        }
+        self.unwritten = 0;
+        writer.write_end(out);
+    }
+
+    pub fn clear(&mut self) {
+        self.stored = 0;
+        self.unwritten = 0;
+    }
+}

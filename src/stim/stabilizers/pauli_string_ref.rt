@@ -1,0 +1,1311 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/pauli_string_ref.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `pauli_string_ref.{h,inl}`: a Pauli string whose bits are someone else's memory, such as a row of a
+//! tableau. Stim has one type, used `const` or not. Here there are two: `PauliStringView`, which reads and holds
+//! the sign as a value, and `PauliStringRef`, which writes.
+//!
+//! `do_tableau` is in `tableau.rt`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_decomposition::decompose_spp_or_spp_dag_operation;
+use crate::circuit::gate_target::{
+    GateTarget, TARGET_INVERTED_BIT, TARGET_PAULI_X_BIT, TARGET_PAULI_Z_BIT, TARGET_RECORD_BIT, TARGET_SWEEP_BIT,
+};
+use crate::gates::gate_type::{GateType, GATE_HAS_NO_EFFECT_ON_QUBITS};
+use crate::gates::gates::GateDataMap;
+use crate::mem::bit_ref::BitRef;
+use crate::mem::simd_bits_range_ref as range;
+use crate::mem::simd_word::{self, SimdWord};
+use crate::stabilizers::pauli_string::PauliString;
+
+/// Stim's `bit_ref sign`: the sign is a `bool` of its own, or one bit of a row of signs.
+pub enum SignRef<'a> {
+    Owned(&'a mut bool),
+    Bit(BitRef<'a>),
+}
+
+impl<'a> SignRef<'a> {
+    pub fn get(&self) -> bool {
+        match self {
+            SignRef::Owned(b) => **b,
+            SignRef::Bit(b) => b.get(),
+        }
+    }
+
+    pub fn set(&mut self, value: bool) {
+        match self {
+            SignRef::Owned(b) => **b = value,
+            SignRef::Bit(b) => b.set(value),
+        }
+    }
+
+    pub fn xor_assign(&mut self, value: bool) {
+        match self {
+            SignRef::Owned(b) => **b ^= value,
+            SignRef::Bit(b) => b.xor_assign(value),
+        }
+    }
+}
+
+/// A `const PauliStringRef<W>`.
+#[derive(Clone, Copy)]
+pub struct PauliStringView<'a, const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_qubits: usize,
+    pub sign: bool,
+    pub xs: &'a [SimdWord<L>],
+    pub zs: &'a [SimdWord<L>],
+}
+
+pub struct PauliStringRef<'a, const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_qubits: usize,
+    pub sign: SignRef<'a>,
+    pub xs: &'a mut [SimdWord<L>],
+    pub zs: &'a mut [SimdWord<L>],
+}
+
+impl<'a, const L: usize> PauliStringView<'a, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn x(&self, k: usize) -> bool {
+        range::get(self.xs, k)
+    }
+
+    pub fn z(&self, k: usize) -> bool {
+        range::get(self.zs, k)
+    }
+
+    pub fn to_owned_string(&self) -> PauliString<L> {
+        PauliString::from_view(*self)
+    }
+
+    pub fn equals(&self, other: PauliStringView<'_, L>) -> bool {
+        self.num_qubits == other.num_qubits
+            && self.sign == other.sign
+            && range::equals(self.xs, other.xs)
+            && range::equals(self.zs, other.zs)
+    }
+
+    /// `operator<`.
+    pub fn less_than(&self, other: PauliStringView<'_, L>) -> bool {
+        let n = self.num_qubits.min(other.num_qubits);
+        for q in 0..n {
+            let p1 = (self.x(q) ^ self.z(q)) as u8 + self.z(q) as u8 * 2;
+            let p2 = (other.x(q) ^ other.z(q)) as u8 + other.z(q) as u8 * 2;
+            if p1 != p2 {
+                return p1 < p2;
+            }
+        }
+        if self.num_qubits != other.num_qubits {
+            return self.num_qubits < other.num_qubits;
+        }
+        if self.sign != other.sign {
+            return self.sign < other.sign;
+        }
+        false
+    }
+
+    pub fn commutes(&self, other: PauliStringView<'_, L>) -> bool {
+        if self.num_qubits > other.num_qubits {
+            return other.commutes(*self);
+        }
+        let mut cnt1 = simd_word::zero::<L>();
+        for k in 0..self.xs.len() {
+            cnt1 ^= (self.xs[k] & other.zs[k]) ^ (other.xs[k] & self.zs[k]);
+        }
+        simd_word::popcount(cnt1) & 1 == 0
+    }
+
+    /// One character per qubit, after the sign. (`str` and `operator<<`.)
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        out.push(if self.sign { '-' } else { '+' });
+        for k in 0..self.num_qubits {
+            out.push(pauli_char(self.x(k), self.z(k)));
+        }
+        out
+    }
+
+    pub fn sparse_str(&self) -> String {
+        let mut out = String::new();
+        out.push(if self.sign { '-' } else { '+' });
+        let mut first = true;
+        self.for_each_active_pauli(&mut |q: usize| {
+            if !first {
+                out.push('*');
+            }
+            first = false;
+            let p = self.x(q) as usize + 2 * self.z(q) as usize;
+            out.push(['I', 'X', 'Z', 'Y'][p]);
+            out.push_str(&q.to_string());
+        });
+        if first {
+            out.push('I');
+        }
+        out
+    }
+
+    pub fn for_each_active_pauli<F: FnMut(usize)>(&self, callback: &mut F) {
+        let n = self.xs.len() * L;
+        for w in 0..n {
+            let mut v = range::get_u64(self.xs, w) | range::get_u64(self.zs, w);
+            while v != 0 {
+                let q = w * 64 + v.trailing_zeros() as usize;
+                v &= v - 1;
+                callback(q);
+            }
+        }
+    }
+
+    /// `pauli_indices` of Stim's Python: the qubits whose Pauli is among the letters given, ascending.
+    pub fn pauli_indices(&self, included_paulis: &str) -> Result<Vec<usize>, String> {
+        let mut wanted = [false; 4];
+        for c in included_paulis.chars() {
+            wanted[match c {
+                '_' | 'I' => 0,
+                'X' | 'x' => 1,
+                'Y' | 'y' => 2,
+                'Z' | 'z' => 3,
+                _ => return Err(format!("Invalid character in include string: {c}")),
+            }] = true;
+        }
+        let mut result = Vec::new();
+        for q in 0..self.num_qubits {
+            if wanted[match (self.x(q), self.z(q)) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+                (false, true) => 3,
+            }] {
+                result.push(q);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn weight(&self) -> usize {
+        let mut total = 0;
+        for k in 0..self.xs.len() {
+            total += simd_word::popcount(self.xs[k] | self.zs[k]) as usize;
+        }
+        total
+    }
+
+    pub fn has_no_pauli_terms(&self) -> bool {
+        let mut total = 0u64;
+        for k in 0..self.xs.len() * L {
+            total |= range::get_u64(self.xs, k) | range::get_u64(self.zs, k);
+        }
+        total == 0
+    }
+
+    pub fn intersects(&self, other: PauliStringView<'_, L>) -> bool {
+        let n = self.xs.len().min(other.xs.len()) * L;
+        let mut v = 0u64;
+        for k in 0..n {
+            v |= (range::get_u64(self.xs, k) | range::get_u64(self.zs, k))
+                & (range::get_u64(other.xs, k) | range::get_u64(other.zs, k));
+        }
+        v != 0
+    }
+
+    /// Overwrites `out` with the Paulis of this string at `in_indices`. The sign of `out` is left.
+    pub fn gather_into(&self, out: &mut PauliStringRef<'_, L>, in_indices: &[usize]) {
+        assert!(in_indices.len() == out.num_qubits);
+        for k_out in 0..out.num_qubits {
+            let k_in = in_indices[k_out];
+            out.set_x(k_out, self.x(k_in));
+            out.set_z(k_out, self.z(k_in));
+        }
+    }
+
+    /// Writes this string's Paulis into `out` at `out_indices`, and multiplies its sign into `out`'s.
+    pub fn scatter_into(&self, out: &mut PauliStringRef<'_, L>, out_indices: &[usize]) {
+        assert!(self.num_qubits == out_indices.len());
+        for k_in in 0..self.num_qubits {
+            let k_out = out_indices[k_in];
+            out.set_x(k_out, self.x(k_in));
+            out.set_z(k_out, self.z(k_in));
+        }
+        out.sign.xor_assign(self.sign);
+    }
+
+    pub fn after_circuit(&self, data: &GateDataMap, circuit: &Circuit) -> Result<PauliString<L>, String> {
+        let mut result = self.to_owned_string();
+        result.ref_mut().do_circuit(data, circuit)?;
+        Ok(result)
+    }
+
+    pub fn after_instruction(&self, data: &GateDataMap, inst: &CircuitInstruction<'_>) -> Result<PauliString<L>, String> {
+        let mut result = self.to_owned_string();
+        result.ref_mut().do_instruction(data, inst)?;
+        Ok(result)
+    }
+
+    pub fn before_circuit(&self, data: &GateDataMap, circuit: &Circuit) -> Result<PauliString<L>, String> {
+        let mut result = self.to_owned_string();
+        result.ref_mut().undo_circuit(data, circuit)?;
+        Ok(result)
+    }
+
+    pub fn before_instruction(&self, data: &GateDataMap, inst: &CircuitInstruction<'_>) -> Result<PauliString<L>, String> {
+        let mut result = self.to_owned_string();
+        result.ref_mut().undo_instruction(data, inst)?;
+        Ok(result)
+    }
+}
+
+/// The letter of an xz pair.
+pub fn pauli_char(x: bool, z: bool) -> char {
+    ['_', 'X', 'Z', 'Y'][x as usize + 2 * z as usize]
+}
+
+impl<'a, const L: usize> PauliStringRef<'a, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn view(&self) -> PauliStringView<'_, L> {
+        PauliStringView { num_qubits: self.num_qubits, sign: self.sign.get(), xs: self.xs, zs: self.zs }
+    }
+
+    pub fn x(&self, k: usize) -> bool {
+        range::get(self.xs, k)
+    }
+
+    pub fn z(&self, k: usize) -> bool {
+        range::get(self.zs, k)
+    }
+
+    pub fn set_x(&mut self, k: usize, v: bool) {
+        range::set(self.xs, k, v);
+    }
+
+    pub fn set_z(&mut self, k: usize, v: bool) {
+        range::set(self.zs, k, v);
+    }
+
+    fn flip_x(&mut self, k: usize, v: bool) {
+        range::flip(self.xs, k, v);
+    }
+
+    fn flip_z(&mut self, k: usize, v: bool) {
+        range::flip(self.zs, k, v);
+    }
+
+    fn swap_xz(&mut self, q: usize) {
+        let x = self.x(q);
+        let z = self.z(q);
+        self.set_x(q, z);
+        self.set_z(q, x);
+    }
+
+    fn swap_qubits(&mut self, q1: usize, q2: usize) {
+        let x1 = self.x(q1);
+        let z1 = self.z(q1);
+        let x2 = self.x(q2);
+        let z2 = self.z(q2);
+        self.set_x(q1, x2);
+        self.set_z(q1, z2);
+        self.set_x(q2, x1);
+        self.set_z(q2, z1);
+    }
+
+    pub fn swap_with(&mut self, other: &mut PauliStringRef<'_, L>) {
+        assert!(self.num_qubits == other.num_qubits);
+        let s = self.sign.get();
+        self.sign.set(other.sign.get());
+        other.sign.set(s);
+        range::swap_with(self.xs, other.xs);
+        range::swap_with(self.zs, other.zs);
+    }
+
+    /// `operator=`.
+    pub fn assign(&mut self, other: PauliStringView<'_, L>) {
+        assert!(self.num_qubits == other.num_qubits);
+        self.sign.set(other.sign);
+        range::assign(self.xs, other.xs);
+        range::assign(self.zs, other.zs);
+    }
+
+    /// `operator*=`, for a string that commutes with this one.
+    pub fn mul_assign(&mut self, rhs: PauliStringView<'_, L>) {
+        let log_i = self.inplace_right_mul_returning_log_i_scalar(rhs);
+        assert!(log_i & 1 == 0);
+        self.sign.xor_assign(log_i & 2 != 0);
+    }
+
+    /// Multiplies `rhs` in from the right. The power of `i` still owed to the result is returned.
+    pub fn inplace_right_mul_returning_log_i_scalar(&mut self, rhs: PauliStringView<'_, L>) -> u8 {
+        assert!(self.num_qubits >= rhs.num_qubits);
+
+        // Accumulator registers for counting mod 4 in parallel across each bit position.
+        let mut cnt1 = simd_word::zero::<L>();
+        let mut cnt2 = simd_word::zero::<L>();
+
+        for k in 0..rhs.xs.len() {
+            let x2 = rhs.xs[k];
+            let z2 = rhs.zs[k];
+            // Update the left hand side Paulis.
+            let old_x1 = self.xs[k];
+            let old_z1 = self.zs[k];
+            let x1 = old_x1 ^ x2;
+            let z1 = old_z1 ^ z2;
+            self.xs[k] = x1;
+            self.zs[k] = z1;
+
+            // At each bit position: accumulate anti-commutation (+i or -i) counts.
+            let x1z2 = old_x1 & z2;
+            let anti_commutes = (x2 & old_z1) ^ x1z2;
+            cnt2 ^= (cnt1 ^ x1 ^ z1 ^ x1z2) & anti_commutes;
+            cnt1 ^= anti_commutes;
+        }
+
+        // Combine final anti-commutation phase tally (mod 4).
+        let mut s = simd_word::popcount(cnt1);
+        s ^= simd_word::popcount(cnt2) << 1;
+        s ^= (rhs.sign as u32) << 1;
+        (s & 3) as u8
+    }
+
+    pub fn do_circuit(&mut self, data: &GateDataMap, circuit: &Circuit) -> Result<(), String> {
+        let mut result = Ok(());
+        circuit.for_each_operation(&mut |inst: CircuitInstruction<'_>| {
+            if result.is_ok() {
+                result = self.do_instruction(data, &inst);
+            }
+        });
+        result
+    }
+
+    pub fn undo_circuit(&mut self, data: &GateDataMap, circuit: &Circuit) -> Result<(), String> {
+        let mut result = Ok(());
+        circuit.for_each_operation_reverse(&mut |inst: CircuitInstruction<'_>| {
+            if result.is_ok() {
+                result = self.undo_instruction(data, &inst);
+            }
+        });
+        result
+    }
+
+    fn check_targets_fit(&self, data: &GateDataMap, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        for t in inst.targets.iter() {
+            if t.has_qubit_value()
+                && t.qubit_value() as usize >= self.num_qubits
+                && data.get(inst.gate_type).flags & GATE_HAS_NO_EFFECT_ON_QUBITS == 0
+            {
+                return Err("an instruction targets qubits outside the pauli string".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn undo_reset_xyz(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let (x_dep, z_dep) = match inst.gate_type {
+            GateType::R | GateType::MR => (true, false),
+            GateType::RX | GateType::MRX => (false, true),
+            GateType::RY | GateType::MRY => (true, true),
+            _ => return Err("Unrecognized measurement type".to_string()),
+        };
+        for t in inst.targets.iter() {
+            assert!(t.is_qubit_target());
+            let q = t.qubit_value() as usize;
+            if q < self.num_qubits && ((self.x(q) & x_dep) ^ (self.z(q) & z_dep)) {
+                return Err("the pauli observable anticommutes with a reset".to_string());
+            }
+        }
+        for t in inst.targets.iter() {
+            let q = t.qubit_value() as usize;
+            self.set_x(q, false);
+            self.set_z(q, false);
+        }
+        Ok(())
+    }
+
+    fn check_avoids_measurement(&self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let (x_dep, z_dep) = match inst.gate_type {
+            GateType::M => (true, false),
+            GateType::MX => (false, true),
+            GateType::MY => (true, true),
+            _ => return Err("Unrecognized measurement type".to_string()),
+        };
+        for t in inst.targets.iter() {
+            assert!(t.is_qubit_target());
+            let q = t.qubit_value() as usize;
+            if q < self.num_qubits && ((self.x(q) & x_dep) ^ (self.z(q) & z_dep)) {
+                return Err("the pauli observable anticommutes with a measurement".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Only fails if the pauli string actually touches the reset.
+    fn check_avoids_reset(&self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        for t in inst.targets.iter() {
+            assert!(t.is_qubit_target());
+            let q = t.qubit_value() as usize;
+            if q < self.num_qubits && (self.x(q) || self.z(q)) {
+                return Err("the reset discards information".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_avoids_mpp(&self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let mut start = 0;
+        let targets = inst.targets;
+        while start < targets.len() {
+            let mut end = start + 1;
+            let mut anticommutes = false;
+            loop {
+                let t = targets[end - 1];
+                let q = t.qubit_value() as usize;
+                if q < self.num_qubits {
+                    anticommutes ^= self.z(q) && (t.data & TARGET_PAULI_X_BIT) != 0;
+                    anticommutes ^= self.x(q) && (t.data & TARGET_PAULI_Z_BIT) != 0;
+                }
+                if end >= targets.len() || !targets[end].is_combiner() {
+                    break;
+                }
+                end += 2;
+            }
+            if anticommutes {
+                return Err("the pauli observable anticommutes with a measurement".to_string());
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
+    pub fn do_instruction(&mut self, data: &GateDataMap, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.check_targets_fit(data, inst)?;
+        use GateType::*;
+        match inst.gate_type {
+            H => self.do_h_xz(inst),
+            H_YZ => self.do_h_yz(inst),
+            H_XY => self.do_h_xy(inst),
+            H_NXY => self.do_h_nxy(inst),
+            H_NXZ => self.do_h_nxz(inst),
+            H_NYZ => self.do_h_nyz(inst),
+            C_XYZ => self.do_c_xyz(inst),
+            C_NXYZ => self.do_c_nxyz(inst),
+            C_XNYZ => self.do_c_xnyz(inst),
+            C_XYNZ => self.do_c_xynz(inst),
+            C_ZYX => self.do_c_zyx(inst),
+            C_NZYX => self.do_c_nzyx(inst),
+            C_ZNYX => self.do_c_znyx(inst),
+            C_ZYNX => self.do_c_zynx(inst),
+            SQRT_X => self.do_sqrt_x(inst),
+            SQRT_Y => self.do_sqrt_y(inst),
+            S => self.do_sqrt_z(inst),
+            SQRT_X_DAG => self.do_sqrt_x_dag(inst),
+            SQRT_Y_DAG => self.do_sqrt_y_dag(inst),
+            S_DAG => self.do_sqrt_z_dag(inst),
+            SQRT_XX => self.do_sqrt_xx(inst),
+            SQRT_XX_DAG => self.do_sqrt_xx_dag(inst),
+            SQRT_YY => self.do_sqrt_yy(inst),
+            SQRT_YY_DAG => self.do_sqrt_yy_dag(inst),
+            SQRT_ZZ => self.do_sqrt_zz(inst),
+            SQRT_ZZ_DAG => self.do_sqrt_zz_dag(inst),
+            CX => self.do_zcx(inst, false)?,
+            CY => self.do_zcy(inst, false)?,
+            CZ => self.do_zcz(inst)?,
+            SWAP => self.do_swap(inst, false),
+            X => self.do_x(inst),
+            Y => self.do_y(inst),
+            Z => self.do_z(inst),
+            ISWAP => self.do_iswap(inst, false),
+            ISWAP_DAG => self.do_iswap_dag(inst, false),
+            CXSWAP => self.do_cxswap(inst, false),
+            CZSWAP => self.do_czswap(inst, false),
+            SWAPCX => self.do_swapcx(inst, false),
+            XCX => self.do_xcx(inst),
+            XCY => self.do_xcy(inst, false),
+            XCZ => self.do_xcz(inst, false)?,
+            YCX => self.do_ycx(inst, false),
+            YCY => self.do_ycy(inst),
+            YCZ => self.do_ycz(inst, false)?,
+            // No effect.
+            DETECTOR | OBSERVABLE_INCLUDE | TICK | QUBIT_COORDS | SHIFT_COORDS | MPAD | I | II | I_ERROR | II_ERROR => {}
+            R | RX | RY | MR | MRX | MRY => self.check_avoids_reset(inst)?,
+            M | MX | MY => self.check_avoids_measurement(inst)?,
+            MPP => self.check_avoids_mpp(inst)?,
+            SPP | SPP_DAG => {
+                let num_qubits = self.num_qubits;
+                let mut result = Ok(());
+                decompose_spp_or_spp_dag_operation(inst, num_qubits, false, &mut |sub: CircuitInstruction<'_>| {
+                    if result.is_ok() {
+                        result = self.do_instruction(data, &sub);
+                    }
+                })?;
+                result?;
+            }
+            X_ERROR | Y_ERROR | Z_ERROR | DEPOLARIZE1 | DEPOLARIZE2 | E | ELSE_CORRELATED_ERROR => {
+                return Err("the pauli string has no deterministic value after a noise channel".to_string());
+            }
+            _ => return Err("Not implemented in PauliStringRef::do_instruction".to_string()),
+        }
+        Ok(())
+    }
+
+    pub fn undo_instruction(&mut self, data: &GateDataMap, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.check_targets_fit(data, inst)?;
+        use GateType::*;
+        match inst.gate_type {
+            H => self.do_h_xz(inst),
+            H_YZ => self.do_h_yz(inst),
+            H_XY => self.do_h_xy(inst),
+            H_NXY => self.do_h_nxy(inst),
+            H_NXZ => self.do_h_nxz(inst),
+            H_NYZ => self.do_h_nyz(inst),
+            C_XYZ => self.do_c_zyx(inst),
+            C_NXYZ => self.do_c_zynx(inst),
+            C_XNYZ => self.do_c_znyx(inst),
+            C_XYNZ => self.do_c_nzyx(inst),
+            C_ZYX => self.do_c_xyz(inst),
+            C_NZYX => self.do_c_xynz(inst),
+            C_ZNYX => self.do_c_xnyz(inst),
+            C_ZYNX => self.do_c_nxyz(inst),
+            SQRT_X => self.do_sqrt_x_dag(inst),
+            SQRT_Y => self.do_sqrt_y_dag(inst),
+            S => self.do_sqrt_z_dag(inst),
+            SQRT_X_DAG => self.do_sqrt_x(inst),
+            SQRT_Y_DAG => self.do_sqrt_y(inst),
+            S_DAG => self.do_sqrt_z(inst),
+            SQRT_XX => self.do_sqrt_xx_dag(inst),
+            SQRT_XX_DAG => self.do_sqrt_xx(inst),
+            SQRT_YY => self.do_sqrt_yy_dag(inst),
+            SQRT_YY_DAG => self.do_sqrt_yy(inst),
+            SQRT_ZZ => self.do_sqrt_zz_dag(inst),
+            SQRT_ZZ_DAG => self.do_sqrt_zz(inst),
+            CX => self.do_zcx(inst, true)?,
+            CY => self.do_zcy(inst, true)?,
+            CZ => self.do_zcz(inst)?,
+            SWAP => self.do_swap(inst, true),
+            X => self.do_x(inst),
+            Y => self.do_y(inst),
+            Z => self.do_z(inst),
+            ISWAP => self.do_iswap_dag(inst, true),
+            ISWAP_DAG => self.do_iswap(inst, true),
+            CXSWAP => self.do_swapcx(inst, true),
+            CZSWAP => self.do_czswap(inst, true),
+            SWAPCX => self.do_cxswap(inst, true),
+            XCX => self.do_xcx(inst),
+            XCY => self.do_xcy(inst, true),
+            XCZ => self.do_xcz(inst, true)?,
+            YCX => self.do_ycx(inst, true),
+            YCY => self.do_ycy(inst),
+            YCZ => self.do_ycz(inst, true)?,
+            SPP | SPP_DAG => {
+                let buf_targets: Vec<GateTarget> = inst.targets.iter().rev().copied().collect();
+                let reversed = CircuitInstruction::new(inst.gate_type, &[], &buf_targets, inst.tag);
+                let num_qubits = self.num_qubits;
+                let mut result = Ok(());
+                decompose_spp_or_spp_dag_operation(&reversed, num_qubits, false, &mut |sub: CircuitInstruction<'_>| {
+                    if result.is_ok() {
+                        result = self.undo_instruction(data, &sub);
+                    }
+                })?;
+                result?;
+            }
+            // No effect.
+            DETECTOR | OBSERVABLE_INCLUDE | TICK | QUBIT_COORDS | SHIFT_COORDS | MPAD | I | II | I_ERROR | II_ERROR => {}
+            R | RX | RY | MR | MRX | MRY => self.undo_reset_xyz(inst)?,
+            M | MX | MY => self.check_avoids_measurement(inst)?,
+            MPP => self.check_avoids_mpp(inst)?,
+            X_ERROR | Y_ERROR | Z_ERROR | DEPOLARIZE1 | DEPOLARIZE2 | E | ELSE_CORRELATED_ERROR => {
+                return Err("the pauli string has no deterministic value before a noise channel".to_string());
+            }
+            _ => return Err("Not implemented in PauliStringRef::undo_instruction".to_string()),
+        }
+        Ok(())
+    }
+
+    fn do_h_xz(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            self.swap_xz(q);
+            let v = self.x(q) && self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_h_nxy(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q);
+            self.flip_z(q, v);
+            let v = !self.x(q) && !self.z(q);
+            self.sign.xor_assign(v);
+            let v = true;
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_h_nxz(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            self.swap_xz(q);
+            let v = !self.x(q) && !self.z(q);
+            self.sign.xor_assign(v);
+            let v = true;
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_h_nyz(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.z(q);
+            self.flip_x(q, v);
+            let v = !self.x(q) && !self.z(q);
+            self.sign.xor_assign(v);
+            let v = true;
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_sqrt_y(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            self.swap_xz(q);
+            let v = !self.x(q) && self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_sqrt_y_dag(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            self.swap_xz(q);
+            let v = self.x(q) && !self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_h_xy(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q);
+            self.flip_z(q, v);
+            let v = !self.x(q) && self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_sqrt_z(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q);
+            self.flip_z(q, v);
+            let v = self.x(q) && !self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_sqrt_z_dag(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q);
+            self.flip_z(q, v);
+            let v = self.x(q) && self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_h_yz(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.z(q);
+            self.flip_x(q, v);
+            let v = self.x(q) && !self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_sqrt_x(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.z(q);
+            self.flip_x(q, v);
+            let v = self.x(q) && self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_sqrt_x_dag(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.z(q);
+            self.flip_x(q, v);
+            let v = !self.x(q) && self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_c_xyz(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.z(q);
+            self.flip_x(q, v);
+            let v = self.x(q);
+            self.flip_z(q, v);
+        }
+    }
+
+    fn do_c_nxyz(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q);
+            self.sign.xor_assign(v);
+            let v = self.z(q);
+            self.sign.xor_assign(v);
+            let v = self.z(q);
+            self.flip_x(q, v);
+            let v = self.x(q);
+            self.flip_z(q, v);
+        }
+    }
+
+    fn do_c_xnyz(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q);
+            self.sign.xor_assign(v);
+            let v = self.z(q);
+            self.flip_x(q, v);
+            let v = self.x(q);
+            self.flip_z(q, v);
+        }
+    }
+
+    fn do_c_xynz(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.z(q);
+            self.sign.xor_assign(v);
+            let v = self.z(q);
+            self.flip_x(q, v);
+            let v = self.x(q);
+            self.flip_z(q, v);
+        }
+    }
+
+    fn do_c_zyx(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q);
+            self.flip_z(q, v);
+            let v = self.z(q);
+            self.flip_x(q, v);
+        }
+    }
+
+    fn do_c_zynx(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q);
+            self.sign.xor_assign(v);
+            let v = self.x(q);
+            self.flip_z(q, v);
+            let v = self.z(q);
+            self.flip_x(q, v);
+        }
+    }
+
+    fn do_c_znyx(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.z(q);
+            self.sign.xor_assign(v);
+            let v = self.x(q);
+            self.flip_z(q, v);
+            let v = self.z(q);
+            self.flip_x(q, v);
+        }
+    }
+
+    fn do_c_nzyx(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q);
+            self.sign.xor_assign(v);
+            let v = self.z(q);
+            self.sign.xor_assign(v);
+            let v = self.x(q);
+            self.flip_z(q, v);
+            let v = self.z(q);
+            self.flip_x(q, v);
+        }
+    }
+
+    fn do_x(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_y(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q) ^ self.z(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_z(&mut self, inst: &CircuitInstruction<'_>) {
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let v = self.x(q);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_swap(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            self.swap_qubits(q1, q2);
+        }
+    }
+
+    fn do_iswap(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let v = self.x(q1) && self.z(q1) && !self.x(q2) && !self.z(q2);
+            self.sign.xor_assign(v);
+            let v = !self.x(q1) && !self.z(q1) && self.x(q2) && self.z(q2);
+            self.sign.xor_assign(v);
+            let v = (self.x(q1) ^ self.x(q2)) && self.z(q1) && self.z(q2);
+            self.sign.xor_assign(v);
+            let dx = self.x(q1) ^ self.x(q2);
+            let v = dx;
+            self.flip_z(q1, v);
+            let v = dx;
+            self.flip_z(q2, v);
+            let a = self.z(q1);
+            let b = self.z(q2);
+            self.set_z(q1, b);
+            self.set_z(q2, a);
+            let a = self.x(q1);
+            let b = self.x(q2);
+            self.set_x(q1, b);
+            self.set_x(q2, a);
+        }
+    }
+
+    fn do_iswap_dag(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let dx = self.x(q1) ^ self.x(q2);
+            let v = dx;
+            self.flip_z(q1, v);
+            let v = dx;
+            self.flip_z(q2, v);
+            let a = self.z(q1);
+            let b = self.z(q2);
+            self.set_z(q1, b);
+            self.set_z(q2, a);
+            let a = self.x(q1);
+            let b = self.x(q2);
+            self.set_x(q1, b);
+            self.set_x(q2, a);
+            let v = self.x(q1) && self.z(q1) && !self.x(q2) && !self.z(q2);
+            self.sign.xor_assign(v);
+            let v = !self.x(q1) && !self.z(q1) && self.x(q2) && self.z(q2);
+            self.sign.xor_assign(v);
+            let v = (self.x(q1) ^ self.x(q2)) && self.z(q1) && self.z(q2);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_cxswap(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let v = self.x(q1) && self.z(q2) && (self.z(q1) == self.x(q2));
+            self.sign.xor_assign(v);
+            let v = self.z(q1);
+            self.flip_z(q2, v);
+            let v = self.z(q2);
+            self.flip_z(q1, v);
+            let v = self.x(q2);
+            self.flip_x(q1, v);
+            let v = self.x(q1);
+            self.flip_x(q2, v);
+        }
+    }
+
+    fn do_czswap(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let a = self.z(q1);
+            let b = self.z(q2);
+            self.set_z(q1, b);
+            self.set_z(q2, a);
+            let a = self.x(q1);
+            let b = self.x(q2);
+            self.set_x(q1, b);
+            self.set_x(q2, a);
+            let v = self.x(q2);
+            self.flip_z(q1, v);
+            let v = self.x(q1);
+            self.flip_z(q2, v);
+            let v = self.x(q1) && self.x(q2) && (self.z(q1) ^ self.z(q2));
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_swapcx(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let v = self.z(q2);
+            self.flip_z(q1, v);
+            let v = self.z(q1);
+            self.flip_z(q2, v);
+            let v = self.x(q1);
+            self.flip_x(q2, v);
+            let v = self.x(q2);
+            self.flip_x(q1, v);
+            let v = self.x(q1) && self.z(q2) && (self.z(q1) == self.x(q2));
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_sqrt_xx(&mut self, inst: &CircuitInstruction<'_>) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = 2 * j;
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let v = !self.x(q1) && self.z(q1) && !self.z(q2);
+            self.sign.xor_assign(v);
+            let v = !self.x(q2) && !self.z(q1) && self.z(q2);
+            self.sign.xor_assign(v);
+            let dz = self.z(q1) ^ self.z(q2);
+            let v = dz;
+            self.flip_x(q1, v);
+            let v = dz;
+            self.flip_x(q2, v);
+        }
+    }
+
+    fn do_sqrt_xx_dag(&mut self, inst: &CircuitInstruction<'_>) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = 2 * j;
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let dz = self.z(q1) ^ self.z(q2);
+            let v = dz;
+            self.flip_x(q1, v);
+            let v = dz;
+            self.flip_x(q2, v);
+            let v = !self.x(q1) && self.z(q1) && !self.z(q2);
+            self.sign.xor_assign(v);
+            let v = !self.x(q2) && !self.z(q1) && self.z(q2);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_sqrt_yy(&mut self, inst: &CircuitInstruction<'_>) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = 2 * j;
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let v = self.x(q1) && self.z(q1) && self.x(q2) && !self.z(q2);
+            self.sign.xor_assign(v);
+            let v = self.x(q1) && !self.z(q1) && self.x(q2) && self.z(q2);
+            self.sign.xor_assign(v);
+            let v = self.x(q1) && !self.z(q1) && !self.x(q2) && !self.z(q2);
+            self.sign.xor_assign(v);
+            let v = !self.x(q1) && !self.z(q1) && self.x(q2) && !self.z(q2);
+            self.sign.xor_assign(v);
+            let d = self.x(q1) ^ self.z(q1) ^ self.x(q2) ^ self.z(q2);
+            let v = d;
+            self.flip_x(q1, v);
+            let v = d;
+            self.flip_z(q1, v);
+            let v = d;
+            self.flip_x(q2, v);
+            let v = d;
+            self.flip_z(q2, v);
+        }
+    }
+
+    fn do_sqrt_yy_dag(&mut self, inst: &CircuitInstruction<'_>) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = 2 * j;
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let d = self.x(q1) ^ self.z(q1) ^ self.x(q2) ^ self.z(q2);
+            let v = d;
+            self.flip_x(q1, v);
+            let v = d;
+            self.flip_z(q1, v);
+            let v = d;
+            self.flip_x(q2, v);
+            let v = d;
+            self.flip_z(q2, v);
+            let v = self.x(q1) && self.z(q1) && self.x(q2) && !self.z(q2);
+            self.sign.xor_assign(v);
+            let v = self.x(q1) && !self.z(q1) && self.x(q2) && self.z(q2);
+            self.sign.xor_assign(v);
+            let v = self.x(q1) && !self.z(q1) && !self.x(q2) && !self.z(q2);
+            self.sign.xor_assign(v);
+            let v = !self.x(q1) && !self.z(q1) && self.x(q2) && !self.z(q2);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_sqrt_zz(&mut self, inst: &CircuitInstruction<'_>) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = 2 * j;
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let dx = self.x(q1) ^ self.x(q2);
+            let v = dx;
+            self.flip_z(q1, v);
+            let v = dx;
+            self.flip_z(q2, v);
+            let v = !self.z(q1) && self.x(q1) && !self.x(q2);
+            self.sign.xor_assign(v);
+            let v = !self.z(q2) && !self.x(q1) && self.x(q2);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_sqrt_zz_dag(&mut self, inst: &CircuitInstruction<'_>) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = 2 * j;
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let v = !self.z(q1) && self.x(q1) && !self.x(q2);
+            self.sign.xor_assign(v);
+            let v = !self.z(q2) && !self.x(q1) && self.x(q2);
+            self.sign.xor_assign(v);
+            let dx = self.x(q1) ^ self.x(q2);
+            let v = dx;
+            self.flip_z(q1, v);
+            let v = dx;
+            self.flip_z(q2, v);
+        }
+    }
+
+    fn do_xcx(&mut self, inst: &CircuitInstruction<'_>) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = 2 * j;
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let v = (self.x(q1) != self.x(q2)) && self.z(q1) && self.z(q2);
+            self.sign.xor_assign(v);
+            let v = self.z(q2);
+            self.flip_x(q1, v);
+            let v = self.z(q1);
+            self.flip_x(q2, v);
+        }
+    }
+
+    fn do_xcy(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let v = self.x(q2) ^ self.z(q2);
+            self.flip_x(q1, v);
+            let v = self.z(q1);
+            self.flip_x(q2, v);
+            let v = self.z(q1);
+            self.flip_z(q2, v);
+            let v = !self.x(q1) && self.z(q1) && !self.x(q2) && self.z(q2);
+            self.sign.xor_assign(v);
+            let v = self.x(q1) && self.z(q1) && self.x(q2) && !self.z(q2);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_ycx(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let v = self.x(q1) ^ self.z(q1);
+            self.flip_x(q2, v);
+            let v = self.z(q2);
+            self.flip_x(q1, v);
+            let v = self.z(q2);
+            self.flip_z(q1, v);
+            let v = !self.x(q2) && self.z(q2) && !self.x(q1) && self.z(q1);
+            self.sign.xor_assign(v);
+            let v = self.x(q2) && self.z(q2) && self.x(q1) && !self.z(q1);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_ycy(&mut self, inst: &CircuitInstruction<'_>) {
+        let n = inst.targets.len();
+        for j in 0..n / 2 {
+            let k2 = 2 * j;
+            let q1 = inst.targets[k2].data as usize;
+            let q2 = inst.targets[k2 + 1].data as usize;
+            let y1 = self.x(q1) ^ self.z(q1);
+            let y2 = self.x(q2) ^ self.z(q2);
+            let v = y2;
+            self.flip_x(q1, v);
+            let v = y2;
+            self.flip_z(q1, v);
+            let v = y1;
+            self.flip_x(q2, v);
+            let v = y1;
+            self.flip_z(q2, v);
+            let v = self.x(q1) && !self.z(q1) && !self.x(q2) && self.z(q2);
+            self.sign.xor_assign(v);
+            let v = !self.x(q1) && self.z(q1) && self.x(q2) && !self.z(q2);
+            self.sign.xor_assign(v);
+        }
+    }
+
+    fn do_single_cx(&mut self, c: u32, t: u32) -> Result<(), String> {
+        let c = c & !TARGET_INVERTED_BIT;
+        let t = t & !TARGET_INVERTED_BIT;
+        if (c | t) & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 {
+            let (c, t) = (c as usize, t as usize);
+            let v = self.z(t);
+            self.flip_z(c, v);
+            let v = self.x(c);
+            self.flip_x(t, v);
+            let v = self.x(c) && self.z(t) && (self.z(c) == self.x(t));
+            self.sign.xor_assign(v);
+        } else if t & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) != 0 {
+            return Err("CX had a bit as its target, instead of its control.".to_string());
+        } else if self.z(t as usize) {
+            return Err("the controlling measurement result isn't known".to_string());
+        }
+        Ok(())
+    }
+
+    fn do_single_cy(&mut self, c: u32, t: u32) -> Result<(), String> {
+        let c = c & !TARGET_INVERTED_BIT;
+        let t = t & !TARGET_INVERTED_BIT;
+        if (c | t) & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 {
+            let (c, t) = (c as usize, t as usize);
+            let v = self.x(t) ^ self.z(t);
+            self.flip_z(c, v);
+            let v = self.x(c);
+            self.flip_z(t, v);
+            let v = self.x(c);
+            self.flip_x(t, v);
+            let (x1, z1, x2, z2) = (self.x(c), self.z(c), self.x(t), self.z(t));
+            self.sign.xor_assign(x1 && !z1 && x2 && !z2);
+            self.sign.xor_assign(x1 && z1 && !x2 && z2);
+        } else if t & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) != 0 {
+            return Err("CY had a bit as its target, instead of its control.".to_string());
+        } else if self.x(t as usize) ^ self.z(t as usize) {
+            return Err("the controlling measurement result isn't known".to_string());
+        }
+        Ok(())
+    }
+
+    fn do_single_cz(&mut self, c: u32, t: u32) -> Result<(), String> {
+        let c = c & !TARGET_INVERTED_BIT;
+        let t = t & !TARGET_INVERTED_BIT;
+        if (c | t) & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 {
+            let (c, t) = (c as usize, t as usize);
+            let v = self.x(t);
+            self.flip_z(c, v);
+            let v = self.x(c);
+            self.flip_z(t, v);
+            let v = self.x(c) && self.x(t) && (self.z(c) ^ self.z(t));
+            self.sign.xor_assign(v);
+        } else {
+            let bc = c & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 && self.x(c as usize);
+            let bt = t & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0 && self.x(t as usize);
+            if bc || bt {
+                return Err("the controlling measurement result isn't known".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn do_zcx(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) -> Result<(), String> {
+        let n = inst.targets.len();
+        assert!(n & 1 == 0);
+        for j in 0..n / 2 {
+            let k = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            self.do_single_cx(inst.targets[k].data, inst.targets[k + 1].data)?;
+        }
+        Ok(())
+    }
+
+    fn do_zcy(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) -> Result<(), String> {
+        let n = inst.targets.len();
+        assert!(n & 1 == 0);
+        for j in 0..n / 2 {
+            let k = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            self.do_single_cy(inst.targets[k].data, inst.targets[k + 1].data)?;
+        }
+        Ok(())
+    }
+
+    fn do_zcz(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let n = inst.targets.len();
+        assert!(n & 1 == 0);
+        for j in 0..n / 2 {
+            self.do_single_cz(inst.targets[2 * j].data, inst.targets[2 * j + 1].data)?;
+        }
+        Ok(())
+    }
+
+    fn do_xcz(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) -> Result<(), String> {
+        let n = inst.targets.len();
+        assert!(n & 1 == 0);
+        for j in 0..n / 2 {
+            let k = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            self.do_single_cx(inst.targets[k + 1].data, inst.targets[k].data)?;
+        }
+        Ok(())
+    }
+
+    fn do_ycz(&mut self, inst: &CircuitInstruction<'_>, reverse_order: bool) -> Result<(), String> {
+        let n = inst.targets.len();
+        assert!(n & 1 == 0);
+        for j in 0..n / 2 {
+            let k = if reverse_order { n - 2 - 2 * j } else { 2 * j };
+            self.do_single_cy(inst.targets[k + 1].data, inst.targets[k].data)?;
+        }
+        Ok(())
+    }
+}

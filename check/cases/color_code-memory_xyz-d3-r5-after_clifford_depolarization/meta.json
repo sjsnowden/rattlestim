@@ -1,0 +1,27 @@
+{
+  "distance": 3,
+  "generator": {
+    "call": "stim.Circuit.generated",
+    "code_task": "color_code:memory_xyz",
+    "distance": 3,
+    "noise": {
+      "after_clifford_depolarization": 0.01
+    },
+    "rounds": 5
+  },
+  "model_call": {
+    "allow_gauge_detectors": false,
+    "call": "stim.Circuit.detector_error_model",
+    "decompose_errors": false
+  },
+  "name": "color_code-memory_xyz-d3-r5-after_clifford_depolarization",
+  "noise": {
+    "after_clifford_depolarization": 0.01
+  },
+  "rounds": 5,
+  "sha256": {
+    "circuit.stim": "8ca444286934d01e60d796b0e4765428cac142d4e7bdc119674ba9a7e5049f18",
+    "model.dem": "6e7161ed73bd7b69a14eb8e47b3b2a0040a281d86d1e06b3edcd66aaff7269b1"
+  },
+  "stim_version": "1.16.0"
+}

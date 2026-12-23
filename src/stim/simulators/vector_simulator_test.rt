@@ -1,0 +1,290 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/vector_simulator.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `vector_simulator.test.cc`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::vector_simulator::VectorSimulator;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::util_bot::test_util::Runner;
+
+fn near(a: (f32, f32), b: (f32, f32)) {
+    let d = (a.0 - b.0, a.1 - b.1);
+    assert!((d.0 * d.0 + d.1 * d.1).sqrt() <= 1e-4);
+}
+
+fn re(x: f32) -> (f32, f32) {
+    (x, 0.0)
+}
+
+fn all_near(sim: &VectorSimulator, expected: &[(f32, f32)]) {
+    for k in 0..expected.len() {
+        near(sim.state[k], expected[k]);
+    }
+}
+
+fn of(state: &[(f32, f32)]) -> VectorSimulator {
+    VectorSimulator { state: state.to_vec() }
+}
+
+fn qubit_order(data: &GateDataMap) {
+    let mut sim = VectorSimulator::new(2);
+    sim.apply_gate(data, GateType::H, 0);
+    sim.apply_gate2(data, GateType::CX, 0, 1);
+    let h = 0.5f32.sqrt();
+    all_near(&sim, &[re(h), re(0.0), re(0.0), re(h)]);
+}
+
+fn h_squared(data: &GateDataMap) {
+    let mut sim = VectorSimulator::new(1);
+    sim.apply_gate(data, GateType::H, 0);
+    sim.apply_gate(data, GateType::H, 0);
+    all_near(&sim, &[re(1.0), re(0.0)]);
+}
+
+fn sqrt_x_squared(data: &GateDataMap) {
+    let mut sim = VectorSimulator::new(1);
+    sim.apply_gate(data, GateType::SQRT_X_DAG, 0);
+    sim.apply_gate(data, GateType::SQRT_X_DAG, 0);
+    all_near(&sim, &[re(0.0), re(1.0)]);
+}
+
+fn state_channel_duality_cnot(data: &GateDataMap) {
+    let mut sim = VectorSimulator::new(4);
+    sim.apply_gate(data, GateType::H, 0);
+    sim.apply_gate(data, GateType::H, 1);
+    sim.apply_gate2(data, GateType::CX, 0, 2);
+    sim.apply_gate2(data, GateType::CX, 1, 3);
+    sim.apply_gate2(data, GateType::CX, 2, 3);
+    let u = data.at("ZCX").unwrap().unitary_data;
+    for row in 0..4 {
+        for col in 0..4 {
+            near(sim.state[row * 4 + col], (u[row][col].0 * 0.5, u[row][col].1 * 0.5));
+        }
+    }
+}
+
+fn state_channel_duality_y(data: &GateDataMap) {
+    let mut sim = VectorSimulator::new(2);
+    sim.apply_gate(data, GateType::H, 0);
+    sim.apply_gate2(data, GateType::CX, 0, 1);
+    sim.apply_gate(data, GateType::Y, 1);
+    let u = data.at("Y").unwrap().unitary_data;
+    let h = 0.5f32.sqrt();
+    for row in 0..2 {
+        for col in 0..2 {
+            near(sim.state[row * 2 + col], (u[row][col].0 * h, u[row][col].1 * h));
+        }
+    }
+}
+
+fn apply_pauli<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut sim = VectorSimulator::new(2);
+    let step = |sim: &mut VectorSimulator, text: &str, offset: usize, expected: [(f32, f32); 4]| {
+        let p = PauliString::<L>::from_str(text).unwrap();
+        sim.apply_pauli_string(data, p.view(), offset);
+        all_near(sim, &expected);
+    };
+    let o = re(0.0);
+    let i = (0.0, 1.0);
+    step(&mut sim, "+II", 0, [re(1.0), o, o, o]);
+    step(&mut sim, "-II", 0, [re(-1.0), o, o, o]);
+    step(&mut sim, "+XI", 0, [o, re(-1.0), o, o]);
+    step(&mut sim, "+IZ", 0, [o, re(-1.0), o, o]);
+    step(&mut sim, "+ZI", 0, [o, re(1.0), o, o]);
+    step(&mut sim, "+IY", 0, [o, o, o, i]);
+    step(&mut sim, "+XX", 0, [i, o, o, o]);
+    step(&mut sim, "+X", 1, [o, o, i, o]);
+}
+
+fn approximate_equals() {
+    let mut s1 = VectorSimulator::new(2);
+    let mut s2 = VectorSimulator::new(2);
+    assert!(s1.approximate_equals(&s2, false));
+    assert!(s1.approximate_equals(&s2, true));
+    s1.state[0] = (-s1.state[0].0, -s1.state[0].1);
+    assert!(!s1.approximate_equals(&s2, false));
+    assert!(s1.approximate_equals(&s2, true));
+    // Times i.
+    s1.state[0] = (-s1.state[0].1, s1.state[0].0);
+    assert!(!s1.approximate_equals(&s2, false));
+    assert!(!s2.approximate_equals(&s1, false));
+    assert!(s1.approximate_equals(&s2, true));
+    assert!(s2.approximate_equals(&s1, true));
+    s1.state[0] = re(0.0);
+    s1.state[1] = re(1.0);
+    assert!(!s1.approximate_equals(&s2, false));
+    assert!(!s1.approximate_equals(&s2, true));
+    s2.state[0] = re(0.0);
+    s2.state[1] = re(1.0);
+    assert!(s1.approximate_equals(&s2, false));
+    let h = 0.5f32.sqrt();
+    s1.state[0] = re(h);
+    s1.state[1] = re(h);
+    s2.state[0] = re(h);
+    s2.state[1] = re(h);
+    assert!(s1.approximate_equals(&s2, false));
+    s1.state[0] = (-s1.state[0].0, -s1.state[0].1);
+    assert!(!s1.approximate_equals(&s2, false));
+}
+
+fn project_empty<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut sim = VectorSimulator::new(0);
+    let p = PauliString::<L>::new(0);
+    sim.project(data, p.view());
+    assert!(sim.approximate_equals(&of(&[re(1.0)]), true));
+}
+
+fn project<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let h = 0.5f32.sqrt();
+    let o = re(0.0);
+    let half = [re(0.5), re(0.5), re(0.5), re(0.5)];
+    let apply = |sim: &mut VectorSimulator, text: &str| -> f32 {
+        let p = PauliString::<L>::from_str(text).unwrap();
+        sim.project(data, p.view())
+    };
+    let is = |sim: &VectorSimulator, expected: &[(f32, f32)]| assert!(sim.approximate_equals(&of(expected), false));
+
+    let mut sim = of(&half);
+    near(re(apply(&mut sim, "ZI")), re(0.5));
+    is(&sim, &[re(h), o, re(h), o]);
+    near(re(apply(&mut sim, "ZI")), re(1.0));
+    is(&sim, &[re(h), o, re(h), o]);
+
+    sim = of(&half);
+    apply(&mut sim, "-ZI");
+    is(&sim, &[o, re(h), o, re(h)]);
+    sim = of(&half);
+    apply(&mut sim, "IZ");
+    is(&sim, &[re(h), re(h), o, o]);
+    sim = of(&half);
+    apply(&mut sim, "-IZ");
+    is(&sim, &[o, o, re(h), re(h)]);
+    sim = of(&half);
+    apply(&mut sim, "ZZ");
+    is(&sim, &[re(h), o, o, re(h)]);
+    sim = of(&half);
+    apply(&mut sim, "-ZZ");
+    is(&sim, &[o, re(h), re(h), o]);
+
+    apply(&mut sim, "ZI");
+    sim = of(&[re(1.0), o, o, o]);
+    apply(&mut sim, "ZZ");
+    is(&sim, &[re(1.0), o, o, o]);
+
+    apply(&mut sim, "XX");
+    is(&sim, &[re(h), o, o, re(h)]);
+    apply(&mut sim, "-YZ");
+    is(&sim, &[re(0.5), (0.0, -0.5), (0.0, -0.5), re(0.5)]);
+    apply(&mut sim, "-ZI");
+    is(&sim, &[o, (0.0, -h), o, re(h)]);
+}
+
+fn from_stabilizers<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let h = 0.5f32.sqrt();
+    let o = re(0.0);
+    let check = |texts: &[&str], expected: &[(f32, f32)]| {
+        let mut stabilizers = Vec::new();
+        for text in texts.iter() {
+            stabilizers.push(PauliString::<L>::from_str(text).unwrap());
+        }
+        let sim = VectorSimulator::from_stabilizers(data, &stabilizers);
+        assert!(sim.approximate_equals(&of(expected), true));
+    };
+    check(&["ZI", "IZ"], &[re(1.0), o, o, o]);
+    check(&["-YX", "ZZ"], &[re(h), o, o, (0.0, -h)]);
+    check(&["ZI", "ZZ"], &[re(1.0), o, o, o]);
+    check(&["ZI", "-ZZ"], &[o, o, re(1.0), o]);
+    check(&["ZI", "IX"], &[re(h), o, re(h), o]);
+    check(&["ZZ", "XX"], &[re(h), o, o, re(h)]);
+    check(&["XXX", "ZZI", "IZZ"], &[re(h), o, o, o, o, o, o, re(h)]);
+    check(&["YYY", "ZZI", "IZZ"], &[re(h), o, o, o, o, o, o, (0.0, -h)]);
+    check(&["-YYY", "-ZZI", "IZZ"], &[o, re(h), o, o, o, o, (0.0, -h), o]);
+}
+
+fn smooth_stabilizer_state() {
+    let mut sim = of(&[(1.0, 0.0), (1.0, 1.0)]);
+    assert!(sim.smooth_stabilizer_state((1.0, 0.0)).is_err());
+    sim = of(&[(0.25, 0.25), (-0.25, 0.25)]);
+    assert!(sim.smooth_stabilizer_state((1.0, 0.0)).is_err());
+    sim = of(&[(0.25, 0.25), (-0.25, 0.25)]);
+    assert!(sim.smooth_stabilizer_state((-0.25, -0.25)).is_ok());
+    assert!(sim.state == vec![(-1.0, 0.0), (0.0, -1.0)]);
+}
+
+fn do_unitary_circuit(data: &GateDataMap) {
+    let circuit = |text: &str| Circuit::from_text(data, text).unwrap();
+    let mut sim = VectorSimulator::new(3);
+    sim.do_unitary_circuit(data, &circuit("H 0 1\nS 0")).unwrap();
+    sim.smooth_stabilizer_state((0.5, 0.0)).unwrap();
+    let i = (0.0, 1.0);
+    let o = re(0.0);
+    let l = re(1.0);
+    assert!(sim.state == vec![l, i, l, i, o, o, o, o]);
+
+    sim.do_unitary_circuit(data, &circuit("CNOT 0 2 2 0 0 2")).unwrap();
+    assert!(sim.state == vec![l, o, l, o, i, o, i, o]);
+
+    assert!(sim.do_unitary_circuit(data, &circuit("H 3")).is_err());
+    assert!(sim.do_unitary_circuit(data, &circuit("CX rec[-1] 0")).is_err());
+    assert!(sim.do_unitary_circuit(data, &circuit("X_ERROR(0.1) 0")).is_err());
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    t.start("vector_sim.qubit_order");
+    qubit_order(&data);
+    t.start("vector_sim.h_squared");
+    h_squared(&data);
+    t.start("vector_sim.sqrt_x_squared");
+    sqrt_x_squared(&data);
+    t.start("vector_sim.state_channel_duality_cnot");
+    state_channel_duality_cnot(&data);
+    t.start("vector_sim.state_channel_duality_y");
+    state_channel_duality_y(&data);
+    t.start_at_width("vector_sim.apply_pauli", 64);
+    apply_pauli::<1>(&data);
+    t.start_at_width("vector_sim.apply_pauli", 128);
+    apply_pauli::<2>(&data);
+    t.start_at_width("vector_sim.apply_pauli", 256);
+    apply_pauli::<4>(&data);
+    t.start("vector_sim.approximate_equals");
+    approximate_equals();
+    t.start_at_width("vector_sim.project_empty", 64);
+    project_empty::<1>(&data);
+    t.start_at_width("vector_sim.project_empty", 128);
+    project_empty::<2>(&data);
+    t.start_at_width("vector_sim.project_empty", 256);
+    project_empty::<4>(&data);
+    t.start_at_width("vector_sim.project", 64);
+    project::<1>(&data);
+    t.start_at_width("vector_sim.project", 128);
+    project::<2>(&data);
+    t.start_at_width("vector_sim.project", 256);
+    project::<4>(&data);
+    t.start_at_width("vector_sim.from_stabilizers", 64);
+    from_stabilizers::<1>(&data);
+    t.start_at_width("vector_sim.from_stabilizers", 128);
+    from_stabilizers::<2>(&data);
+    t.start_at_width("vector_sim.from_stabilizers", 256);
+    from_stabilizers::<4>(&data);
+    t.start("vector_sim.smooth_stabilizer_state");
+    smooth_stabilizer_state();
+    t.start("vector_sim.do_unitary_circuit");
+    do_unitary_circuit(&data);
+}

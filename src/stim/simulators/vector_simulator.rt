@@ -1,0 +1,326 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/vector_simulator.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `vector_simulator.{h,cc}`: a state vector of `(real, imaginary)`, mostly a reference for tests.
+//!
+//! Gate matrices come from a `GateDataMap` passed in, where Stim has a global.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gate_type::{GateType, GATE_IS_UNITARY, GATE_TARGETS_PAIRS};
+use crate::gates::gates::GateDataMap;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::pauli_string_ref::PauliStringView;
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+fn mul(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+fn magnitude(a: (f32, f32)) -> f32 {
+    (a.0 * a.0 + a.1 * a.1).sqrt()
+}
+
+pub struct VectorSimulator {
+    pub state: Vec<(f32, f32)>,
+}
+
+impl VectorSimulator {
+    /// The all zeros state.
+    pub fn new(num_qubits: usize) -> VectorSimulator {
+        let mut state = Vec::new();
+        for k in 0..1usize << num_qubits {
+            state.push(if k == 0 { (1.0, 0.0) } else { (0.0, 0.0) });
+        }
+        VectorSimulator { state }
+    }
+
+    /// Applies a unitary matrix, given by its rows, to the given qubits.
+    pub fn apply(&mut self, matrix: &[&[(f32, f32)]], qubits: &[usize]) {
+        let n = 1usize << qubits.len();
+        assert!(matrix.len() == n);
+        let mut masks = Vec::new();
+        for k in 0..n {
+            let mut m = 0usize;
+            for q in 0..qubits.len() {
+                if (k >> q) & 1 != 0 {
+                    m |= 1usize << qubits[q];
+                }
+            }
+            masks.push(m);
+        }
+        let all = masks[n - 1];
+        assert!(all < self.state.len());
+        let mut input = Vec::new();
+        for base in 0..self.state.len() {
+            if base & all != 0 {
+                continue;
+            }
+            input.clear();
+            for &m in masks.iter() {
+                input.push(self.state[base | m]);
+            }
+            for row in 0..n {
+                let mut v = (0.0f32, 0.0f32);
+                for col in 0..n {
+                    let p = mul(matrix[row][col], input[col]);
+                    v = (v.0 + p.0, v.1 + p.1);
+                }
+                self.state[base | masks[row]] = v;
+            }
+        }
+    }
+
+    pub fn apply_gate(&mut self, data: &GateDataMap, gate: GateType, qubit: usize) {
+        self.apply(data.get(gate).unitary_data, &[qubit]);
+    }
+
+    pub fn apply_gate2(&mut self, data: &GateDataMap, gate: GateType, qubit1: usize, qubit2: usize) {
+        self.apply(data.get(gate).unitary_data, &[qubit1, qubit2]);
+    }
+
+    /// Applies the unitary operations of a circuit.
+    pub fn do_unitary_circuit(&mut self, data: &GateDataMap, circuit: &Circuit) -> Result<(), String> {
+        let mut result = Ok(());
+        circuit.for_each_operation(&mut |op| {
+            if result.is_err() {
+                return;
+            }
+            let gate = data.get(op.gate_type);
+            if gate.flags & GATE_IS_UNITARY == 0 {
+                result = Err(format!("Not a unitary gate: {}", gate.name));
+                return;
+            }
+            for t in op.targets.iter() {
+                if !t.is_qubit_target() || t.data >= 64 || (1u64 << t.data) >= self.state.len() as u64 {
+                    result = Err("Targets out of range.".to_string());
+                    return;
+                }
+            }
+            let step = if gate.flags & GATE_TARGETS_PAIRS != 0 { 2 } else { 1 };
+            let mut k = 0;
+            while k < op.targets.len() {
+                if step == 2 {
+                    self.apply(gate.unitary_data, &[op.targets[k].data as usize, op.targets[k + 1].data as usize]);
+                } else {
+                    self.apply(gate.unitary_data, &[op.targets[k].data as usize]);
+                }
+                k += step;
+            }
+        });
+        result
+    }
+
+    /// Makes every entry exactly 0, 1, -1, i or -i times `base_value`'s, or says that the state has another.
+    pub fn smooth_stabilizer_state(&mut self, base_value: (f32, f32)) -> Result<(), String> {
+        let ratio_values: [(f32, f32); 5] = [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+        let base2 = base_value.0 * base_value.0 + base_value.1 * base_value.1;
+        for k in 0..self.state.len() {
+            let q = mul(self.state[k], (base_value.0, -base_value.1));
+            let ratio = (q.0 / base2, q.1 / base2);
+            let mut solved = false;
+            for r in ratio_values {
+                let d = (ratio.0 - r.0, ratio.1 - r.1);
+                if d.0 * d.0 + d.1 * d.1 < 0.125 {
+                    self.state[k] = r;
+                    solved = true;
+                }
+            }
+            if !solved {
+                return Err("The state vector wasn't a stabilizer state.".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn approximate_equals(&self, other: &VectorSimulator, up_to_global_phase: bool) -> bool {
+        if self.state.len() != other.state.len() {
+            return false;
+        }
+        let mut dot = (0.0f32, 0.0f32);
+        let mut mag1 = 0.0f32;
+        let mut mag2 = 0.0f32;
+        for k in 0..self.state.len() {
+            let c = self.state[k];
+            let c2 = other.state[k];
+            let p = mul(c, (c2.0, -c2.1));
+            dot = (dot.0 + p.0, dot.1 + p.1);
+            mag1 += c.0 * c.0 + c.1 * c.1;
+            mag2 += c2.0 * c2.0 + c2.1 * c2.1;
+        }
+        assert!(1.0 - 1e-4 <= mag1 && mag1 <= 1.0 + 1e-4);
+        assert!(1.0 - 1e-4 <= mag2 && mag2 <= 1.0 + 1e-4);
+        let f = if up_to_global_phase { dot.0 * dot.0 + dot.1 * dot.1 } else { dot.0 };
+        1.0 - 1e-4 <= f && f <= 1.0 + 1e-4
+    }
+
+    /// Stim's `str`; the numbers are written as Rust writes them.
+    pub fn str(&self) -> String {
+        let mut out = String::from("VectorSimulator {\n");
+        for k in 0..self.state.len() {
+            out.push_str(&format!("    {k}: ({},{})\n", self.state[k].0, self.state[k].1));
+        }
+        out.push('}');
+        out
+    }
+
+    /// A simulator in the state that all the stabilizers fix.
+    pub fn from_stabilizers<const L: usize>(data: &GateDataMap, stabilizers: &[PauliString<L>]) -> VectorSimulator
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        VectorSimulator { state: VectorSimulator::state_vector_from_stabilizers(data, stabilizers, 1.0) }
+    }
+
+    /// Applies the gates of a Pauli string.
+    pub fn apply_pauli_string<const L: usize>(
+        &mut self,
+        data: &GateDataMap,
+        gate: PauliStringView<'_, L>,
+        qubit_offset: usize,
+    ) where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        if gate.sign {
+            for e in self.state.iter_mut() {
+                *e = (-e.0, -e.1);
+            }
+        }
+        for k in 0..gate.num_qubits {
+            let x = gate.x(k);
+            let z = gate.z(k);
+            let q = qubit_offset + k;
+            if x && z {
+                self.apply_gate(data, GateType::Y, q);
+            } else if x {
+                self.apply_gate(data, GateType::X, q);
+            } else if z {
+                self.apply_gate(data, GateType::Z, q);
+            }
+        }
+    }
+
+    /// Projects the state into the +1 eigenstate of the observable, and renormalizes. Returns the share of the
+    /// state that was already there.
+    pub fn project<const L: usize>(&mut self, data: &GateDataMap, observable: PauliStringView<'_, L>) -> f32
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        assert!(1usize << observable.num_qubits == self.state.len());
+        let mut mask = 0usize;
+        for k in 0..observable.num_qubits {
+            if observable.x(k) || observable.z(k) {
+                mask |= 1usize << k;
+            }
+        }
+
+        self.change_basis(data, observable);
+        let mut mag2 = 0.0f32;
+        for i in 0..self.state.len() {
+            let mut reject = observable.sign;
+            reject ^= (i & mask).count_ones() & 1 != 0;
+            if reject {
+                self.state[i] = (0.0, 0.0);
+            } else {
+                mag2 += self.state[i].0 * self.state[i].0 + self.state[i].1 * self.state[i].1;
+            }
+        }
+        assert!(mag2 > 1e-8);
+        let w = mag2.sqrt();
+        for e in self.state.iter_mut() {
+            *e = (e.0 / w, e.1 / w);
+        }
+        self.change_basis(data, observable);
+        mag2
+    }
+
+    fn change_basis<const L: usize>(&mut self, data: &GateDataMap, observable: PauliStringView<'_, L>)
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        for k in 0..observable.num_qubits {
+            if observable.x(k) {
+                if observable.z(k) {
+                    self.apply_gate(data, GateType::H_YZ, k);
+                } else {
+                    self.apply_gate(data, GateType::H, k);
+                }
+            }
+        }
+    }
+
+    /// Makes every entry exactly 0 or a multiple of 1, -1, i or -i, with squared norm `norm2`.
+    pub fn canonicalize_assuming_stabilizer_state(&mut self, norm2: f64) {
+        // Find a solid non-zero entry.
+        let mut nz = 0;
+        for k in 1..self.state.len() {
+            if magnitude(self.state[k]) > magnitude(self.state[nz]) * 2.0 {
+                nz = k;
+            }
+        }
+
+        let mut num_non_zero = 0usize;
+        let big = self.state[nz];
+        let big2 = big.0 * big.0 + big.1 * big.1;
+        for v in self.state.iter_mut() {
+            let q = mul(*v, (big.0, -big.1));
+            let q = (q.0 / big2, q.1 / big2);
+            if magnitude(q) < 0.1 {
+                *v = (0.0, 0.0);
+                continue;
+            }
+            num_non_zero += 1;
+            let near = |to: (f32, f32)| magnitude((q.0 - to.0, q.1 - to.1)) < 0.1;
+            *v = if near((1.0, 0.0)) {
+                (1.0, 0.0)
+            } else if near((0.0, 1.0)) {
+                (0.0, 1.0)
+            } else if near((-1.0, 0.0)) {
+                (-1.0, 0.0)
+            } else if near((0.0, -1.0)) {
+                (0.0, -1.0)
+            } else {
+                panic!("State vector extraction failed. This shouldn't occur.")
+            };
+        }
+
+        // Normalize the entries so the result has the norm asked for.
+        let scale = (norm2 / num_non_zero as f64).sqrt() as f32;
+        for v in self.state.iter_mut() {
+            *v = (v.0 * scale, v.1 * scale);
+        }
+    }
+
+    /// The state that all the stabilizers fix. Stim starts from a state seeded from outside; the result does
+    /// not depend on it, and the seed here is fixed.
+    pub fn state_vector_from_stabilizers<const L: usize>(
+        data: &GateDataMap,
+        stabilizers: &[PauliString<L>],
+        norm2: f32,
+    ) -> Vec<(f32, f32)>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let num_qubits = if stabilizers.is_empty() { 0 } else { stabilizers[0].num_qubits };
+        let mut sim = VectorSimulator::new(num_qubits);
+
+        // An initial state which overlaps with all possible stabilizers.
+        let mut rng = Mt19937_64::new(5489);
+        let mut uniform = move || (rng.next_u64() >> 40) as f32 / 8388608.0 - 1.0;
+        for s in sim.state.iter_mut() {
+            *s = (uniform(), uniform());
+        }
+
+        // Project out the non-overlapping parts.
+        for p in stabilizers {
+            sim.project(data, p.view());
+        }
+        if stabilizers.is_empty() {
+            let empty = PauliString::<L>::new(0);
+            sim.project(data, empty.view());
+        }
+
+        sim.canonicalize_assuming_stabilizer_state(norm2 as f64);
+        sim.state
+    }
+}

@@ -1,0 +1,622 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/measure_record_reader.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `measure_record_reader.test.cc`. Where Stim writes to a temporary file and rewinds it, the
+//! bytes are written to a buffer and read as an `Input`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::io::measure_record_batch_writer::MeasureRecordBatchWriter;
+use crate::io::measure_record_reader::{read_file_data_into_shot_table, read_uint64, Input, MeasureRecordReader};
+use crate::io::measure_record_writer::{write_table_data, MeasureRecordWriter};
+use crate::io::sparse_shot::SparseShot;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::util_bot::probability_util::biased_randomize_bits;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+const UNSPLIT: [SampleFormat; 5] = [
+    SampleFormat::Format01,
+    SampleFormat::FormatB8,
+    SampleFormat::FormatR8,
+    SampleFormat::FormatHits,
+    SampleFormat::FormatDets,
+];
+
+fn read_uint64_basic_usage() {
+    let mut input = Input::from_text("105\n");
+    let (value, next) = read_uint64(&mut input).unwrap();
+    assert!(value == Some(105));
+    assert!(next == Some(b'\n'));
+}
+
+fn read_uint64_value_too_big() {
+    let mut input = Input::from_text("18446744073709551616\n");
+    assert!(read_uint64(&mut input).is_err());
+}
+
+fn byte_of<const L: usize>(buf: &SimdBits<L>, k: usize) -> u8
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    (buf.u64_at(k / 8) >> ((k % 8) * 8)) as u8
+}
+
+fn assert_contents_load_correctly<const L: usize>(format: SampleFormat, contents: &[u8])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = Input::new(contents.to_vec());
+    let mut reader = MeasureRecordReader::make(format, 18, 0, 0);
+    let mut buf: SimdBits<L> = SimdBits::new(18);
+    reader.start_and_read_entire_record(&mut input, &mut buf.words).unwrap();
+    for k in 0..18 {
+        let want = (k >= 3 && k < 8) || k >= 12;
+        assert!(buf.get(k) == want);
+    }
+
+    input.rewind();
+    let mut sparse = SparseShot::new();
+    reader.start_and_read_entire_record_sparse(&mut input, &mut sparse).unwrap();
+    assert!(sparse.hits == vec![3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17]);
+}
+
+fn format_01<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_contents_load_correctly::<L>(SampleFormat::Format01, b"000111110000111111\n");
+}
+
+fn format_b8<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_contents_load_correctly::<L>(SampleFormat::FormatB8, &[0xF8, 0xF0, 0x03]);
+}
+
+fn format_hits<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_contents_load_correctly::<L>(SampleFormat::FormatHits, b"3,4,5,6,7,12,13,14,15,16,17\n");
+}
+
+fn format_r8<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert_contents_load_correctly::<L>(SampleFormat::FormatR8, &[3, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0]);
+}
+
+fn format_r8_long_gap<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = Input::new(vec![0xFF, 0xFF, 0x02, 0x20]);
+    let mut reader = MeasureRecordReader::make(SampleFormat::FormatR8, 8 * 64 + 32 + 1, 0, 0);
+    let mut sparse = SparseShot::new();
+    assert!(reader.start_and_read_entire_record_sparse(&mut input, &mut sparse).unwrap());
+    assert!(sparse.hits == vec![255 + 255 + 2]);
+    assert!(!reader.start_and_read_entire_record_sparse(&mut input, &mut sparse).unwrap());
+}
+
+const SRC: [u8; 13] = [0, 1, 2, 3, 4, 0xFF, 0xBF, 0xFE, 80, 0, 0, 1, 20];
+
+fn write_records(records: &[&[u8]], format: SampleFormat) -> Input {
+    let mut w = MeasureRecordWriter::make(format).unwrap();
+    for r in records.iter() {
+        w.write_bytes(r);
+        w.write_end();
+    }
+    Input::new(w.out)
+}
+
+fn write_read<const L: usize>(format: SampleFormat, num_bits: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let records: [&[u8]; 1] = [&SRC];
+    let mut input = write_records(&records, format);
+    let mut reader = MeasureRecordReader::make(format, num_bits, 0, 0);
+    let mut buf: SimdBits<L> = SimdBits::new(num_bits);
+    assert!(reader.start_and_read_entire_record(&mut input, &mut buf.words).unwrap());
+    assert!(reader.bits_per_record() == num_bits);
+    for k in 0..SRC.len() {
+        assert!(byte_of(&buf, k) == SRC[k]);
+    }
+}
+
+fn multiple_records<const L: usize>(format: SampleFormat, num_bits: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let record1: [u8; 5] = [0x12, 0xAB, 0x00, 0xFF, 0x75];
+    let record2: [u8; 5] = [0x80, 0xFF, 0x01, 0x56, 0x57];
+    let record3: [u8; 5] = [0x2F, 0x08, 0xF0, 0x1C, 0x60];
+    let records: [&[u8]; 3] = [&record1, &record2, &record3];
+    let mut input = write_records(&records, format);
+    let mut reader = MeasureRecordReader::make(format, num_bits, 0, 0);
+    let mut buf: SimdBits<L> = SimdBits::new(40);
+    for r in 0..3 {
+        assert!(reader.start_and_read_entire_record(&mut input, &mut buf.words).unwrap());
+        for k in 0..5 {
+            assert!(byte_of(&buf, k) == records[r][k]);
+        }
+    }
+    assert!(!reader.start_and_read_entire_record(&mut input, &mut buf.words).unwrap());
+}
+
+fn format_01_multiple_records<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = Input::from_text("111011001\n010000000\n101100011\n");
+    let mut reader = MeasureRecordReader::make(SampleFormat::Format01, 9, 0, 0);
+    let mut buf: SimdBits<L> = SimdBits::new(9);
+    for _k in 0..3 {
+        assert!(reader.start_and_read_entire_record(&mut input, &mut buf.words).unwrap());
+    }
+    assert!(!reader.start_and_read_entire_record(&mut input, &mut buf.words).unwrap());
+}
+
+fn dets_multiple_short_records<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = Input::from_text("shot M0\nshot M1\nshot M0\nshot\n");
+    let mut reader = MeasureRecordReader::make(SampleFormat::FormatDets, 2, 0, 0);
+    let mut buf: SimdBits<L> = SimdBits::new(2);
+    let want: [(bool, bool); 4] = [(true, false), (false, true), (true, false), (false, false)];
+    for r in 0..4 {
+        assert!(reader.start_and_read_entire_record(&mut input, &mut buf.words).unwrap());
+        assert!((buf.get(0), buf.get(1)) == want[r]);
+    }
+    assert!(!reader.start_and_read_entire_record(&mut input, &mut buf.words).unwrap());
+}
+
+fn dets_huge_observables() {
+    let mut input = Input::from_text("shot L1000\nshot D2 L999\n");
+    let mut reader = MeasureRecordReader::make(SampleFormat::FormatDets, 0, 10, 1500);
+    let mut expected: SimdBits<1> = SimdBits::new(1500);
+    let mut s = SparseShot::new();
+    assert!(reader.start_and_read_entire_record_sparse(&mut input, &mut s).unwrap());
+    assert!(s.hits == Vec::<u64>::new());
+    expected.set(1000, true);
+    assert!(s.obs_mask.equals(&expected.words));
+
+    s.clear();
+    assert!(reader.start_and_read_entire_record_sparse(&mut input, &mut s).unwrap());
+    assert!(s.hits == vec![2]);
+    expected.clear();
+    expected.set(999, true);
+    assert!(s.obs_mask.equals(&expected.words));
+}
+
+fn dets_multiple_result_types<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = Input::from_text("shot D0 D3 D5 L1 L2\n");
+    let mut reader = MeasureRecordReader::make(SampleFormat::FormatDets, 0, 7, 4);
+    let mut buf: SimdBits<L> = SimdBits::new(11);
+    assert!(reader.start_and_read_entire_record(&mut input, &mut buf.words).unwrap());
+    for k in 0..11 {
+        assert!(buf.get(k) == (k == 0 || k == 3 || k == 5 || k == 8 || k == 9));
+    }
+    input.rewind();
+    let mut sparse = SparseShot::new();
+    reader.start_and_read_entire_record_sparse(&mut input, &mut sparse).unwrap();
+    assert!(sparse.hits == vec![0, 3, 5]);
+    assert!(sparse.obs_mask.u64_at(0) == 6);
+}
+
+fn refuses_dense<const L: usize>(format: SampleFormat, text: &str, num_bits: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = Input::from_text(text);
+    let mut reader = MeasureRecordReader::make(format, num_bits, 0, 0);
+    let mut buf: SimdBits<L> = SimdBits::new(num_bits);
+    assert!(reader.start_and_read_entire_record(&mut input, &mut buf.words).is_err());
+}
+
+fn refuses_sparse(format: SampleFormat, text: &str, num_bits: usize) {
+    let mut input = Input::from_text(text);
+    let mut reader = MeasureRecordReader::make(format, num_bits, 0, 0);
+    let mut sparse = SparseShot::new();
+    assert!(reader.start_and_read_entire_record_sparse(&mut input, &mut sparse).is_err());
+}
+
+fn hits_repeated_dense<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = Input::from_text("1,1\n");
+    let mut reader = MeasureRecordReader::make(SampleFormat::FormatHits, 3, 0, 0);
+    let mut buf: SimdBits<L> = SimdBits::new(3);
+    assert!(reader.start_and_read_entire_record(&mut input, &mut buf.words).unwrap());
+    assert!(!buf.get(0) && !buf.get(1) && !buf.get(2));
+}
+
+fn hits_repeated_sparse() {
+    let mut input = Input::from_text("1,1\n");
+    let mut reader = MeasureRecordReader::make(SampleFormat::FormatHits, 3, 0, 0);
+    let mut sparse = SparseShot::new();
+    assert!(reader.start_and_read_entire_record_sparse(&mut input, &mut sparse).unwrap());
+    assert!(sparse.hits == vec![1, 1]);
+}
+
+fn read_records_into_round_trip<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let n_shots = 100;
+    let n_results = 512 - 8;
+    let mut rng = independent_test_rng();
+    let shot_maj_data: SimdBitTable<L> = SimdBitTable::random(n_shots, n_results, &mut rng);
+    let shot_min_data = shot_maj_data.transposed();
+    for format in UNSPLIT.iter().copied() {
+        let mut w = MeasureRecordWriter::make(format).unwrap();
+        for k in 0..n_shots {
+            for j in 0..n_results / 8 {
+                w.write_byte((bits::get_u64(shot_maj_data.row(k), j / 8) >> ((j % 8) * 8)) as u8);
+            }
+            w.write_end();
+        }
+        let mut input = Input::new(w.out);
+        let mut reader = MeasureRecordReader::make(format, n_results, 0, 0);
+        let mut read_min: SimdBitTable<L> = SimdBitTable::new(n_results, n_shots);
+        let n = reader.read_records_into(&mut input, &mut read_min, false, usize::MAX).unwrap();
+        assert!(n == n_shots);
+        assert!(read_min.equals(&shot_min_data));
+
+        input.rewind();
+        let mut reader = MeasureRecordReader::make(format, n_results, 0, 0);
+        let mut read_maj: SimdBitTable<L> = SimdBitTable::new(n_shots, n_results);
+        let n = reader.read_records_into(&mut input, &mut read_maj, true, usize::MAX).unwrap();
+        assert!(n == n_shots);
+        assert!(read_maj.equals(&shot_maj_data));
+    }
+}
+
+/// Reads shot by shot column and returns the first `rows` bits of each of the `shots` columns read.
+fn read_columns<const L: usize>(format: SampleFormat, data: &[u8], d: usize, o: usize, m: usize, rows: usize, shots: usize) -> Vec<String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = Input::new(data.to_vec());
+    let mut reader = MeasureRecordReader::make(format, m, d, o);
+    let mut read: SimdBitTable<L> = SimdBitTable::new(rows, shots);
+    let n = reader.read_records_into(&mut input, &mut read, false, usize::MAX).unwrap();
+    let mut out = Vec::new();
+    for s in 0..n {
+        let mut line = String::new();
+        for k in 0..rows {
+            line.push(if read.get(k, s) { '1' } else { '0' });
+        }
+        out.push(line);
+    }
+    out
+}
+
+fn across_result_type<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let got = read_columns::<L>(SampleFormat::FormatDets, b"shot D1 L1", 3, 3, 0, 6, 1);
+    assert!(got.len() == 1 && got[0] == "010010");
+}
+
+fn r8_detection_event_data<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let got = read_columns::<L>(SampleFormat::FormatR8, &[6, 1, 4], 3, 3, 0, 6, 2);
+    assert!(got.len() == 2 && got[0] == "000000" && got[1] == "010000");
+}
+
+fn b8_detection_event_data<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = Input::new(vec![0, 1, 2, 3]);
+    let mut reader = MeasureRecordReader::make(SampleFormat::FormatB8, 0, 27, 0);
+    let mut read: SimdBitTable<L> = SimdBitTable::new(27, 1);
+    assert!(reader.read_records_into(&mut input, &mut read, false, usize::MAX).unwrap() == 1);
+    let t = read.transposed();
+    assert!(bits::get_u64(t.row(0), 0) & 0xFFFFFFFF == 0x03020100);
+}
+
+fn entire_record<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let n = 512 - 8;
+    let no = 5;
+    let nd = n - no;
+
+    let mut test_data: SimdBits<L> = SimdBits::new(n);
+    let mut words = vec![0u64; test_data.num_u64_padded()];
+    biased_randomize_bits(0.1, &mut words, &mut rng);
+    for k in 0..words.len() {
+        test_data.set_u64(k, words[k]);
+    }
+    let mut sparse_test_data = SparseShot::new();
+    sparse_test_data.obs_mask = SimdBits::new(no);
+    for k in 0..nd {
+        if test_data.get(k) {
+            sparse_test_data.hits.push(k as u64);
+        }
+    }
+    for k in 0..no {
+        if test_data.get(k + nd) {
+            sparse_test_data.obs_mask.set(k, true);
+        }
+    }
+
+    for format in UNSPLIT.iter().copied() {
+        let mut w = MeasureRecordWriter::make(format).unwrap();
+        w.begin_result_type(b'D');
+        for k in 0..nd {
+            w.write_bit(test_data.get(k));
+        }
+        w.begin_result_type(b'L');
+        for k in 0..no {
+            w.write_bit(test_data.get(k + nd));
+        }
+        w.write_end();
+
+        let mut input = Input::new(w.out);
+        let mut reader = MeasureRecordReader::make(format, 0, nd, no);
+        let mut sparse_out = SparseShot::new();
+        assert!(reader.start_and_read_entire_record_sparse(&mut input, &mut sparse_out).unwrap());
+        assert!(sparse_out.equals(&sparse_test_data));
+        assert!(!reader.start_and_read_entire_record_sparse(&mut input, &mut sparse_out).unwrap());
+
+        input.rewind();
+        let mut dense_out: SimdBits<L> = SimdBits::new(n);
+        assert!(reader.start_and_read_entire_record(&mut input, &mut dense_out.words).unwrap());
+        for k in 0..n {
+            assert!(dense_out.get(k) == test_data.get(k));
+        }
+        assert!(!reader.start_and_read_entire_record(&mut input, &mut dense_out.words).unwrap());
+    }
+}
+
+fn entire_record_all_zero<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let test_data: SimdBits<L> = SimdBits::new(256);
+    let sparse_test_data = SparseShot::new();
+    for format in UNSPLIT.iter().copied() {
+        let zeros: [u8; 32] = [0; 32];
+        let records: [&[u8]; 1] = [&zeros];
+        let mut input = write_records(&records, format);
+        let mut reader = MeasureRecordReader::make(format, 256, 0, 0);
+        let mut sparse_out = SparseShot::new();
+        assert!(reader.start_and_read_entire_record_sparse(&mut input, &mut sparse_out).unwrap());
+        assert!(sparse_out.equals(&sparse_test_data));
+        assert!(!reader.start_and_read_entire_record_sparse(&mut input, &mut sparse_out).unwrap());
+
+        input.rewind();
+        let mut dense_out: SimdBits<L> = SimdBits::new(256);
+        assert!(reader.start_and_read_entire_record(&mut input, &mut dense_out.words).unwrap());
+        assert!(dense_out.equals(&test_data.words));
+        assert!(!reader.start_and_read_entire_record(&mut input, &mut dense_out.words).unwrap());
+    }
+}
+
+fn entire_record_ptb64_dense<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let saved1: SimdBits<L> = SimdBits::random(64 * 71, &mut rng);
+    let saved2: SimdBits<L> = SimdBits::random(64 * 71, &mut rng);
+    let mut data: Vec<u8> = Vec::new();
+    for k in 0..64 * 71 / 8 {
+        data.push(byte_of(&saved1, k));
+    }
+    for k in 0..64 * 71 / 8 {
+        data.push(byte_of(&saved2, k));
+    }
+    let mut input = Input::new(data);
+    let mut loaded: SimdBits<L> = SimdBits::new(71);
+    let mut reader = MeasureRecordReader::make(SampleFormat::FormatPtb64, 71, 0, 0);
+    for shot in 0..128 {
+        assert!(reader.start_and_read_entire_record(&mut input, &mut loaded.words).unwrap());
+        for m in 0..71 {
+            let want = if shot < 64 { saved1.get(m * 64 + shot) } else { saved2.get(m * 64 + shot - 64) };
+            assert!(loaded.get(m) == want);
+        }
+    }
+    assert!(!reader.start_and_read_entire_record(&mut input, &mut loaded.words).unwrap());
+}
+
+fn entire_record_ptb64_sparse<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut ground_truth: SimdBitTable<L> = SimdBitTable::new(71, 64 * 5);
+    let mut writer = MeasureRecordBatchWriter::new(64 * 5, SampleFormat::FormatPtb64).unwrap();
+    for k in 0..71 {
+        bits::randomize(ground_truth.row_mut(k), 64 * 5, &mut rng);
+        writer.batch_write_bit(ground_truth.row(k));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    writer.write_end(&mut out);
+
+    let mut input = Input::new(out);
+    let mut reader = MeasureRecordReader::make(SampleFormat::FormatPtb64, 71, 0, 0);
+    for shot in 0..64 * 5 {
+        let mut loaded = SparseShot::new();
+        assert!(reader.start_and_read_entire_record_sparse(&mut input, &mut loaded).unwrap());
+        let mut expected: Vec<u64> = Vec::new();
+        for m in 0..71 {
+            if ground_truth.get(m, shot) {
+                expected.push(m as u64);
+            }
+        }
+        assert!(loaded.hits == expected);
+    }
+    let mut discard = SparseShot::new();
+    assert!(!reader.start_and_read_entire_record_sparse(&mut input, &mut discard).unwrap());
+}
+
+fn read_file_data_into_shot_table_vs_write_table<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let all: [SampleFormat; 6] = [
+        SampleFormat::Format01,
+        SampleFormat::FormatB8,
+        SampleFormat::FormatR8,
+        SampleFormat::FormatPtb64,
+        SampleFormat::FormatHits,
+        SampleFormat::FormatDets,
+    ];
+    for format in all.iter().copied() {
+        let num_shots = if format == SampleFormat::FormatPtb64 { 512 + 64 } else { 500 };
+        let bits_per_shot = 1000;
+        let mut expected: SimdBitTable<L> = SimdBitTable::new(num_shots, bits_per_shot);
+        for shot in 0..num_shots {
+            bits::randomize(expected.row_mut(shot), bits_per_shot, &mut rng);
+        }
+        let expected_transposed = expected.transposed();
+
+        let mut out: Vec<u8> = Vec::new();
+        write_table_data(&mut out, num_shots, bits_per_shot, &SimdBits::new(0), &expected_transposed, format, b'M', b'M', 0)
+            .unwrap();
+
+        let mut input = Input::new(out);
+        let mut output: SimdBitTable<L> = SimdBitTable::new(num_shots, bits_per_shot);
+        read_file_data_into_shot_table(&mut input, num_shots, bits_per_shot, format, b'M', &mut output, true).unwrap();
+        assert!(input.getc().is_none());
+        assert!(output.equals(&expected));
+
+        input.rewind();
+        let mut transposed: SimdBitTable<L> = SimdBitTable::new(bits_per_shot, num_shots);
+        read_file_data_into_shot_table(&mut input, num_shots, bits_per_shot, format, b'M', &mut transposed, false).unwrap();
+        assert!(input.getc().is_none());
+        assert!(transposed.equals(&expected_transposed));
+    }
+}
+
+fn windows_newlines_01<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let got = read_columns::<L>(SampleFormat::Format01, b"01\r\n01\r\n", 0, 0, 2, 2, 2);
+    assert!(got.len() == 2 && got[0] == "01" && got[1] == "01");
+}
+
+fn windows_newlines_hits<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let got = read_columns::<L>(SampleFormat::FormatHits, b"3\r\n1\r\n", 0, 0, 4, 4, 2);
+    assert!(got.len() == 2 && got[0] == "0001" && got[1] == "0100");
+}
+
+fn windows_newlines_dets<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let got = read_columns::<L>(SampleFormat::FormatDets, b"shot M3\r\n\r\n\n   shot M1\r\n\n", 0, 0, 4, 4, 2);
+    assert!(got.len() == 2 && got[0] == "0001" && got[1] == "0100");
+}
+
+fn at_width<const L: usize>(t: &mut Runner)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let w = 64 * L;
+    t.start_at_width("MeasureRecordReader.Format01", w);
+    format_01::<L>();
+    t.start_at_width("MeasureRecordReader.FormatB8", w);
+    format_b8::<L>();
+    t.start_at_width("MeasureRecordReader.FormatHits", w);
+    format_hits::<L>();
+    t.start_at_width("MeasureRecordReader.FormatR8", w);
+    format_r8::<L>();
+    t.start_at_width("MeasureRecordReader.FormatR8_LongGap", w);
+    format_r8_long_gap::<L>();
+    t.start_at_width("MeasureRecordReader.Format01_WriteRead", w);
+    write_read::<L>(SampleFormat::Format01, 8 * 13);
+    t.start_at_width("MeasureRecordReader.FormatB8_WriteRead", w);
+    write_read::<L>(SampleFormat::FormatB8, 8 * 13);
+    t.start_at_width("MeasureRecordReader.FormatR8_WriteRead", w);
+    write_read::<L>(SampleFormat::FormatR8, 8 * 13);
+    t.start_at_width("MeasureRecordReader.FormatHits_WriteRead", w);
+    write_read::<L>(SampleFormat::FormatHits, 8 * 13 - 1);
+    t.start_at_width("MeasureRecordReader.FormatDets_WriteRead", w);
+    write_read::<L>(SampleFormat::FormatDets, 8 * 13 - 1);
+    t.start_at_width("MeasureRecordReader.Format01_WriteRead_MultipleRecords", w);
+    multiple_records::<L>(SampleFormat::Format01, 40);
+    t.start_at_width("MeasureRecordReader.FormatHits_WriteRead_MultipleRecords", w);
+    multiple_records::<L>(SampleFormat::FormatHits, 39);
+    t.start_at_width("MeasureRecordReader.FormatDets_WriteRead_MultipleRecords", w);
+    multiple_records::<L>(SampleFormat::FormatDets, 39);
+    t.start_at_width("MeasureRecordReader.Format01_MultipleRecords", w);
+    format_01_multiple_records::<L>();
+    t.start_at_width("MeasureRecordReader.FormatDets_MultipleShortRecords", w);
+    dets_multiple_short_records::<L>();
+    t.start_at_width("MeasureRecordReader.FormatDets_HugeObservables", w);
+    dets_huge_observables();
+    t.start_at_width("MeasureRecordReader.FormatDets_MultipleResultTypes_D0L0", w);
+    dets_multiple_result_types::<L>();
+    t.start_at_width("MeasureRecordReader.Format01_InvalidInput", w);
+    refuses_dense::<L>(SampleFormat::Format01, "012\n", 3);
+    t.start_at_width("MeasureRecordReader.FormatHits_InvalidInput", w);
+    refuses_dense::<L>(SampleFormat::FormatHits, "100,1\n", 3);
+    t.start_at_width("MeasureRecordReader.FormatHits_InvalidInput_sparse", w);
+    refuses_sparse(SampleFormat::FormatHits, "100,1\n", 3);
+    t.start_at_width("MeasureRecordReader.FormatHits_Repeated_Dense", w);
+    hits_repeated_dense::<L>();
+    t.start_at_width("MeasureRecordReader.FormatHits_Repeated_Sparse", w);
+    hits_repeated_sparse();
+    t.start_at_width("MeasureRecordReader.FormatDets_InvalidInput_Sparse", w);
+    refuses_sparse(SampleFormat::FormatDets, "D2\n", 3);
+    t.start_at_width("MeasureRecordReader.FormatDets_InvalidInput_Dense", w);
+    refuses_dense::<L>(SampleFormat::FormatDets, "D2\n", 3);
+    t.start_at_width("MeasureRecordReader.read_records_into_RoundTrip", w);
+    read_records_into_round_trip::<L>();
+    t.start_at_width("MeasureRecordReader.read_bits_into_bytes_entire_record_across_result_type", w);
+    across_result_type::<L>();
+    t.start_at_width("MeasureRecordReader.read_r8_detection_event_data", w);
+    r8_detection_event_data::<L>();
+    t.start_at_width("MeasureRecordReader.read_b8_detection_event_data_full_run_together", w);
+    b8_detection_event_data::<L>();
+    t.start_at_width("MeasureRecordReader.start_and_read_entire_record", w);
+    entire_record::<L>();
+    t.start_at_width("MeasureRecordReader.start_and_read_entire_record_all_zero", w);
+    entire_record_all_zero::<L>();
+    t.start_at_width("MeasureRecordReader.start_and_read_entire_record_ptb64_dense", w);
+    entire_record_ptb64_dense::<L>();
+    t.start_at_width("MeasureRecordReader.start_and_read_entire_record_ptb64_sparse", w);
+    entire_record_ptb64_sparse::<L>();
+    t.start_at_width("MeasureRecordReader.read_file_data_into_shot_table_vs_write_table", w);
+    read_file_data_into_shot_table_vs_write_table::<L>();
+    t.start_at_width("MeasureRecordReader.read_windows_newlines_01", w);
+    windows_newlines_01::<L>();
+    t.start_at_width("MeasureRecordReader.read_windows_newlines_hits", w);
+    windows_newlines_hits::<L>();
+    t.start_at_width("MeasureRecordReader.read_windows_newlines_dets", w);
+    windows_newlines_dets::<L>();
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("read_unsigned_int.BasicUsage");
+    read_uint64_basic_usage();
+    t.start("read_unsigned_int.ValueTooBig");
+    read_uint64_value_too_big();
+    at_width::<1>(t);
+    at_width::<2>(t);
+    at_width::<4>(t);
+}

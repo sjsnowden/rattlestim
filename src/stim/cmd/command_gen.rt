@@ -1,0 +1,105 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_gen.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `command_gen.cc`. `--help` is not ported.
+
+use crate::circuit::circuit_instruction::format_g6;
+use crate::cmd::command_io::Sink;
+use crate::gates::gates::GateDataMap;
+use crate::r#gen::circuit_gen_params::{CircuitGenParameters, GeneratedCircuit};
+use crate::r#gen::gen_color_code::generate_color_code_circuit;
+use crate::r#gen::gen_rep_code::generate_rep_code_circuit;
+use crate::r#gen::gen_surface_code::generate_surface_code_circuit;
+use crate::util_bot::arg_parse::{
+    check_for_unknown_arguments, find_argument, find_enum_argument, find_float_argument, find_int64_argument,
+    find_path_argument, require_find_argument,
+};
+
+pub fn generate_circuit(
+    data: &GateDataMap,
+    code: &str,
+    params: &CircuitGenParameters,
+) -> Result<GeneratedCircuit, String> {
+    match code {
+        "color_code" => generate_color_code_circuit(data, params),
+        "repetition_code" => generate_rep_code_circuit(data, params),
+        "surface_code" => generate_surface_code_circuit(data, params),
+        _ => Err(format!("Unrecognized value '{code}' for enum flag '--code'.")),
+    }
+}
+
+/// A number as C++'s default stream writes it, the sign of a negative zero kept.
+fn stream_number(x: f64) -> String {
+    if x == 0.0 && x.is_sign_negative() {
+        return "-0".to_string();
+    }
+    format_g6(x)
+}
+
+pub fn command_gen<F: FnMut(&[u8])>(data: &GateDataMap, args: &[String], write: &mut F) -> Result<(), String> {
+    check_for_unknown_arguments(
+        &[
+            "--after_clifford_depolarization",
+            "--after_reset_flip_probability",
+            "--code",
+            "--task",
+            "--before_measure_flip_probability",
+            "--before_round_data_depolarization",
+            "--distance",
+            "--out",
+            "--in",
+            "--rounds",
+        ],
+        &["--gen"],
+        "gen",
+        args,
+    )?;
+    let code_flag_name = if find_argument("--gen", args).is_some() { "--gen" } else { "--code" };
+    let code = find_enum_argument(code_flag_name, None, &["color_code", "repetition_code", "surface_code"], args)?;
+    // C++ evaluates the constructor's arguments from the last to the first, and so are they refused.
+    let task = require_find_argument("--task", args)?;
+    let distance = find_int64_argument("--distance", -1, 2, 2047, args)? as u32;
+    let rounds = find_int64_argument("--rounds", -1, 1, i64::MAX, args)? as u64;
+    let mut params = CircuitGenParameters::new(rounds, distance, task);
+    params.before_round_data_depolarization =
+        find_float_argument("--before_round_data_depolarization", 0.0, 0.0, 1.0, args)? as f64;
+    params.before_measure_flip_probability =
+        find_float_argument("--before_measure_flip_probability", 0.0, 0.0, 1.0, args)? as f64;
+    params.after_reset_flip_probability =
+        find_float_argument("--after_reset_flip_probability", 0.0, 0.0, 1.0, args)? as f64;
+    params.after_clifford_depolarization =
+        find_float_argument("--after_clifford_depolarization", 0.0, 0.0, 1.0, args)? as f64;
+    let mut out = Sink::new(find_path_argument("--out", args)?)?;
+
+    let mut text = String::new();
+    text.push_str(&format!("# Generated {code} circuit.\n"));
+    text.push_str(&format!("# task: {}\n", params.task));
+    text.push_str(&format!("# rounds: {}\n", params.rounds));
+    text.push_str(&format!("# distance: {}\n", params.distance));
+    text.push_str(&format!(
+        "# before_round_data_depolarization: {}\n",
+        stream_number(params.before_round_data_depolarization)
+    ));
+    text.push_str(&format!(
+        "# before_measure_flip_probability: {}\n",
+        stream_number(params.before_measure_flip_probability)
+    ));
+    text.push_str(&format!("# after_reset_flip_probability: {}\n", stream_number(params.after_reset_flip_probability)));
+    text.push_str(&format!(
+        "# after_clifford_depolarization: {}\n",
+        stream_number(params.after_clifford_depolarization)
+    ));
+    text.push_str("# layout:\n");
+    // As in Stim, the header is written before the circuit is generated, so a refused task leaves it behind.
+    let generated = match generate_circuit(data, code, &params) {
+        Ok(g) => g,
+        Err(e) => {
+            out.done(text.as_bytes(), write)?;
+            return Err(e);
+        }
+    };
+    text.push_str(&generated.layout_str());
+    text.push_str(&generated.hint_str);
+    text.push_str(&generated.circuit.str(data));
+    text.push('\n');
+    out.done(text.as_bytes(), write)
+}

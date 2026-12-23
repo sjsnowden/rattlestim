@@ -1,0 +1,461 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/circuit/circuit_instruction.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `circuit_instruction.{h,cc}`. An instruction's arguments, targets and tag are slices
+//! here, where Stim has spans into the circuit's monotonic buffers.
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_target::targets_str;
+use crate::circuit::gate_target::*;
+use crate::gates::gate_type::*;
+use crate::gates::gates::{GateDataMap, ARG_COUNT_SYGIL_ANY, ARG_COUNT_SYGIL_ZERO_OR_ONE};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CircuitStats {
+    pub num_detectors: u64,
+    pub num_observables: u64,
+    pub num_measurements: u64,
+    pub num_qubits: u32,
+    pub num_ticks: u64,
+    pub max_lookback: u32,
+    pub num_sweep_bits: u32,
+}
+
+impl CircuitStats {
+    pub fn repeated(&self, repetitions: u64) -> CircuitStats {
+        CircuitStats {
+            num_detectors: self.num_detectors.saturating_mul(repetitions),
+            num_observables: self.num_observables,
+            num_measurements: self.num_measurements.saturating_mul(repetitions),
+            num_qubits: self.num_qubits,
+            num_ticks: self.num_ticks.saturating_mul(repetitions),
+            max_lookback: self.max_lookback,
+            num_sweep_bits: self.num_sweep_bits,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CircuitInstruction<'a> {
+    pub gate_type: GateType,
+    pub args: &'a [f64],
+    pub targets: &'a [GateTarget],
+    pub tag: &'a str,
+}
+
+fn args_str(args: &[f64]) -> String {
+    args.iter().map(|a| format!("{a}")).collect::<Vec<String>>().join(", ")
+}
+
+impl<'a> CircuitInstruction<'a> {
+    pub fn new(gate_type: GateType, args: &'a [f64], targets: &'a [GateTarget], tag: &'a str) -> CircuitInstruction<'a> {
+        CircuitInstruction { gate_type, args, targets, tag }
+    }
+
+    /// Equal but for arguments that differ by at most `atol`.
+    pub fn approx_equals(&self, other: &CircuitInstruction<'_>, atol: f64) -> bool {
+        if self.gate_type != other.gate_type
+            || self.targets != other.targets
+            || self.args.len() != other.args.len()
+            || self.tag != other.tag
+        {
+            return false;
+        }
+        for k in 0..self.args.len() {
+            if (self.args[k] - other.args[k]).abs() > atol {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn repeat_block_rep_count(&self) -> u64 {
+        assert!(self.targets.len() == 3);
+        self.targets[1].data as u64 | ((self.targets[2].data as u64) << 32)
+    }
+
+    pub fn repeat_block_body<'h>(&self, host: &'h Circuit) -> &'h Circuit {
+        assert!(self.targets.len() == 3);
+        &host.blocks[self.targets[0].data as usize]
+    }
+
+    pub fn count_measurement_results(&self, data: &GateDataMap) -> u64 {
+        let flags = data.get(self.gate_type).flags;
+        if flags & GATE_PRODUCES_RESULTS == 0 {
+            return 0;
+        }
+        let mut n = self.targets.len() as u64;
+        if flags & GATE_TARGETS_PAIRS != 0 {
+            return n >> 1;
+        } else if flags & GATE_TARGETS_COMBINERS != 0 {
+            for e in self.targets.iter() {
+                if e.is_combiner() {
+                    n -= 2;
+                }
+            }
+        }
+        n
+    }
+
+    pub fn add_stats_to(&self, data: &GateDataMap, out: &mut CircuitStats, host: Option<&Circuit>) {
+        if self.gate_type == GateType::REPEAT {
+            let host = host.expect("gate_type == REPEAT && host == nullptr");
+            // Recurse into blocks.
+            let sub = self.repeat_block_body(host).compute_stats(data);
+            let reps = self.repeat_block_rep_count();
+            out.num_observables = out.num_observables.max(sub.num_observables);
+            out.num_qubits = out.num_qubits.max(sub.num_qubits);
+            out.max_lookback = out.max_lookback.max(sub.max_lookback);
+            out.num_sweep_bits = out.num_sweep_bits.max(sub.num_sweep_bits);
+            out.num_detectors = out.num_detectors.saturating_add(sub.num_detectors.saturating_mul(reps));
+            out.num_measurements = out.num_measurements.saturating_add(sub.num_measurements.saturating_mul(reps));
+            out.num_ticks = out.num_ticks.saturating_add(sub.num_ticks.saturating_mul(reps));
+            return;
+        }
+        for t in self.targets.iter() {
+            let v = t.data & TARGET_VALUE_MASK;
+            // Qubit counting.
+            if self.gate_type != GateType::MPAD && (t.data & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT) == 0) {
+                out.num_qubits = out.num_qubits.max(v + 1);
+            }
+            // Lookback counting.
+            if t.data & TARGET_RECORD_BIT != 0 {
+                out.max_lookback = out.max_lookback.max(v);
+            }
+            // Sweep bit counting.
+            if t.data & TARGET_SWEEP_BIT != 0 {
+                out.num_sweep_bits = out.num_sweep_bits.max(v + 1);
+            }
+        }
+        // Measurement counting.
+        out.num_measurements = out.num_measurements.saturating_add(self.count_measurement_results(data));
+        match self.gate_type {
+            GateType::DETECTOR => out.num_detectors = out.num_detectors.saturating_add(1),
+            GateType::OBSERVABLE_INCLUDE => {
+                out.num_observables = out.num_observables.max(self.args[0] as u64 + 1);
+            }
+            GateType::TICK => out.num_ticks += 1,
+            _ => {}
+        }
+    }
+
+    pub fn compute_stats(&self, data: &GateDataMap) -> CircuitStats {
+        let mut out = CircuitStats::default();
+        self.add_stats_to(data, &mut out, None);
+        out
+    }
+
+    /// `Err` where Stim throws `std::invalid_argument`.
+    pub fn validate(&self, data: &GateDataMap) -> Result<(), String> {
+        let gate = data.get(self.gate_type);
+        let name = gate.name;
+        let args = self.args;
+        let targets = self.targets;
+        if gate.flags == NO_GATE_FLAG {
+            return Err("Unrecognized gate_type. Associated flag is NO_GATE_FLAG.".to_string());
+        }
+
+        if gate.flags & GATE_TARGETS_PAIRS != 0 {
+            if gate.flags & GATE_TARGETS_PAULI_STRING != 0 {
+                let mut term_count = targets.len() as i64;
+                for t in targets.iter() {
+                    if t.is_combiner() {
+                        term_count -= 2;
+                    }
+                }
+                if term_count & 1 != 0 {
+                    return Err(format!("The gate {name} requires an even number of products to target."));
+                }
+            } else {
+                if targets.len() & 1 != 0 {
+                    return Err(format!("Two qubit gate {name} requires an even number of targets."));
+                }
+                let mut k = 0;
+                while k < targets.len() {
+                    if targets[k] == targets[k + 1] {
+                        return Err(format!(
+                            "The two qubit gate {name} was applied to a target pair with the same target ({}) twice. Gates can't interact targets with themselves.",
+                            targets[k].target_str()
+                        ));
+                    }
+                    k += 2;
+                }
+            }
+        }
+
+        if gate.arg_count == ARG_COUNT_SYGIL_ZERO_OR_ONE {
+            if args.len() > 1 {
+                return Err(format!(
+                    "Gate {name} was given {} parens arguments ({}) but takes 0 or 1 parens arguments.",
+                    args.len(),
+                    args_str(args)
+                ));
+            }
+        } else if args.len() != gate.arg_count as usize && gate.arg_count != ARG_COUNT_SYGIL_ANY {
+            return Err(format!(
+                "Gate {name} was given {} parens arguments ({}) but takes {} parens arguments.",
+                args.len(),
+                args_str(args),
+                gate.arg_count
+            ));
+        }
+
+        if (gate.flags & GATE_TAKES_NO_TARGETS != 0) && !targets.is_empty() {
+            return Err(format!("Gate {name} takes no targets but was given targets{}.", targets_str(targets)));
+        }
+
+        if gate.flags & GATE_ARGS_ARE_DISJOINT_PROBABILITIES != 0 {
+            let mut total = 0.0;
+            for &p in args.iter() {
+                if !(p >= 0.0 && p <= 1.0) {
+                    return Err(format!(
+                        "Gate {name} only takes probability arguments, but one of its arguments ({}) wasn't a probability.",
+                        args_str(args)
+                    ));
+                }
+                total += p;
+            }
+            if total > 1.0000001 {
+                return Err(format!(
+                    "The disjoint probability arguments ({}) given to gate {name} sum to more than 1.",
+                    args_str(args)
+                ));
+            }
+        } else if gate.flags & GATE_ARGS_ARE_UNSIGNED_INTEGERS != 0 {
+            for &p in args.iter() {
+                if p < 0.0 || p != p.round() {
+                    return Err(format!(
+                        "Gate {name} only takes non-negative integer arguments, but one of its arguments ({}) wasn't a non-negative integer.",
+                        args_str(args)
+                    ));
+                }
+            }
+        }
+
+        let mut valid_target_mask = TARGET_VALUE_MASK;
+
+        // Check combiners.
+        if gate.flags & GATE_TARGETS_COMBINERS != 0 {
+            let mut combiner_allowed = false;
+            let mut just_saw_combiner = false;
+            let mut failed = false;
+            for p in targets.iter() {
+                if p.is_combiner() {
+                    failed |= !combiner_allowed;
+                    combiner_allowed = false;
+                    just_saw_combiner = true;
+                } else {
+                    combiner_allowed = true;
+                    just_saw_combiner = false;
+                }
+            }
+            failed |= just_saw_combiner;
+            if failed {
+                return Err(format!(
+                    "Gate {name} given combiners ('*') that aren't between other targets: {}.",
+                    targets_str(targets)
+                ));
+            }
+            valid_target_mask |= TARGET_COMBINER;
+        }
+
+        // Check that targets are in range.
+        if gate.flags & GATE_PRODUCES_RESULTS != 0 {
+            valid_target_mask |= TARGET_INVERTED_BIT;
+        }
+        if gate.flags & GATE_CAN_TARGET_BITS != 0 {
+            valid_target_mask |= TARGET_RECORD_BIT | TARGET_SWEEP_BIT;
+        }
+        if gate.flags & GATE_ONLY_TARGETS_MEASUREMENT_RECORD != 0 {
+            if gate.flags & GATE_TARGETS_PAULI_STRING != 0 {
+                if targets.iter().any(|q| !q.is_measurement_record_target() && !q.is_pauli_target()) {
+                    return Err(format!(
+                        "Gate {name} only takes measurement record targets and Pauli targets (rec[-k], Xk, Yk, Zk)."
+                    ));
+                }
+            } else if targets.iter().any(|q| !q.is_measurement_record_target()) {
+                return Err(format!("Gate {name} only takes measurement record targets (rec[-k])."));
+            }
+        } else if gate.flags & GATE_TARGETS_PAULI_STRING != 0 {
+            let mut allowed = TARGET_PAULI_X_BIT | TARGET_PAULI_Z_BIT | TARGET_COMBINER;
+            if gate.flags & GATE_CAN_TARGET_BITS != 0 {
+                allowed |= TARGET_SWEEP_BIT | TARGET_RECORD_BIT;
+            }
+            if targets.iter().any(|q| q.data & allowed == 0) {
+                return Err(format!("Gate {name} only takes Pauli targets ('X2', 'Y3', 'Z5', etc)."));
+            }
+        } else {
+            for q in targets.iter() {
+                if q.data != (q.data & valid_target_mask) {
+                    return Err(format!("Target {} has invalid modifiers for gate type '{name}'.", q.target_str()));
+                }
+            }
+        }
+        if self.gate_type == GateType::MPAD {
+            for t in targets.iter() {
+                if t.data > 1 {
+                    return Err(format!("Target {} is not valid for gate type '{name}'.", t.target_str()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn can_fuse(&self, data: &GateDataMap, other: &CircuitInstruction<'_>) -> bool {
+        let flags = data.get(self.gate_type).flags;
+        self.gate_type == other.gate_type
+            && self.args == other.args
+            && flags & GATE_IS_NOT_FUSABLE == 0
+            && self.tag == other.tag
+    }
+}
+
+/// C++'s default output of a number (`%g` with six digits), which is how Stim prints a circuit's arguments.
+pub(crate) fn format_g6(x: f64) -> String {
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    if !x.is_finite() {
+        return format!("{x}");
+    }
+    let sci = format!("{:.5e}", x);
+    let (mantissa, exponent) = match sci.split_once('e') {
+        Some(parts) => parts,
+        None => return sci,
+    };
+    let exponent: i32 = exponent.parse().unwrap();
+    let digits: Vec<u8> = mantissa.bytes().filter(|b| *b >= b'0' && *b <= b'9').collect();
+    let mut used = digits.len();
+    while used > 1 && digits[used - 1] == b'0' {
+        used -= 1;
+    }
+    let mut out = String::new();
+    if x < 0.0 {
+        out.push('-');
+    }
+    if exponent < -4 || exponent >= 6 {
+        out.push(digits[0] as char);
+        if used > 1 {
+            out.push('.');
+            for k in 1..used {
+                out.push(digits[k] as char);
+            }
+        }
+        out.push('e');
+        out.push(if exponent < 0 { '-' } else { '+' });
+        let magnitude = if exponent < 0 { -exponent } else { exponent };
+        if magnitude < 10 {
+            out.push('0');
+        }
+        out.push_str(&format!("{magnitude}"));
+    } else if exponent < 0 {
+        out.push_str("0.");
+        for _k in 0..(-exponent - 1) {
+            out.push('0');
+        }
+        for k in 0..used {
+            out.push(digits[k] as char);
+        }
+    } else {
+        let whole = exponent as usize + 1;
+        for k in 0..whole {
+            out.push(digits[k] as char);
+        }
+        if used > whole {
+            out.push('.');
+            for k in whole..used {
+                out.push(digits[k] as char);
+            }
+        }
+    }
+    out
+}
+
+/// `write_tag_escaped_string_to`.
+pub fn write_tag_escaped_string_to(tag: &str, out: &mut String) {
+    for c in tag.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\B"),
+            ']' => out.push_str("\\C"),
+            _ => out.push(c),
+        }
+    }
+}
+
+impl<'a> CircuitInstruction<'a> {
+    /// Stim's `for_combined_target_groups`: the targets split as the gate takes them, one call for each group. A
+    /// product keeps its combiners.
+    pub fn for_combined_target_groups<F: FnMut(&[GateTarget])>(
+        &self,
+        data: &GateDataMap,
+        callback: &mut F,
+    ) -> Result<(), String> {
+        let flags = data.get(self.gate_type).flags;
+        let mut start = 0;
+        while start < self.targets.len() {
+            let end;
+            if flags & GATE_TARGETS_COMBINERS != 0 {
+                let mut k = start + 1;
+                while k < self.targets.len() && self.targets[k].is_combiner() {
+                    k += 2;
+                }
+                end = k;
+            } else if flags & GATE_IS_SINGLE_QUBIT_GATE != 0 {
+                end = start + 1;
+            } else if flags & GATE_TARGETS_PAIRS != 0 {
+                end = start + 2;
+            } else if flags & GATE_TARGETS_PAULI_STRING != 0 {
+                // like CORRELATED_ERROR
+                end = self.targets.len();
+            } else if flags & GATE_ONLY_TARGETS_MEASUREMENT_RECORD != 0 {
+                // like DETECTOR
+                end = start + 1;
+            } else if self.gate_type == GateType::MPAD || self.gate_type == GateType::QUBIT_COORDS {
+                end = start + 1;
+            } else {
+                return Err(format!("Not implemented: splitting {}", self.str(data)));
+            }
+            callback(&self.targets[start..end]);
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// `CircuitInstruction.target_groups` of Stim's Python: the groups above without their combiners.
+    pub fn target_groups(&self, data: &GateDataMap) -> Result<Vec<Vec<GateTarget>>, String> {
+        let mut results: Vec<Vec<GateTarget>> = Vec::new();
+        self.for_combined_target_groups(data, &mut |group: &[GateTarget]| {
+            results.push(group.iter().copied().filter(|g| !g.is_combiner()).collect());
+        })?;
+        Ok(results)
+    }
+
+    /// The instruction as a circuit file writes it.
+    pub fn str(&self, data: &GateDataMap) -> String {
+        let mut out = String::from(data.get(self.gate_type).name);
+        if !self.tag.is_empty() {
+            out.push('[');
+            write_tag_escaped_string_to(self.tag, &mut out);
+            out.push(']');
+        }
+        if !self.args.is_empty() {
+            out.push('(');
+            let mut first = true;
+            for &e in self.args.iter() {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                if e > -9223372036854775808.0 && e < 9223372036854775807.0 && e as i64 as f64 == e {
+                    out.push_str(&format!("{}", e as i64));
+                } else {
+                    out.push_str(&format_g6(e));
+                }
+            }
+            out.push(')');
+        }
+        out.push_str(&targets_str(self.targets));
+        out
+    }
+}

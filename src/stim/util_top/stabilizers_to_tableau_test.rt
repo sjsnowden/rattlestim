@@ -1,0 +1,180 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/stabilizers_to_tableau.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `stabilizers_to_tableau.test.cc`.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::gates::gates::GateDataMap;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::Tableau;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+use crate::util_top::stabilizers_to_tableau::stabilizers_to_tableau;
+
+fn pauli<const L: usize>(text: &str) -> PauliString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    PauliString::from_str(text).unwrap()
+}
+
+/// Whether the tableau's Z output `k` is the string.
+fn z_is<const L: usize>(t: &Tableau<L>, k: usize, want: &PauliString<L>) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.zs.row(k).to_owned_string().equals(want)
+}
+
+fn fuzz<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for n in 0..10 {
+        let t: Tableau<L> = Tableau::random(n, &mut rng);
+        let mut expected: Vec<PauliString<L>> = Vec::new();
+        for k in 0..n {
+            expected.push(t.zs.row(k).to_owned_string());
+        }
+        let actual = stabilizers_to_tableau::<L>(data, &expected, false, false, false).unwrap();
+        for k in 0..n {
+            assert!(z_is(&actual, k, &expected[k]));
+        }
+
+        assert!(actual.satisfies_invariants());
+    }
+}
+
+fn partial_fuzz<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for n in 0..10 {
+        let mut skipped = 1;
+        while skipped < n && skipped < 4 {
+            let t: Tableau<L> = Tableau::random(n, &mut rng);
+            let mut expected: Vec<PauliString<L>> = Vec::new();
+            for k in 0..n - skipped {
+                expected.push(t.zs.row(k).to_owned_string());
+            }
+            assert!(stabilizers_to_tableau::<L>(data, &expected, false, false, false).is_err());
+            let actual = stabilizers_to_tableau::<L>(data, &expected, false, true, false).unwrap();
+            for k in 0..n - skipped {
+                assert!(z_is(&actual, k, &expected[k]));
+            }
+
+            assert!(actual.satisfies_invariants());
+
+            let inverted = stabilizers_to_tableau::<L>(data, &expected, false, true, true).unwrap();
+            assert!(actual.inverse(false).equals(&inverted));
+            skipped += 1;
+        }
+    }
+}
+
+fn overconstrained<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for n in 4..10 {
+        let t: Tableau<L> = Tableau::random(n, &mut rng);
+        let mut expected: Vec<PauliString<L>> = Vec::new();
+        expected.push(PauliString::new(n));
+        let mut product: PauliString<L> = PauliString::new(n);
+        let mut s = 0u8;
+        s = s.wrapping_add(product.ref_mut().inplace_right_mul_returning_log_i_scalar(t.zs.row(1)));
+        s = s.wrapping_add(product.ref_mut().inplace_right_mul_returning_log_i_scalar(t.zs.row(3)));
+        if s & 2 != 0 {
+            product.sign = !product.sign;
+        }
+        expected.push(product);
+        for k in 0..n {
+            expected.push(t.zs.row(k).to_owned_string());
+        }
+        assert!(stabilizers_to_tableau::<L>(data, &expected, false, false, false).is_err());
+        let actual = stabilizers_to_tableau::<L>(data, &expected, true, false, false).unwrap();
+        for k in 0..n {
+            assert!(z_is(&actual, k, &expected[k + 1 + (k > 3) as usize]));
+        }
+
+        assert!(actual.satisfies_invariants());
+    }
+}
+
+fn bell_pair<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input: Vec<PauliString<L>> = vec![pauli("XX"), pauli("ZZ")];
+    let actual = stabilizers_to_tableau::<L>(data, &input, false, false, false).unwrap();
+    let mut expected: Tableau<L> = Tableau::new(2);
+    expected.zs.set_row(0, &pauli("XX"));
+    expected.zs.set_row(1, &pauli("ZZ"));
+    expected.xs.set_row(0, &pauli("Z_"));
+    expected.xs.set_row(1, &pauli("_X"));
+    assert!(actual.equals(&expected));
+
+    input.push(pauli("-YY"));
+    assert!(stabilizers_to_tableau::<L>(data, &input, false, false, false).is_err());
+    let actual = stabilizers_to_tableau::<L>(data, &input, true, false, false).unwrap();
+    assert!(actual.equals(&expected));
+
+    input[2] = pauli("+YY");
+    // Sign is wrong!
+    assert!(stabilizers_to_tableau::<L>(data, &input, true, true, false).is_err());
+
+    input[2] = pauli("+Z_");
+    // Anticommutes!
+    assert!(stabilizers_to_tableau::<L>(data, &input, true, true, false).is_err());
+}
+
+fn detect_anticommutation<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let input: Vec<PauliString<L>> = vec![pauli("YY"), pauli("YX")];
+    assert!(stabilizers_to_tableau::<L>(data, &input, false, false, false).is_err());
+}
+
+fn size_affecting_redundancy<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input: Vec<PauliString<L>> = vec![pauli("X_"), pauli("_X")];
+    for _k in 0..150 {
+        input.push(pauli("__"));
+    }
+    let t = stabilizers_to_tableau::<L>(data, &input, true, true, false).unwrap();
+    assert!(t.num_qubits == 2);
+    assert!(z_is(&t, 0, &pauli("X_")));
+    assert!(z_is(&t, 1, &pauli("_X")));
+}
+
+fn at_width<const L: usize>(t: &mut Runner, data: &GateDataMap, w: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("conversions.stabilizers_to_tableau_fuzz", w);
+    fuzz::<L>(data);
+    t.start_at_width("conversions.stabilizers_to_tableau_partial_fuzz", w);
+    partial_fuzz::<L>(data);
+    t.start_at_width("conversions.stabilizers_to_tableau_overconstrained", w);
+    overconstrained::<L>(data);
+    t.start_at_width("conversions.stabilizers_to_tableau_bell_pair", w);
+    bell_pair::<L>(data);
+    t.start_at_width("conversions.stabilizer_to_tableau_detect_anticommutation", w);
+    detect_anticommutation::<L>(data);
+    t.start_at_width("conversions.stabilizer_to_tableau_size_affecting_redundancy", w);
+    size_affecting_redundancy::<L>(data);
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    at_width::<1>(t, &data, 64);
+    at_width::<2>(t, &data, 128);
+    at_width::<4>(t, &data, 256);
+}

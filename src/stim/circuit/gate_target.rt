@@ -1,0 +1,443 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/circuit/gate_target.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use std::io::BufRead;
+
+pub const TARGET_VALUE_MASK: u32 = (1u32 << 24) - 1;
+pub const TARGET_INVERTED_BIT: u32 = 1u32 << 31;
+pub const TARGET_PAULI_X_BIT: u32 = 1u32 << 30;
+pub const TARGET_PAULI_Z_BIT: u32 = 1u32 << 29;
+pub const TARGET_RECORD_BIT: u32 = 1u32 << 28;
+pub const TARGET_COMBINER: u32 = 1u32 << 27;
+pub const TARGET_SWEEP_BIT: u32 = 1u32 << 26;
+
+/// The end of the text, as `getc` reports it.
+pub const EOF: i32 = -1;
+
+/// Stim passes a `read_char` closure to the readers; here it is this cursor over the text.
+pub struct Source<'a> {
+    pub data: &'a [u8],
+    pub k: usize,
+    /// Read standard input a line at a time, so that `repl` answers each line as it comes.
+    lines: bool,
+    line: Vec<u8>,
+    at: usize,
+}
+
+impl<'a> Source<'a> {
+    pub fn new(data: &'a [u8]) -> Source<'a> {
+        Source { data, k: 0, lines: false, line: Vec::new(), at: 0 }
+    }
+
+    pub fn stdin() -> Source<'static> {
+        Source { data: &[], k: 0, lines: true, line: Vec::new(), at: 0 }
+    }
+
+    #[inline]
+    pub fn read_char(&mut self) -> i32 {
+        if self.k < self.data.len() {
+            let c = self.data[self.k];
+            self.k += 1;
+            c as i32
+        } else if self.lines {
+            self.read_line_char()
+        } else {
+            EOF
+        }
+    }
+
+    fn read_line_char(&mut self) -> i32 {
+        if self.at >= self.line.len() {
+            self.line.clear();
+            self.at = 0;
+            match std::io::stdin().lock().read_until(b'\n', &mut self.line) {
+                Ok(n) if n > 0 => {}
+                _ => return EOF,
+            }
+        }
+        let c = self.line[self.at];
+        self.at += 1;
+        c as i32
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct GateTarget {
+    pub data: u32,
+}
+
+impl GateTarget {
+    fn checked(qubit: u32) -> u32 {
+        assert!(qubit == (qubit & TARGET_VALUE_MASK), "qubit target larger than {TARGET_VALUE_MASK}");
+        qubit
+    }
+
+    fn inv(inverted: bool) -> u32 {
+        if inverted { TARGET_INVERTED_BIT } else { 0 }
+    }
+
+    pub fn x(qubit: u32, inverted: bool) -> GateTarget {
+        GateTarget { data: Self::checked(qubit) | Self::inv(inverted) | TARGET_PAULI_X_BIT }
+    }
+
+    /// As `x`, refusing where Stim throws.
+    pub fn try_x(qubit: u32, inverted: bool) -> Result<GateTarget, String> {
+        if qubit != (qubit & TARGET_VALUE_MASK) {
+            return Err(format!("qubit target larger than {TARGET_VALUE_MASK}"));
+        }
+        Ok(GateTarget::x(qubit, inverted))
+    }
+
+    pub fn y(qubit: u32, inverted: bool) -> GateTarget {
+        GateTarget { data: Self::checked(qubit) | Self::inv(inverted) | TARGET_PAULI_X_BIT | TARGET_PAULI_Z_BIT }
+    }
+
+    /// As `y`, refusing where Stim throws.
+    pub fn try_y(qubit: u32, inverted: bool) -> Result<GateTarget, String> {
+        if qubit != (qubit & TARGET_VALUE_MASK) {
+            return Err(format!("qubit target larger than {TARGET_VALUE_MASK}"));
+        }
+        Ok(GateTarget::y(qubit, inverted))
+    }
+
+    pub fn z(qubit: u32, inverted: bool) -> GateTarget {
+        GateTarget { data: Self::checked(qubit) | Self::inv(inverted) | TARGET_PAULI_Z_BIT }
+    }
+
+    /// As `z`, refusing where Stim throws.
+    pub fn try_z(qubit: u32, inverted: bool) -> Result<GateTarget, String> {
+        if qubit != (qubit & TARGET_VALUE_MASK) {
+            return Err(format!("qubit target larger than {TARGET_VALUE_MASK}"));
+        }
+        Ok(GateTarget::z(qubit, inverted))
+    }
+
+    pub fn qubit(qubit: u32, inverted: bool) -> GateTarget {
+        GateTarget { data: Self::checked(qubit) | Self::inv(inverted) }
+    }
+
+    /// As `qubit`, refusing where Stim throws.
+    pub fn try_qubit(qubit: u32, inverted: bool) -> Result<GateTarget, String> {
+        if qubit != (qubit & TARGET_VALUE_MASK) {
+            return Err(format!("qubit target larger than {TARGET_VALUE_MASK}"));
+        }
+        Ok(GateTarget::qubit(qubit, inverted))
+    }
+
+    pub fn rec(lookback: i32) -> GateTarget {
+        match GateTarget::try_rec(lookback) {
+            Ok(t) => t,
+            Err(message) => panic!("{}", message),
+        }
+    }
+
+    pub fn try_rec(lookback: i32) -> Result<GateTarget, String> {
+        if !(lookback < 0 && lookback > -(1 << 24)) {
+            return Err("Need -16777215 <= lookback <= -1".to_string());
+        }
+        Ok(GateTarget { data: (-lookback) as u32 | TARGET_RECORD_BIT })
+    }
+
+    pub fn sweep_bit(index: u32) -> GateTarget {
+        GateTarget { data: index | TARGET_SWEEP_BIT }
+    }
+
+    pub fn combiner() -> GateTarget {
+        GateTarget { data: TARGET_COMBINER }
+    }
+
+    #[inline]
+    pub fn qubit_value(self) -> u32 {
+        self.data & TARGET_VALUE_MASK
+    }
+
+    /// Stim's `operator!`: the same target with the inversion mark flipped.
+    pub fn not(self) -> Result<GateTarget, String> {
+        if self.data & (TARGET_COMBINER | TARGET_RECORD_BIT | TARGET_SWEEP_BIT) != 0 {
+            return Err(format!("Target '{}' doesn't have a defined inverse.", self.target_str()));
+        }
+        Ok(GateTarget { data: self.data ^ TARGET_INVERTED_BIT })
+    }
+
+    /// The short form, as a circuit file writes it.
+    pub fn write_succinct(self, out: &mut String) {
+        if self.data == TARGET_COMBINER {
+            out.push('*');
+            return;
+        }
+        if self.data & TARGET_INVERTED_BIT != 0 {
+            out.push('!');
+        }
+        if self.data & (TARGET_PAULI_X_BIT | TARGET_PAULI_Z_BIT) != 0 {
+            let x = (self.data & TARGET_PAULI_X_BIT != 0) as usize;
+            let z = (self.data & TARGET_PAULI_Z_BIT != 0) as usize;
+            out.push(['I', 'X', 'Z', 'Y'][x + z * 2]);
+        }
+        if self.data & TARGET_RECORD_BIT != 0 {
+            out.push_str(&format!("rec[-{}]", self.data & TARGET_VALUE_MASK));
+        } else if self.data & TARGET_SWEEP_BIT != 0 {
+            out.push_str(&format!("sweep[{}]", self.data & TARGET_VALUE_MASK));
+        } else {
+            out.push_str(&format!("{}", self.data & TARGET_VALUE_MASK));
+        }
+    }
+
+    /// `GateTarget::repr`, which is what Python's `repr` gives: `str`, with a plain qubit wrapped in its name.
+    pub fn repr(self) -> String {
+        if self.is_qubit_target() && !self.is_inverted_result_target() {
+            return format!("stim.GateTarget({})", self.value());
+        }
+        self.str()
+    }
+
+    /// The form Stim prints a target in on its own (`GateTarget::str`).
+    pub fn str(self) -> String {
+        if self.is_combiner() {
+            return "stim.GateTarget.combiner()".to_string();
+        }
+        let value = self.value();
+        if self.is_qubit_target() {
+            return if self.is_inverted_result_target() { format!("stim.target_inv({value})") } else { format!("{value}") };
+        }
+        if self.is_measurement_record_target() {
+            return format!("stim.target_rec({value})");
+        }
+        if self.is_sweep_bit_target() {
+            return format!("stim.target_sweep_bit({value})");
+        }
+        let p = if self.is_x_target() { 'x' } else if self.is_y_target() { 'y' } else { 'z' };
+        let invert = if self.is_inverted_result_target() { ", invert=True" } else { "" };
+        format!("stim.target_{p}({value}{invert})")
+    }
+
+    pub fn value(self) -> i32 {
+        let result = (self.data & TARGET_VALUE_MASK) as i32;
+        if self.is_measurement_record_target() { -result } else { result }
+    }
+
+    pub fn is_x_target(self) -> bool {
+        (self.data & TARGET_PAULI_X_BIT != 0) && (self.data & TARGET_PAULI_Z_BIT == 0)
+    }
+
+    pub fn is_y_target(self) -> bool {
+        (self.data & TARGET_PAULI_X_BIT != 0) && (self.data & TARGET_PAULI_Z_BIT != 0)
+    }
+
+    pub fn is_z_target(self) -> bool {
+        (self.data & TARGET_PAULI_X_BIT == 0) && (self.data & TARGET_PAULI_Z_BIT != 0)
+    }
+
+    pub fn is_inverted_result_target(self) -> bool {
+        self.data & TARGET_INVERTED_BIT != 0
+    }
+
+    pub fn is_measurement_record_target(self) -> bool {
+        self.data & TARGET_RECORD_BIT != 0
+    }
+
+    pub fn is_pauli_target(self) -> bool {
+        self.data & (TARGET_PAULI_X_BIT | TARGET_PAULI_Z_BIT) != 0
+    }
+
+    pub fn has_qubit_value(self) -> bool {
+        self.data & (TARGET_RECORD_BIT | TARGET_SWEEP_BIT | TARGET_COMBINER) == 0
+    }
+
+    pub fn is_qubit_target(self) -> bool {
+        self.data
+            & (TARGET_PAULI_X_BIT | TARGET_PAULI_Z_BIT | TARGET_RECORD_BIT | TARGET_SWEEP_BIT | TARGET_COMBINER)
+            == 0
+    }
+
+    pub fn is_combiner(self) -> bool {
+        self.data == TARGET_COMBINER
+    }
+
+    pub fn is_sweep_bit_target(self) -> bool {
+        self.data & TARGET_SWEEP_BIT != 0
+    }
+
+    pub fn is_classical_bit_target(self) -> bool {
+        self.data & (TARGET_SWEEP_BIT | TARGET_RECORD_BIT) != 0
+    }
+
+    pub fn pauli_type(self) -> char {
+        ['I', 'Z', 'X', 'Y'][((self.data >> 29) & 3) as usize]
+    }
+
+    /// The target as a circuit file writes it (`write_succinct`).
+    pub fn target_str(self) -> String {
+        if self.data == TARGET_COMBINER {
+            return "*".to_string();
+        }
+        let mut out = String::new();
+        if self.data & TARGET_INVERTED_BIT != 0 {
+            out.push('!');
+        }
+        if self.is_pauli_target() {
+            let x = (self.data & TARGET_PAULI_X_BIT != 0) as usize;
+            let z = (self.data & TARGET_PAULI_Z_BIT != 0) as usize;
+            out.push(['I', 'X', 'Z', 'Y'][x + z * 2]);
+        }
+        let v = self.data & TARGET_VALUE_MASK;
+        if self.data & TARGET_RECORD_BIT != 0 {
+            out.push_str(&format!("rec[-{v}]"));
+        } else if self.data & TARGET_SWEEP_BIT != 0 {
+            out.push_str(&format!("sweep[{v}]"));
+        } else {
+            out.push_str(&format!("{v}"));
+        }
+        out
+    }
+
+    /// Reads the whole text as one target (`from_target_str`).
+    pub fn from_target_str(text: &str) -> Result<GateTarget, String> {
+        let mut source = Source::new(text.as_bytes());
+        let mut c = source.read_char();
+        let t = read_single_gate_target(&mut c, &mut source)?;
+        if c != EOF {
+            return Err(format!("Unparsed text at end of {text}"));
+        }
+        Ok(t)
+    }
+}
+
+fn show(c: i32) -> String {
+    if c == EOF { "end of text".to_string() } else { format!("{}", c as u8 as char) }
+}
+
+fn is_digit(c: i32) -> bool {
+    c >= b'0' as i32 && c <= b'9' as i32
+}
+
+pub fn read_uint24_t(c: &mut i32, source: &mut Source<'_>) -> Result<u32, String> {
+    if !is_digit(*c) {
+        return Err(format!("Expected a digit but got '{}'", show(*c)));
+    }
+    let mut result: u32 = 0;
+    while is_digit(*c) {
+        result = result * 10 + (*c - b'0' as i32) as u32;
+        if result >= 1u32 << 24 {
+            return Err("Number too large.".to_string());
+        }
+        *c = source.read_char();
+    }
+    Ok(result)
+}
+
+fn read_keyword(c: &mut i32, source: &mut Source<'_>, keyword: &[u8], message: &str) -> Result<(), String> {
+    if *c != keyword[0] as i32 {
+        return Err(message.to_string());
+    }
+    for k in 1..keyword.len() {
+        if source.read_char() != keyword[k] as i32 {
+            return Err(message.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn read_bit_target(c: &mut i32, source: &mut Source<'_>, keyword: &[u8], message: &str) -> Result<u32, String> {
+    read_keyword(c, source, keyword, message)?;
+    *c = source.read_char();
+    let index = read_uint24_t(c, source)?;
+    if *c != b']' as i32 {
+        return Err(message.to_string());
+    }
+    *c = source.read_char();
+    Ok(index)
+}
+
+fn read_pauli_target(c: &mut i32, source: &mut Source<'_>) -> Result<GateTarget, String> {
+    let m = match (*c as u8).to_ascii_uppercase() {
+        b'X' => TARGET_PAULI_X_BIT,
+        b'Y' => TARGET_PAULI_X_BIT | TARGET_PAULI_Z_BIT,
+        _ => TARGET_PAULI_Z_BIT,
+    };
+    *c = source.read_char();
+    if *c == b' ' as i32 {
+        return Err("Pauli target followed by a space instead of a qubit index.".to_string());
+    }
+    let q = read_uint24_t(c, source)?;
+    Ok(GateTarget { data: q | m })
+}
+
+fn is_pauli_letter(c: i32) -> bool {
+    matches!(c, 0x58 | 0x59 | 0x5A | 0x78 | 0x79 | 0x7A)
+}
+
+pub fn read_single_gate_target(c: &mut i32, source: &mut Source<'_>) -> Result<GateTarget, String> {
+    if is_digit(*c) {
+        return Ok(GateTarget { data: read_uint24_t(c, source)? });
+    }
+    if is_pauli_letter(*c) {
+        return read_pauli_target(c, source);
+    }
+    if *c == b'r' as i32 {
+        let v = read_bit_target(c, source, b"rec[-", "Target started with 'r' but wasn't a record argument like 'rec[-1]'.")?;
+        return Ok(GateTarget { data: v | TARGET_RECORD_BIT });
+    }
+    if *c == b's' as i32 {
+        let v = read_bit_target(c, source, b"sweep[", "Target started with 's' but wasn't a sweep bit argument like 'sweep[5]'.")?;
+        return Ok(GateTarget { data: v | TARGET_SWEEP_BIT });
+    }
+    if *c == b'!' as i32 {
+        *c = source.read_char();
+        let mut t = if is_pauli_letter(*c) {
+            read_pauli_target(c, source)?
+        } else {
+            GateTarget { data: read_uint24_t(c, source)? }
+        };
+        t.data ^= TARGET_INVERTED_BIT;
+        return Ok(t);
+    }
+    if *c == b'*' as i32 {
+        *c = source.read_char();
+        return Ok(GateTarget::combiner());
+    }
+    Err(format!("Unrecognized target prefix '{}'.", show(*c)))
+}
+
+pub fn targets_str(targets: &[GateTarget]) -> String {
+    let mut out = String::new();
+    let mut skip_space = false;
+    for t in targets.iter() {
+        if t.is_combiner() {
+            skip_space = true;
+        } else if !skip_space {
+            out.push(' ');
+        } else {
+            skip_space = false;
+        }
+        out.push_str(&t.target_str());
+    }
+    out
+}
+
+/// The targets of a product of Paulis: the given Pauli targets with combiners between them, the sign put on the
+/// first (`stim.target_combined_paulis`).
+pub fn target_combined_paulis(paulis: &[GateTarget], invert: bool) -> Result<Vec<GateTarget>, String> {
+    let mut out: Vec<GateTarget> = Vec::new();
+    let mut negated = invert;
+    for t in paulis {
+        if !t.is_pauli_target() {
+            return Err(format!("Expected a pauli product but got {}", t.target_str()));
+        }
+        negated ^= t.is_inverted_result_target();
+        if !out.is_empty() {
+            out.push(GateTarget::combiner());
+        }
+        out.push(GateTarget { data: t.data & !TARGET_INVERTED_BIT });
+    }
+    if out.is_empty() {
+        return Err("Identity pauli product".to_string());
+    }
+    if negated {
+        out[0].data |= TARGET_INVERTED_BIT;
+    }
+    Ok(out)
+}
+
+/// `stim.target_inv`.
+pub fn target_inv(target: GateTarget) -> Result<GateTarget, String> {
+    target.not()
+}

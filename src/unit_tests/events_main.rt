@@ -1,0 +1,26 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Runs the ported unit tests of reading results and detection events. A failed assertion aborts after the test's name was printed.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use stim::cmd;
+use stim::io;
+use stim::simulators;
+use stim::util_bot::test_util::Runner;
+use stim::util_top;
+
+fn main() {
+    let mut t = Runner::new();
+    io::sparse_shot_test::run(&mut t);
+    io::measure_record_reader_test::run(&mut t);
+    cmd::command_convert_test::run(&mut t);
+    simulators::measurements_to_detection_events_test::run(&mut t);
+    util_top::transform_without_feedback_test::run(&mut t);
+    cmd::command_m2d_test::run(&mut t);
+    simulators::dem_sampler_test::run(&mut t);
+    cmd::command_sample_dem_test::run(&mut t);
+    simulators::frame_simulator_util_test::run(&mut t);
+    cmd::command_detect_test::run(&mut t);
+    println!("{} tests passed", t.count);
+}

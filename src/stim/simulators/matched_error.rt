@@ -1,0 +1,391 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/matched_error.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `matched_error.{h,cc}`: where in a circuit an error of a detector error model came from.
+//!
+//! An instruction's targets carry the gate's name beside its type, so that they print and sort
+//! without a gate table.
+
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+
+use crate::circuit::circuit_instruction::{format_g6, write_tag_escaped_string_to, CircuitInstruction};
+use crate::circuit::gate_target::GateTarget;
+use crate::dem::dem_instruction::DemTarget;
+use crate::gates::gate_type::GateType;
+
+/// One level of the path from the top circuit down to an instruction.
+#[derive(Clone, Copy, PartialEq, PartialOrd, Default)]
+pub struct CircuitErrorLocationStackFrame {
+    /// The index of the instruction in the circuit (or block).
+    pub instruction_offset: u64,
+    /// How many iterations of the loop had completed. 0 outside a loop.
+    pub iteration_index: u64,
+    /// The repetition count if the instruction is a REPEAT block, else 0.
+    pub instruction_repetitions_arg: u64,
+}
+
+impl CircuitErrorLocationStackFrame {
+    pub fn str(&self) -> String {
+        format!(
+            "CircuitErrorLocationStackFrame{{instruction_offset={}, iteration_index={}, instruction_repetitions_arg={}}}",
+            self.instruction_offset, self.iteration_index, self.instruction_repetitions_arg
+        )
+    }
+}
+
+fn coords_suffix(coords: &[f64], out: &mut String) {
+    if !coords.is_empty() {
+        out.push_str("[coords ");
+        for (k, &c) in coords.iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            out.push_str(&format_g6(c));
+        }
+        out.push(']');
+    }
+}
+
+#[derive(Clone, PartialEq, PartialOrd)]
+pub struct GateTargetWithCoords {
+    pub gate_target: GateTarget,
+    pub coords: Vec<f64>,
+}
+
+impl GateTargetWithCoords {
+    pub fn str(&self) -> String {
+        let mut out = self.gate_target.target_str();
+        coords_suffix(&self.coords, &mut out);
+        out
+    }
+}
+
+#[derive(Clone, PartialEq, PartialOrd)]
+pub struct DemTargetWithCoords {
+    pub dem_target: DemTarget,
+    pub coords: Vec<f64>,
+}
+
+impl DemTargetWithCoords {
+    pub fn str(&self) -> String {
+        let mut out = self.dem_target.text();
+        coords_suffix(&self.coords, &mut out);
+        out
+    }
+}
+
+#[derive(Clone, PartialEq, PartialOrd)]
+pub struct FlippedMeasurement {
+    /// The measurement's index in the record. `u64::MAX` when no measurement was flipped.
+    pub measurement_record_index: u64,
+    /// What it was measuring.
+    pub measured_observable: Vec<GateTargetWithCoords>,
+}
+
+fn pauli_product_str(terms: &[GateTargetWithCoords]) -> String {
+    let mut out = String::new();
+    for (k, p) in terms.iter().enumerate() {
+        if k > 0 {
+            out.push('*');
+        }
+        out.push_str(&p.str());
+    }
+    out
+}
+
+impl FlippedMeasurement {
+    pub fn none() -> FlippedMeasurement {
+        FlippedMeasurement { measurement_record_index: u64::MAX, measured_observable: Vec::new() }
+    }
+
+    pub fn str(&self) -> String {
+        if self.measurement_record_index == u64::MAX {
+            return "FlippedMeasurement{none}".to_string();
+        }
+        format!(
+            "FlippedMeasurement{{{}, {}}}",
+            self.measurement_record_index,
+            pauli_product_str(&self.measured_observable)
+        )
+    }
+}
+
+/// A range of the targets of one instruction.
+#[derive(Clone, PartialEq)]
+pub struct CircuitTargetsInsideInstruction {
+    pub gate_type: GateType,
+    /// The gate's canonical name.
+    pub gate_name: &'static str,
+    pub gate_tag: String,
+    pub args: Vec<f64>,
+    pub target_range_start: usize,
+    pub target_range_end: usize,
+    pub targets_in_range: Vec<GateTargetWithCoords>,
+}
+
+impl CircuitTargetsInsideInstruction {
+    pub fn fill_args_and_targets_in_range(
+        &mut self,
+        actual_op: &CircuitInstruction<'_>,
+        qubit_coords: &BTreeMap<u64, Vec<f64>>,
+    ) {
+        self.targets_in_range.clear();
+        for k in self.target_range_start..self.target_range_end {
+            let t = actual_op.targets[k];
+            let mut coords: Vec<f64> = Vec::new();
+            if t.has_qubit_value() {
+                if let Some(c) = qubit_coords.get(&(t.qubit_value() as u64)) {
+                    coords = c.clone();
+                }
+            }
+            self.targets_in_range.push(GateTargetWithCoords { gate_target: t, coords });
+        }
+        self.args = actual_op.args.to_vec();
+    }
+
+    pub fn less_than(&self, other: &CircuitTargetsInsideInstruction) -> bool {
+        if self.target_range_start != other.target_range_start {
+            return self.target_range_start < other.target_range_start;
+        }
+        if self.target_range_end != other.target_range_end {
+            return self.target_range_end < other.target_range_end;
+        }
+        if self.targets_in_range != other.targets_in_range {
+            return self.targets_in_range < other.targets_in_range;
+        }
+        if self.args != other.args {
+            return self.args < other.args;
+        }
+        if self.gate_type == GateType::NOT_A_GATE || other.gate_type == GateType::NOT_A_GATE {
+            return (self.gate_type as u8) < (other.gate_type as u8);
+        }
+        self.gate_name < other.gate_name
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::new();
+        if self.gate_type == GateType::NOT_A_GATE {
+            out.push_str("null");
+        } else {
+            out.push_str(self.gate_name);
+        }
+        if !self.gate_tag.is_empty() {
+            out.push('[');
+            write_tag_escaped_string_to(&self.gate_tag, &mut out);
+            out.push(']');
+        }
+        if !self.args.is_empty() {
+            out.push('(');
+            for (k, &a) in self.args.iter().enumerate() {
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format_g6(a));
+            }
+            out.push(')');
+        }
+        let mut was_combiner = false;
+        for t in self.targets_in_range.iter() {
+            let is_combiner = t.gate_target.is_combiner();
+            if !is_combiner && !was_combiner {
+                out.push(' ');
+            }
+            was_combiner = is_combiner;
+            out.push_str(&t.str());
+        }
+        out
+    }
+}
+
+/// An error at one place in a circuit.
+#[derive(Clone)]
+pub struct CircuitErrorLocation {
+    /// The tag on the noise instruction. Not part of equality, as in Stim.
+    pub noise_tag: String,
+    /// The number of ticks executed by this point.
+    pub tick_offset: u64,
+    /// The Pauli error. Empty for a measurement error.
+    pub flipped_pauli_product: Vec<GateTargetWithCoords>,
+    pub flipped_measurement: FlippedMeasurement,
+    pub instruction_targets: CircuitTargetsInsideInstruction,
+    /// The path down through the loop blocks.
+    pub stack_frames: Vec<CircuitErrorLocationStackFrame>,
+}
+
+impl PartialEq for CircuitErrorLocation {
+    fn eq(&self, other: &CircuitErrorLocation) -> bool {
+        self.flipped_measurement == other.flipped_measurement
+            && self.tick_offset == other.tick_offset
+            && self.flipped_pauli_product == other.flipped_pauli_product
+            && self.instruction_targets == other.instruction_targets
+            && self.stack_frames == other.stack_frames
+    }
+}
+
+impl CircuitErrorLocation {
+    pub fn less_than(&self, other: &CircuitErrorLocation) -> bool {
+        if self.tick_offset != other.tick_offset {
+            return self.tick_offset < other.tick_offset;
+        }
+        if self.flipped_pauli_product != other.flipped_pauli_product {
+            return self.flipped_pauli_product < other.flipped_pauli_product;
+        }
+        if self.flipped_measurement != other.flipped_measurement {
+            return self.flipped_measurement < other.flipped_measurement;
+        }
+        if self.instruction_targets != other.instruction_targets {
+            return self.instruction_targets.less_than(&other.instruction_targets);
+        }
+        if self.stack_frames != other.stack_frames {
+            return self.stack_frames < other.stack_frames;
+        }
+        false
+    }
+
+    pub fn is_simpler_than(&self, other: &CircuitErrorLocation) -> bool {
+        let mine = self.flipped_measurement.measured_observable.len();
+        let theirs = other.flipped_measurement.measured_observable.len();
+        if mine != theirs {
+            // As Stim, which compares the other's size with itself: neither is then simpler, and the
+            // one found first is kept.
+            return false;
+        }
+        if self.flipped_pauli_product.len() != other.flipped_pauli_product.len() {
+            return self.flipped_pauli_product.len() < other.flipped_pauli_product.len();
+        }
+        self.less_than(other)
+    }
+
+    pub fn canonicalize(&mut self) {
+        sort_targets(&mut self.flipped_pauli_product);
+        sort_targets(&mut self.flipped_measurement.measured_observable);
+    }
+
+    fn write_indented(&self, out: &mut String, indent: &str) {
+        out.push_str(&format!("{indent}CircuitErrorLocation {{\n"));
+        if !self.noise_tag.is_empty() {
+            out.push_str(&format!("{indent}    noise_tag: {}\n", self.noise_tag));
+        }
+        if !self.flipped_pauli_product.is_empty() {
+            let p = pauli_product_str(&self.flipped_pauli_product);
+            out.push_str(&format!("{indent}    flipped_pauli_product: {p}\n"));
+        }
+        let index = self.flipped_measurement.measurement_record_index;
+        if index != u64::MAX {
+            out.push_str(&format!("{indent}    flipped_measurement.measurement_record_index: {index}\n"));
+        }
+        if !self.flipped_measurement.measured_observable.is_empty() {
+            let p = pauli_product_str(&self.flipped_measurement.measured_observable);
+            out.push_str(&format!("{indent}    flipped_measurement.measured_observable: {p}\n"));
+        }
+        out.push_str(&format!("{indent}    Circuit location stack trace:\n"));
+        out.push_str(&format!("{indent}        (after {} TICKs)\n", self.tick_offset));
+        for (k, frame) in self.stack_frames.iter().enumerate() {
+            if k > 0 {
+                out.push_str(&format!("{indent}        after {} completed iterations\n", frame.iteration_index));
+            }
+            out.push_str(&format!("{indent}        at instruction #{}", frame.instruction_offset + 1));
+            if k + 1 < self.stack_frames.len() {
+                out.push_str(&format!(" (a REPEAT {} block)", frame.instruction_repetitions_arg));
+            } else {
+                out.push_str(&format!(" ({})", self.instruction_targets.gate_name));
+            }
+            out.push_str(if k > 0 { " in the REPEAT block\n" } else { " in the circuit\n" });
+        }
+        let start = self.instruction_targets.target_range_start;
+        let end = self.instruction_targets.target_range_end;
+        if start + 1 == end {
+            out.push_str(&format!("{indent}        at target #{}", start + 1));
+        } else {
+            out.push_str(&format!("{indent}        at targets #{} to #{end}", start + 1));
+        }
+        out.push_str(" of the instruction\n");
+        out.push_str(&format!("{indent}        resolving to {}\n", self.instruction_targets.str()));
+        out.push_str(&format!("{indent}}}"));
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::new();
+        self.write_indented(&mut out, "");
+        out
+    }
+}
+
+fn sort_targets(v: &mut Vec<GateTargetWithCoords>) {
+    v.sort_by(|a, b| {
+        if a < b {
+            std::cmp::Ordering::Less
+        } else if b < a {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+}
+
+/// An error of a detector error model, with the places in the circuit that make it.
+#[derive(Clone, PartialEq)]
+pub struct ExplainedError {
+    /// Sorted detectors and observables, without separators.
+    pub dem_error_terms: Vec<DemTargetWithCoords>,
+    pub circuit_error_locations: Vec<CircuitErrorLocation>,
+}
+
+impl ExplainedError {
+    pub fn fill_in_dem_targets(&mut self, targets: &[DemTarget], dem_coords: &BTreeMap<u64, Vec<f64>>) {
+        self.dem_error_terms.clear();
+        for &t in targets.iter() {
+            let mut coords: Vec<f64> = Vec::new();
+            if t.is_relative_detector_id() {
+                if let Some(c) = dem_coords.get(&t.raw_id()) {
+                    coords = c.clone();
+                }
+            }
+            self.dem_error_terms.push(DemTargetWithCoords { dem_target: t, coords });
+        }
+    }
+
+    pub fn canonicalize(&mut self) {
+        for c in self.circuit_error_locations.iter_mut() {
+            c.canonicalize();
+        }
+        self.dem_error_terms.sort_by(|a, b| {
+            if a < b {
+                std::cmp::Ordering::Less
+            } else if b < a {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+        self.circuit_error_locations.sort_by(|a, b| {
+            if a.less_than(b) {
+                std::cmp::Ordering::Less
+            } else if b.less_than(a) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::from("ExplainedError {\n    dem_error_terms: ");
+        for (k, t) in self.dem_error_terms.iter().enumerate() {
+            if k > 0 {
+                out.push(' ');
+            }
+            out.push_str(&t.str());
+        }
+        if self.circuit_error_locations.is_empty() {
+            out.push_str("\n    [no single circuit error had these exact symptoms]");
+        }
+        for loc in self.circuit_error_locations.iter() {
+            out.push('\n');
+            loc.write_indented(&mut out, "    ");
+        }
+        out.push_str("\n}");
+        out
+    }
+}

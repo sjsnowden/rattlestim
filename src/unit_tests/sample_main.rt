@@ -1,0 +1,24 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Runs the ported unit tests of sampling. A failed assertion aborts after the test's name was printed.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use stim::cmd;
+use stim::io;
+use stim::simulators;
+use stim::util_top;
+use stim::util_bot::test_util::Runner;
+
+fn main() {
+    let mut t = Runner::new();
+    simulators::vector_simulator_test::run(&mut t);
+    simulators::tableau_simulator_test::run(&mut t);
+    util_top::reference_sample_tree_test::run(&mut t);
+    cmd::command_sample_test::run(&mut t);
+    io::measure_record_test::run(&mut t);
+    io::measure_record_writer_test::run(&mut t);
+    io::measure_record_batch_test::run(&mut t);
+    io::measure_record_batch_writer_test::run(&mut t);
+    println!("{} tests passed", t.count);
+}

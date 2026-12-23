@@ -1,0 +1,241 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/sat/wcnf.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/sat/wcnf.{h,cc}`: the shortest and the likeliest logical error as a MaxSAT problem in WDIMACS.
+//!
+//! Departs from Stim where Stim writes a wrong problem:
+//! - an observable that no error flips is left out of the last clause (Stim writes the variable
+//!   18446744073709551615 for it);
+//! - the header counts the clauses written (Stim also counts soft clauses of weight 0, which it does not write);
+//! - an error of probability 1 has an infinite weight: its clause is made hard, and the other weights are
+//!   measured against the largest finite one (Stim drops every other soft clause).
+
+use crate::dem::dem_instruction::DemInstruction;
+use crate::dem::detector_error_model::DetectorErrorModel;
+
+/// The weight of a clause that must hold.
+const HARD_CLAUSE_WEIGHT: f64 = -1.0;
+
+const UNSAT_WCNF_STR: &str = "p wcnf 1 2 3\n3 -1 0\n3 1 0\n";
+
+const BOOL_LITERAL_FALSE: usize = usize::MAX - 1;
+const BOOL_LITERAL_TRUE: usize = usize::MAX;
+
+#[derive(Clone, Copy)]
+struct BoolRef {
+    variable: usize,
+    negated: bool,
+}
+
+impl BoolRef {
+    fn not(self) -> BoolRef {
+        BoolRef { variable: self.variable, negated: !self.negated }
+    }
+
+    fn constant_false() -> BoolRef {
+        BoolRef { variable: BOOL_LITERAL_FALSE, negated: false }
+    }
+}
+
+struct Clause {
+    vars: Vec<BoolRef>,
+    weight: f64,
+}
+
+struct MaxSATInstance {
+    num_variables: usize,
+    /// The largest finite weight of a soft clause.
+    max_weight: f64,
+    clauses: Vec<Clause>,
+}
+
+impl MaxSATInstance {
+    fn new_bool(&mut self) -> BoolRef {
+        self.num_variables += 1;
+        BoolRef { variable: self.num_variables - 1, negated: false }
+    }
+
+    fn add_clause(&mut self, vars: Vec<BoolRef>, weight: f64) -> Result<(), String> {
+        if weight != HARD_CLAUSE_WEIGHT {
+            if weight <= 0.0 {
+                return Err("Clauses must have positive weight or HARD_CLAUSE_WEIGHT.".to_string());
+            }
+            if weight.is_finite() && weight > self.max_weight {
+                self.max_weight = weight;
+            }
+        }
+        self.clauses.push(Clause { vars, weight });
+        Ok(())
+    }
+
+    fn xor(&mut self, x: BoolRef, y: BoolRef) -> Result<BoolRef, String> {
+        if x.variable == BOOL_LITERAL_FALSE {
+            return Ok(y);
+        }
+        if x.variable == BOOL_LITERAL_TRUE {
+            return Ok(y.not());
+        }
+        if y.variable == BOOL_LITERAL_FALSE {
+            return Ok(x);
+        }
+        if y.variable == BOOL_LITERAL_TRUE {
+            return Ok(x.not());
+        }
+        let z = self.new_bool();
+        // Forbid strings (x, y, z) such that z != XOR(x, y): (0,0,1), (0,1,0), (1,0,0) and (1,1,1).
+        self.add_clause(vec![x, y, z.not()], HARD_CLAUSE_WEIGHT)?;
+        self.add_clause(vec![x, y.not(), z], HARD_CLAUSE_WEIGHT)?;
+        self.add_clause(vec![x.not(), y, z], HARD_CLAUSE_WEIGHT)?;
+        self.add_clause(vec![x.not(), y.not(), z.not()], HARD_CLAUSE_WEIGHT)?;
+        Ok(z)
+    }
+
+    fn quantized_weight(&self, weighted: bool, quantization: usize, top: usize, weight: f64) -> usize {
+        if weight == HARD_CLAUSE_WEIGHT || weight.is_infinite() {
+            return top;
+        }
+        // For unweighted problems, all soft clauses have weight 1.
+        if !weighted {
+            return 1;
+        }
+        (weight / self.max_weight * quantization as f64).round() as usize
+    }
+
+    fn to_wdimacs(&self, weighted: bool, quantization: usize) -> String {
+        // 'top' is a special weight used to indicate a hard clause.
+        // Should be at least the sum of the weights of all soft clauses plus 1.
+        let top = if weighted { 1 + quantization * self.clauses.len() } else { 1 + self.clauses.len() };
+
+        // Add clauses, 1 on each line. To show negation of a variable, the index is negated.
+        let mut body = String::new();
+        let mut written = 0;
+        for clause in self.clauses.iter() {
+            let qw = self.quantized_weight(weighted, quantization, top, clause.weight);
+            // There is no need to add a clause with zero weight.
+            // This can happen if the quantization is too small to accomodate the entire dynamic range of weights.
+            if qw == 0 {
+                continue;
+            }
+            written += 1;
+            body.push_str(&format!("{qw}"));
+            for var in clause.vars.iter() {
+                // Variables are 1-indexed
+                if var.negated {
+                    body.push_str(&format!(" -{}", var.variable + 1));
+                } else {
+                    body.push_str(&format!(" {}", var.variable + 1));
+                }
+            }
+            // Each clause ends with 0
+            body.push_str(" 0\n");
+        }
+        // WDIMACS header format: p wcnf nbvar nbclauses top
+        format!("p wcnf {} {written} {top}\n{body}", self.num_variables)
+    }
+}
+
+fn sat_problem_as_wcnf_string(model: &DetectorErrorModel, weighted: bool, quantization: usize) -> Result<String, String> {
+    let num_observables = model.count_observables() as usize;
+    let num_detectors = model.count_detectors() as usize;
+    let num_errors = model.count_errors() as usize;
+    if num_observables == 0 || num_errors == 0 {
+        return Ok(UNSAT_WCNF_STR.to_string());
+    }
+
+    let mut instance = MaxSATInstance { num_variables: 0, max_weight: 0.0, clauses: Vec::new() };
+    // Create a boolean variable for each error, which indicates whether it is activated.
+    let mut errors_activated: Vec<BoolRef> = Vec::new();
+    for _i in 0..num_errors {
+        errors_activated.push(instance.new_bool());
+    }
+
+    let mut detectors_activated = vec![BoolRef::constant_false(); num_detectors];
+    let mut observables_flipped = vec![BoolRef::constant_false(); num_observables];
+
+    let mut error_index = 0;
+    let mut failure: Result<(), String> = Ok(());
+    model.iter_flatten_error_instructions(&mut |e: DemInstruction<'_>| {
+        if failure.is_ok() && (!weighted || e.arg_data[0] != 0.0) {
+            failure = add_error_clauses(
+                &mut instance,
+                &e,
+                weighted,
+                errors_activated[error_index],
+                &mut detectors_activated,
+                &mut observables_flipped,
+            );
+        }
+        error_index += 1;
+    });
+    failure?;
+
+    // Add a hard clause for each detector to be inactive
+    for d in 0..num_detectors {
+        if detectors_activated[d].variable == BOOL_LITERAL_FALSE {
+            continue;
+        }
+        instance.add_clause(vec![detectors_activated[d].not()], HARD_CLAUSE_WEIGHT)?;
+    }
+
+    // Add a hard clause for any observable to be flipped
+    let mut vars: Vec<BoolRef> = Vec::new();
+    for i in 0..num_observables {
+        if observables_flipped[i].variable != BOOL_LITERAL_FALSE {
+            vars.push(observables_flipped[i]);
+        }
+    }
+    instance.add_clause(vars, HARD_CLAUSE_WEIGHT)?;
+
+    Ok(instance.to_wdimacs(weighted, quantization))
+}
+
+fn add_error_clauses(
+    instance: &mut MaxSATInstance,
+    e: &DemInstruction<'_>,
+    weighted: bool,
+    err_x: BoolRef,
+    detectors_activated: &mut [BoolRef],
+    observables_flipped: &mut [BoolRef],
+) -> Result<(), String> {
+    // Add parity contribution to the detectors and observables
+    for t in e.target_data.iter() {
+        if t.is_relative_detector_id() {
+            let d = t.val() as usize;
+            detectors_activated[d] = instance.xor(detectors_activated[d], err_x)?;
+        } else if t.is_observable_id() {
+            let o = t.val() as usize;
+            observables_flipped[o] = instance.xor(observables_flipped[o], err_x)?;
+        }
+    }
+    // Add a soft clause for this error
+    let p = e.arg_data[0];
+    if !weighted {
+        // For unweighted search the soft clause is that the error is inactive.
+        instance.add_clause(vec![err_x.not()], 1.0)
+    } else if p < 0.5 {
+        // The weight is positive and the clause is for the error to be inactive.
+        instance.add_clause(vec![err_x.not()], -(p / (1.0 - p)).ln())
+    } else if p == 0.5 {
+        // The error can be included "for free", so no soft clause.
+        Ok(())
+    } else {
+        // The cost is negative: emulate by inverting the sign of the weight and negating the clause.
+        instance.add_clause(vec![err_x], -((1.0 - p) / p).ln())
+    }
+}
+
+pub fn shortest_error_sat_problem(model: &DetectorErrorModel, format: &str) -> Result<String, String> {
+    if format != "WDIMACS" {
+        return Err("Unsupported format.".to_string());
+    }
+    sat_problem_as_wcnf_string(model, false, 0)
+}
+
+pub fn likeliest_error_sat_problem(model: &DetectorErrorModel, quantization: i32, format: &str) -> Result<String, String> {
+    if format != "WDIMACS" {
+        return Err("Unsupported format.".to_string());
+    }
+    if quantization < 1 {
+        return Err("Must have quantization >= 1".to_string());
+    }
+    sat_problem_as_wcnf_string(model, true, quantization as usize)
+}

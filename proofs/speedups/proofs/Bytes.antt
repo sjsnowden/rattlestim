@@ -1,0 +1,222 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod Bytes ⦃this_target : ThisTarget⦄ where
+
+-- What a shot gives in `b8`: its bits, eight to a byte.
+
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, cond, eqb, false, not, refl, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.speedups.specs use
+    Writer, begun, bit_of, bits_written, byte_of, bytes_written, ended, fresh, shot_written, shots_written, steps, wrote_bit, wrote_byte
+from Rattle.speedups.types use FormatB8
+from std.List use append-nil, append_assoc
+from native.Bits use
+    bit_and-two-pow, bit_and-two-pow-sub-one, bit_and-zero, bit_or-eq-add, test_bit_def
+from native.Nat use div-div-eq-div-mul, div-eq_of_lt, mod-one, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub the : (A : Type 0) → A → A
+the _ a = a
+
+abbrev pub bytes_put : (f : ℕ → ℕ) (count : ℕ) → List ℕ → List ℕ
+bytes_put f = steps λ j out. out ++ [ byte_of f j ]
+
+-- The bits after the last whole byte, and zeros.
+abbrev pub last_put : (f : ℕ → ℕ) (rows : ℕ) → List ℕ → List ℕ
+last_put f rows out = cond (eqb (rows % 8) 0) out (out ++ [ byte_of f (rows / 2 ^ 3) % 2 ^ (rows % 8) ])
+
+abbrev pub shot_put : (rows : ℕ) (f : ℕ → ℕ) → List ℕ → List ℕ
+shot_put rows f out = last_put f rows (bytes_put f (rows / 2 ^ 3) out)
+
+abbrev pub shots_put : (rows : ℕ) (f : ℕ → ℕ → ℕ) (count : ℕ) → List ℕ → List ℕ
+shots_put rows f = steps λ s. shot_put rows (f s)
+
+-- A word is eight bytes.
+pub word_put : (f : ℕ → ℕ) (k : ℕ) (out : List ℕ)
+    → bytes_put f (k * 8) out ++ little_endian 8 (f k) ≡ bytes_put f ((k + 1) * 8) out
+word_put f k out =
+  let all : k * 8 + 8 ≡ (k + 1) * 8 = omega in
+  ap (λ bytes. bytes_put f (k * 8) out ++ bytes) (sym (grind only (append-nil))) ∙ sym (go 8 omega) ∙ ap (λ n. bytes_put f n out) all
+  where
+    low : (i : ℕ) → i < 8 → byte_of f (k * 8 + i) ≡ f k / 2 ^ (i * 8) % 2 ^ 8
+    low i below =
+      let lane_is : (k * 8 + i) / 2 ^ 3 ≡ k = omega in
+      let rest : bit_and (k * 8 + i) 7 ≡ i = bit_and-two-pow-sub-one 3 (k * 8 + i) ∙ omega only below in
+      λ t. f (lane_is t) / 2 ^ (rest t * 8) % 2 ^ 8
+    go : (n : ℕ) → n ≤ 8
+        → bytes_put f (k * 8 + n) out ≡ bytes_put f (k * 8) out ++ steps (λ i out. out ++ [ f k / 2 ^ (i * 8) % 2 ^ 8 ]) n []
+    go zero _ = ap (λ n. bytes_put f n out) (the (k * 8 + 0 ≡ k * 8) (omega)) ∙ sym (append-nil (bytes_put f (k * 8) out))
+    go (suc n) within =
+      ap (λ n. bytes_put f n out) (the (k * 8 + suc n ≡ suc (k * 8 + n)) (omega))
+      ∙ (λ t. go n (omega only within) t ++ [ low n (omega only within) t ])
+      ∙ append_assoc (bytes_put f (k * 8) out) (steps (λ i out. out ++ [ f k / 2 ^ (i * 8) % 2 ^ 8 ]) n []) [ f k / 2 ^ (n * 8) % 2 ^ 8 ]
+
+-- What is put doesn't depend on what is there.
+bytes_from : (f : ℕ → ℕ) (n : ℕ) (out more : List ℕ) → bytes_put f n (out ++ more) ≡ out ++ bytes_put f n more
+bytes_from f zero out more = refl
+bytes_from f (suc n) out more =
+  ap (λ out. out ++ [ byte_of f n ]) (bytes_from f n out more) ∙ append_assoc out (bytes_put f n more) [ byte_of f n ]
+
+shot_from : (rows : ℕ) (f : ℕ → ℕ) (out more : List ℕ) → shot_put rows f (out ++ more) ≡ out ++ shot_put rows f more
+shot_from rows f out more = ap (last_put f rows) (bytes_from f (rows / 2 ^ 3) out more) ∙ last (eqb (rows % 8) 0)
+  where
+    end : List ℕ
+    end = [ byte_of f (rows / 2 ^ 3) % 2 ^ (rows % 8) ]
+    put : List ℕ
+    put = bytes_put f (rows / 2 ^ 3) more
+    last : (b : Bool) → cond b (out ++ put) ((out ++ put) ++ end) ≡ out ++ cond b put (put ++ end)
+    last true = refl
+    last false = append_assoc out put end
+
+pub shots_from : (rows : ℕ) (f : ℕ → ℕ → ℕ) (n : ℕ) (out : List ℕ) → shots_put rows f n out ≡ out ++ shots_put rows f n []
+shots_from rows f zero out = sym (append-nil out)
+shots_from rows f (suc n) out =
+  ap (shot_put rows (f n)) (shots_from rows f n out) ∙ shot_from rows (f n) out (shots_put rows f n [])
+
+-- The writer in `b8`.
+abbrev state : List ℕ → (count payload : ℕ) → Writer
+state out count payload = record (fresh FormatB8) { out = out; count = count; payload = payload }
+
+-- After `q` bytes and `c` bits.
+abbrev after : (f : ℕ → ℕ) → List ℕ → (q c : ℕ) → Writer
+after f out q c = state (bytes_put f q out) c (byte_of f q % 2 ^ c)
+
+pub each : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → P 4 → P 5 → P 6 → P 7 → (c : ℕ) → c < 8 → P c
+each P a _ _ _ _ _ _ _ zero _ = a
+each P _ a _ _ _ _ _ _ (suc zero) _ = a
+each P _ _ a _ _ _ _ _ (suc (suc zero)) _ = a
+each P _ _ _ a _ _ _ _ (suc (suc (suc zero))) _ = a
+each P _ _ _ _ a _ _ _ (suc (suc (suc (suc zero)))) _ = a
+each P _ _ _ _ _ a _ _ (suc (suc (suc (suc (suc zero))))) _ = a
+each P _ _ _ _ _ _ a _ (suc (suc (suc (suc (suc (suc zero)))))) _ = a
+each P _ _ _ _ _ _ _ a (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = a
+each P _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc n)))))))) below = absurd (omega only below)
+
+or_add : (c p d : ℕ) → p < 2 ^ c → d < 2 → bit_or p (d * 2 ^ c) ≡ p + d * 2 ^ c
+or_add c p d small two = bit_or-eq-add p (d * 2 ^ c) (go d two)
+  where
+    go : (d : ℕ) → d < 2 → bit_and p (d * 2 ^ c) ≡ 0
+    go zero _ = ap (bit_and p) (the (0 * 2 ^ c ≡ 0) (omega)) ∙ bit_and-zero p
+    go (suc zero) _ =
+      ap (bit_and p) (the (1 * 2 ^ c ≡ 2 ^ c) (omega)) ∙ bit_and-two-pow c p
+      ∙ ap (λ b. cond b (2 ^ c) 0) (test_bit_def p c ∙ ap (λ n. eqb (n % 2) 1) (div-eq_of_lt small))
+    go (suc (suc n)) below = absurd (omega only below)
+
+digit : (n : ℕ) → cond (not (eqb (n % 2) 0)) 1 0 ≡ n % 2
+digit n = go (n % 2) omega
+  where
+    go : (d : ℕ) → d < 2 → cond (not (eqb d 0)) 1 0 ≡ d
+    go zero _ = refl
+    go (suc zero) _ = refl
+    go (suc (suc n)) below = absurd (omega only below)
+
+-- Bit `q * 8 + c` of a row is bit `c` of its byte `q`.
+bit_in_byte : (f : ℕ → ℕ) (q c : ℕ) → c < 8 → cond (bit_of f (q * 8 + c)) 1 0 ≡ byte_of f q / 2 ^ c % 2
+bit_in_byte f q c below =
+  let lane_is : (q * 8 + c) / 64 ≡ q / 2 ^ 3 = omega only below in
+  let low : bit_and q 7 ≡ q % 8 = bit_and-two-pow-sub-one 3 q in
+  let place : bit_and (q * 8 + c) 63 ≡ bit_and q 7 * 8 + c = bit_and-two-pow-sub-one 6 (q * 8 + c) ∙ omega only (below, low) in
+  let word : ℕ = f (q / 2 ^ 3) in
+  let shifted : word / 2 ^ (bit_and q 7 * 8 + c) ≡ word / 2 ^ (bit_and q 7 * 8) / 2 ^ c =
+    ap (λ n. word / n) (pow-add 2 (bit_and q 7 * 8) c) ∙ sym (div-div-eq-div-mul word (2 ^ (bit_and q 7 * 8)) (2 ^ c)) in
+  ap (λ n. cond (not (eqb n 0)) 1 0)
+    (bit_and-two-pow-sub-one 1 (f ((q * 8 + c) / 64) / 2 ^ bit_and (q * 8 + c) 63))
+  ∙ digit (f ((q * 8 + c) / 64) / 2 ^ bit_and (q * 8 + c) 63)
+  ∙ (λ t. f (lane_is t) / 2 ^ place t % 2)
+  ∙ ap (λ n. n % 2) shifted
+  ∙ cut (word / 2 ^ (bit_and q 7 * 8)) c below
+  where
+    cut : (n c : ℕ) → c < 8 → n / 2 ^ c % 2 ≡ n % 2 ^ 8 / 2 ^ c % 2
+    cut n = each (λ c. n / 2 ^ c % 2 ≡ n % 2 ^ 8 / 2 ^ c % 2) omega omega omega omega omega omega omega omega
+
+payload_is : (f : ℕ → ℕ) (q c : ℕ) → c < 8
+    → bit_or (byte_of f q % 2 ^ c) (cond (bit_of f (q * 8 + c)) 1 0 * 2 ^ c % 2 ^ 8) ≡ byte_of f q % 2 ^ suc c
+payload_is f q c below =
+  let x : ℕ = byte_of f q in
+  ap (λ d. bit_or (x % 2 ^ c) (d * 2 ^ c % 2 ^ 8)) (bit_in_byte f q c below)
+  ∙ ap (bit_or (x % 2 ^ c)) (fits x c below)
+  ∙ or_add c (x % 2 ^ c) (x / 2 ^ c % 2) (small x c below) omega
+  ∙ sum x c below
+  where
+    fits : (x c : ℕ) → c < 8 → x / 2 ^ c % 2 * 2 ^ c % 2 ^ 8 ≡ x / 2 ^ c % 2 * 2 ^ c
+    fits x = each (λ c. x / 2 ^ c % 2 * 2 ^ c % 2 ^ 8 ≡ x / 2 ^ c % 2 * 2 ^ c) omega omega omega omega omega omega omega omega
+    small : (x c : ℕ) → c < 8 → x % 2 ^ c < 2 ^ c
+    small x = each (λ c. x % 2 ^ c < 2 ^ c) omega omega omega omega omega omega omega omega
+    sum : (x c : ℕ) → c < 8 → x % 2 ^ c + x / 2 ^ c % 2 * 2 ^ c ≡ x % 2 ^ suc c
+    sum x = each (λ c. x % 2 ^ c + x / 2 ^ c % 2 * 2 ^ c ≡ x % 2 ^ suc c) omega omega omega omega omega omega omega omega
+
+bit_step : (f : ℕ → ℕ) (out : List ℕ) (m : ℕ)
+    → wrote_bit (after f out (m / 8) (m % 8)) (bit_of f m) ≡ after f out ((m + 1) / 8) ((m + 1) % 8)
+bit_step f out m =
+  ap (λ m. wrote_bit (after f out q c) (bit_of f m)) (the (m ≡ q * 8 + c) (omega))
+  ∙ ap (λ p. cond (eqb (c + 1) 8) (state (bytes_put f q out ++ [ p ]) 0 0) (state (bytes_put f q out) (c + 1) p)) (payload_is f q c omega)
+  ∙ go c refl omega
+  where
+    q : ℕ
+    q = m / 8
+    c : ℕ
+    c = m % 8
+    To : ℕ → Type 0
+    To c =
+      cond (eqb (c + 1) 8) (state (bytes_put f q out ++ [ byte_of f q % 2 ^ suc c ]) 0 0)
+          (state (bytes_put f q out) (c + 1) (byte_of f q % 2 ^ suc c))
+        ≡ after f out ((m + 1) / 8) ((m + 1) % 8)
+    more : (d : ℕ) → m % 8 ≡ d → d < 7 → after f out q (d + 1) ≡ after f out ((m + 1) / 8) ((m + 1) % 8)
+    more d is below = λ t. after f out ((the (m / 8 ≡ (m + 1) / 8) (omega only (is, below))) t) ((the (d + 1 ≡ (m + 1) % 8) (omega only (is, below))) t)
+    full : m % 8 ≡ 7 → To 7
+    full is =
+      (λ t. state (bytes_put f q out ++ [ (the (byte_of f q % 2 ^ 8 ≡ byte_of f q) (omega)) t ]) 0 (sym (mod-one (byte_of f (suc q))) t))
+      ∙ (λ t. after f out ((the (suc q ≡ (m + 1) / 8) (omega only is)) t) ((the (0 ≡ (m + 1) % 8) (omega only is)) t))
+    go : (d : ℕ) → m % 8 ≡ d → d < 8 → To d
+    go d is below = each (λ d. m % 8 ≡ d → To d) (λ is. more 0 is omega) (λ is. more 1 is omega) (λ is. more 2 is omega)
+      (λ is. more 3 is omega) (λ is. more 4 is omega) (λ is. more 5 is omega) (λ is. more 6 is omega) full d below is
+
+bits_step : (f : ℕ → ℕ) (out : List ℕ) (from n : ℕ)
+    → bits_written f from n (after f out (from / 8) (from % 8)) ≡ after f out ((from + n) / 8) ((from + n) % 8)
+bits_step f out from zero = ap (λ m. after f out (m / 8) (m % 8)) (the (from ≡ from + 0) (omega))
+bits_step f out from (suc n) =
+  ap (λ w. wrote_bit w (bit_of f (from + n))) (bits_step f out from n) ∙ bit_step f out (from + n)
+  ∙ ap (λ m. after f out (m / 8) (m % 8)) (the (from + n + 1 ≡ from + suc n) (omega))
+
+bytes_step : (f : ℕ → ℕ) (out : List ℕ) (n : ℕ) → bytes_written f n (state out 0 0) ≡ state (bytes_put f n out) 0 0
+bytes_step f out zero = refl
+bytes_step f out (suc n) = ap (λ w. wrote_byte w (byte_of f n)) (bytes_step f out n)
+
+end_step : (f : ℕ → ℕ) (out : List ℕ) (rows : ℕ) → ended (after f out (rows / 8) (rows % 8)) ≡ state (shot_put rows f out) 0 0
+end_step f out rows = go (rows % 8) omega
+  where
+    Goal : ℕ → Type 0
+    Goal c = ended (after f out (rows / 8) c)
+        ≡ state (cond (eqb c 0) (bytes_put f (rows / 8) out) (bytes_put f (rows / 8) out ++ [ byte_of f (rows / 8) % 2 ^ c ])) 0 0
+    go : (c : ℕ) → c < 8 → Goal c
+    go = each Goal (ap (state (bytes_put f (rows / 8) out) 0) (mod-one (byte_of f (rows / 8)))) refl refl refl refl refl refl refl
+
+shot_bytes : (rows split first second : ℕ) (f : ℕ → ℕ) (out : List ℕ) → split ≤ rows
+    → shot_written rows split first second f (state out 0 0) ≡ state (shot_put rows f out) 0 0
+shot_bytes rows split first second f out within =
+  let low : ℕ = split / 2 ^ 3 * 2 ^ 3 in
+  let start : bytes_written f (split / 2 ^ 3) (state out 0 0) ≡ after f out (low / 8) (low % 8) =
+    bytes_step f out (split / 2 ^ 3)
+    ∙ ap (state (bytes_put f (split / 2 ^ 3) out) 0) (sym (mod-one (byte_of f (split / 2 ^ 3))))
+    ∙ (λ t. after f out ((the (split / 2 ^ 3 ≡ low / 8) (omega)) t) ((the (0 ≡ low % 8) (omega)) t)) in
+  let middle : bits_written f low (split - low) (bytes_written f (split / 2 ^ 3) (state out 0 0)) ≡ after f out (split / 8) (split % 8) =
+    ap (bits_written f low (split - low)) start ∙ bits_step f out low (split - low)
+    ∙ ap (λ m. after f out (m / 8) (m % 8)) (the (low + (split - low) ≡ split) (omega)) in
+  ap (λ w. ended (bits_written f split (rows - split) (begun w second))) middle
+  ∙ ap ended (bits_step f out split (rows - split) ∙ ap (λ m. after f out (m / 8) (m % 8)) (the (split + (rows - split) ≡ rows) (omega only within)))
+  ∙ end_step f out rows
+
+shots_bytes : (rows split first second : ℕ) (f : ℕ → ℕ → ℕ) (n : ℕ) → split ≤ rows
+    → shots_written rows split first second f n (fresh FormatB8) ≡ state (shots_put rows f n []) 0 0
+shots_bytes rows split first second f zero _ = refl
+shots_bytes rows split first second f (suc n) within =
+  ap (shot_written rows split first second (f n)) (shots_bytes rows split first second f n within)
+  ∙ shot_bytes rows split first second (f n) (shots_put rows f n []) within
+
+-- The bytes put for the shots are those that the writer gives.
+pub shots_put_is : (rows split first second : ℕ) (f : ℕ → ℕ → ℕ) (n : ℕ) (old : List ℕ) → split ≤ rows
+    → shots_put rows f n old ≡ old ++ (shots_written rows split first second f n (fresh FormatB8)).out
+shots_put_is rows split first second f n old within =
+  shots_from rows f n old ∙ ap (λ w. old ++ w.out) (sym (shots_bytes rows split first second f n within))

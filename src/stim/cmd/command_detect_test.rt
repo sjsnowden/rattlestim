@@ -1,0 +1,127 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_detect.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `command_detect.test.cc`. Stim runs its whole command line and reads standard output; here the
+//! command is called with its arguments and its standard input. Differences: the deprecation notice of
+//! `--prepend_observables` goes to standard error and is not looked at, and `seeded_detecting` passes `--seed=5`
+//! where Stim passes `--seed 5` as one argument, which is refused and so says nothing about seeds.
+
+#![dialect(Rust)]
+
+use crate::cmd::command_detect::command_detect;
+use crate::gates::gates::GateDataMap;
+use crate::util_bot::test_util::Runner;
+
+fn run_command(words: &[&str], input: &str) -> String {
+    let data = GateDataMap::new();
+    let mut args: Vec<String> = Vec::new();
+    for w in words.iter() {
+        args.push(w.to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let stdin = || Ok::<Vec<u8>, String>(input.as_bytes().to_vec());
+    let result = command_detect::<4, _>(&data, &args, &stdin, &mut |bytes: &[u8]| out.extend_from_slice(bytes));
+    assert!(result.is_ok());
+    String::from_utf8(out).unwrap()
+}
+
+fn detect_basic() {
+    assert!(run_command(&["--detect"], "M 0").trim() == "".trim());
+    assert!(run_command(&["--detect"], "M 0\n\
+    DETECTOR rec[-1]").trim() == "0\n".trim());
+    assert!(run_command(&["--detect"], "X_ERROR(1) 0\n\
+    M 0\n\
+    DETECTOR rec[-1]").trim() == "1\n".trim());
+    assert!(run_command(&["--detect", "2"], "X_ERROR(1) 0\n\
+    M 0\n\
+    DETECTOR rec[-1]").trim() == "1\n1\n".trim());
+    assert!(run_command(&["detect", "--shots", "2"], "X_ERROR(1) 0\n\
+    M 0\n\
+    DETECTOR rec[-1]").trim() == "1\n1\n".trim());
+    assert!(run_command(&["--detect"], "DETECTOR").trim() == "0\n".trim());
+    assert!(run_command(&["--detect"], "X_ERROR(1) 0\n\
+    MR 0\n\
+    DETECTOR rec[-1]").trim() == "1\n".trim());
+    assert!(run_command(&["--detect"], "X_ERROR(1) 0\n\
+    M 0\n\
+    M 0\n\
+    DETECTOR rec[-1] rec[-2]").trim() == "0\n".trim());
+    assert!(run_command(&["--detect"], "X_ERROR(1) 0\n\
+    MR 0\n\
+    MR 0\n\
+    DETECTOR rec[-1] rec[-2]").trim() == "1\n".trim());
+    assert!(run_command(&["--detect"], "M 2\n\
+    M 2\n\
+    REPEAT 3 {\n\
+    R 2\n\
+    CNOT 0 2 1 2\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    M 2\n\
+    }\n\
+    M 0 1\n\
+    OBSERVABLE_INCLUDE(0) rec[-2] rec[-1]").trim() == "000\n".trim());
+    assert!(run_command(&["--detect", "--prepend_observables"], "M 2\n\
+    M 2\n\
+    REPEAT 3 {\n\
+    R 2\n\
+    CNOT 0 2 1 2\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    M 2\n\
+    }\n\
+    M 0 1\n\
+    OBSERVABLE_INCLUDE(0) rec[-2] rec[-1]").trim() == "0000\n".trim());
+    assert!(run_command(&["--detect", "--prepend_observables"], "M 2\n\
+    M 2\n\
+    X_ERROR(1) 0 1\n\
+    REPEAT 3 {\n\
+    R 2\n\
+    CNOT 0 2 1 2\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    M 2\n\
+    }\n\
+    M 0 1\n\
+    OBSERVABLE_INCLUDE(0) rec[-2]").trim() == "1000\n".trim());
+    assert!(run_command(&["--detect", "--append_observables"], "M 2\n\
+    M 2\n\
+    X_ERROR(1) 0 1\n\
+    REPEAT 3 {\n\
+    R 2\n\
+    CNOT 0 2 1 2\n\
+    DETECTOR rec[-1] rec[-2]\n\
+    M 2\n\
+    }\n\
+    M 0 1\n\
+    OBSERVABLE_INCLUDE(0) rec[-2]").trim() == "0001\n".trim());
+}
+
+fn detection_event_simulator_counts_measurements_correctly() {
+    let s = run_command(&["--detect=1000"], "MPP Z8*X9\nDETECTOR rec[-1]");
+    let s = s.as_bytes();
+    let mut zeroes = 0;
+    let mut ones = 0;
+    let mut k = 0;
+    while k < s.len() {
+        zeroes += (s[k] == b'0') as usize;
+        ones += (s[k] == b'1') as usize;
+        assert!(s[k + 1] == b'\n');
+        k += 2;
+    }
+    assert_eq!(zeroes + ones, 1000);
+    assert!(400 < zeroes && zeroes < 600);
+}
+
+const SEEDED: &str = "X_ERROR(0.5) 0\nM 0\nDETECTOR rec[-1]\n";
+
+fn seeded_detecting() {
+    assert!(run_command(&["detect", "--shots=256", "--seed=5"], SEEDED) == run_command(&["detect", "--shots=256", "--seed=5"], SEEDED));
+    assert!(run_command(&["detect", "--shots=256"], SEEDED) != run_command(&["detect", "--shots=256"], SEEDED));
+    assert!(run_command(&["detect", "--shots=256", "--seed=5"], SEEDED) != run_command(&["detect", "--shots=256", "--seed=6"], SEEDED));
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("command_detect.detect_basic");
+    detect_basic();
+    t.start("command_detect.detection_event_simulator_counts_measurements_correctly");
+    detection_event_simulator_counts_measurements_correctly();
+    t.start("command_detect.seeded_detecting");
+    seeded_detecting();
+}

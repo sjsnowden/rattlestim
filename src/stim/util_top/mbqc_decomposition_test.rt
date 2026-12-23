@@ -1,0 +1,154 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/mbqc_decomposition.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `mbqc_decomposition.test.cc`.
+//!
+//! The test asks Stim's `sample_if_circuit_has_stabilizer_flows`, of `has_flow`. What
+//! it needs of that is written out here: the gates' flows mention no observables, and the decompositions have no noise.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::{GateType, GATE_TARGETS_PAIRS};
+use crate::gates::gates::{Gate, GateDataMap};
+use crate::simulators::frame_simulator_util::sample_batch_measurements;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::stabilizers::flow::Flow;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::gate_tableau;
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+use crate::util_top::mbqc_decomposition::mbqc_decomposition;
+
+/// Stim's `Gate::flows`.
+fn flows<const L: usize>(gate: &Gate) -> Vec<Flow<L>>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if gate.has_known_unitary_matrix() {
+        let t = gate_tableau::<L>(gate).unwrap();
+        let mut out = Vec::new();
+        let names: &[(&str, bool, usize)] = if gate.flags & GATE_TARGETS_PAIRS != 0 {
+            &[("X_", true, 0), ("Z_", false, 0), ("_X", true, 1), ("_Z", false, 1)]
+        } else {
+            &[("X", true, 0), ("Z", false, 0)]
+        };
+        for &(text, is_x, k) in names {
+            let half = if is_x { &t.xs } else { &t.zs };
+            out.push(Flow {
+                input: PauliString::from_str(text).unwrap(),
+                output: half.row(k).to_owned_string(),
+                measurements: Vec::new(),
+                observables: Vec::new(),
+            });
+        }
+        return out;
+    }
+    gate.flow_data.iter().map(|text| Flow::from_str(text).unwrap()).collect()
+}
+
+/// Flips the target once for each term of the Pauli string that doesn't hold.
+fn pauli_string_controlled_not<const L: usize>(data: &GateDataMap, control: &PauliString<L>, target: u32, out: &mut Circuit)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for q in 0..control.num_qubits {
+        let name = match (control.xs.get(q), control.zs.get(q)) {
+            (false, false) => continue,
+            (true, false) => "XCX",
+            (false, true) => "ZCX",
+            (true, true) => "YCX",
+        };
+        out.safe_append_u(data, name, &[q as u32, target], &[]).unwrap();
+    }
+    if control.sign {
+        out.safe_append_u(data, "X", &[target], &[]).unwrap();
+    }
+}
+
+/// Whether, from random inputs, the ancilla that collects the flow's parity always ends in zero.
+fn sample_has_flow<const L: usize>(
+    data: &GateDataMap,
+    num_samples: usize,
+    rng: &mut Mt19937_64,
+    circuit: &Circuit,
+    flow: &Flow<L>,
+) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let num_qubits = circuit.count_qubits().max(flow.input.num_qubits).max(flow.output.num_qubits);
+    let num_measurements = circuit.compute_stats(data).num_measurements as usize;
+
+    // Max-mix all the qubits.
+    let mut augmented = Circuit::new();
+    let ancilla = num_qubits as u32;
+    for k in 0..num_qubits {
+        augmented.safe_append_u(data, "X_ERROR", &[k as u32], &[0.5]).unwrap();
+    }
+    for k in 0..num_qubits {
+        augmented.safe_append_u(data, "Z_ERROR", &[k as u32], &[0.5]).unwrap();
+    }
+
+    // Xor input onto ancilla.
+    pauli_string_controlled_not(data, &flow.input, ancilla, &mut augmented);
+    augmented.append(data, circuit);
+    for &m in flow.measurements.iter() {
+        let lookback = if m >= 0 { m - num_measurements as i32 } else { m };
+        let targets = [GateTarget::rec(lookback), GateTarget::qubit(ancilla, false)];
+        augmented.safe_append(data, CircuitInstruction::new(GateType::CX, &[], &targets, "")).unwrap();
+    }
+    // Xor output onto ancilla.
+    pauli_string_controlled_not(data, &flow.output, ancilla, &mut augmented);
+
+    // The ancilla should end up deterministically in |0> if the flow is valid.
+    augmented.safe_append_u(data, "M", &[ancilla], &[]).unwrap();
+
+    let reference = TableauSimulator::<L>::reference_sample_circuit(data, &augmented).unwrap();
+    let w = 64 * L;
+    let num_samples = (num_samples + w - 1) / w * w;
+    let result = sample_batch_measurements::<L>(data, &augmented, &reference, num_samples, rng, false).unwrap();
+
+    result.row(num_measurements).iter().all(|word| word.to_array().iter().all(|v| *v == 0))
+}
+
+fn weight<const L: usize>(p: &PauliString<L>) -> usize
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    (0..p.num_qubits).filter(|&q| p.xs.get(q) || p.zs.get(q)).count()
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    let mut rng = independent_test_rng();
+
+    // Ours: the helper can say no.
+    t.start("mbqc_decomposition_ours.sampling_rejects_a_false_flow");
+    let h = Circuit::from_text(&data, "H 0").unwrap();
+    assert!(sample_has_flow::<1>(&data, 256, &mut rng, &h, &Flow::from_str("X -> Z").unwrap()));
+    assert!(!sample_has_flow::<1>(&data, 256, &mut rng, &h, &Flow::from_str("X -> X").unwrap()));
+    assert!(!sample_has_flow::<1>(&data, 256, &mut rng, &h, &Flow::from_str("X -> -Z").unwrap()));
+
+    t.start("mbqc_decomposition.all_gates");
+    for g in data.items.iter() {
+        if g.id == GateType::NOT_A_GATE {
+            continue;
+        }
+        let Some(decomposition) = mbqc_decomposition(g.id) else {
+            assert!(g.flow_data.is_empty(), "{}", g.name);
+            continue;
+        };
+        assert!(!g.flow_data.is_empty(), "{}", g.name);
+
+        let circuit = Circuit::from_text(&data, decomposition).unwrap();
+        for flow in flows::<1>(g) {
+            if weight(&flow.input) != 0 && weight(&flow.output) != 0 {
+                assert!(sample_has_flow(&data, 256, &mut rng, &circuit, &flow), "{}", g.name);
+            }
+        }
+    }
+}

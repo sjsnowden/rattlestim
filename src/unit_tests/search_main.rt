@@ -1,0 +1,30 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Runs the ported unit tests of the searches. A failed assertion aborts after the test's name was printed.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use stim::search;
+use stim::simulators;
+use stim::util_bot;
+use stim::util_bot::test_util::Runner;
+
+fn main() {
+    let mut t = Runner::new();
+    search::graphlike::edge_test::run(&mut t);
+    search::graphlike::node_test::run(&mut t);
+    search::graphlike::graph_test::run(&mut t);
+    search::graphlike::search_state_test::run(&mut t);
+    search::graphlike::algo_test::run(&mut t);
+    search::hyper::edge_test::run(&mut t);
+    search::hyper::node_test::run(&mut t);
+    search::hyper::graph_test::run(&mut t);
+    search::hyper::search_state_test::run(&mut t);
+    search::hyper::algo_test::run(&mut t);
+    search::sat::wcnf_test::run(&mut t);
+    util_bot::error_decomp_test::run(&mut t);
+    simulators::error_analyzer_test::run(&mut t);
+    simulators::error_analyzer_split_test::run(&mut t);
+    simulators::error_analyzer_decompose_test::run(&mut t);
+    println!("{} tests passed", t.count);
+}

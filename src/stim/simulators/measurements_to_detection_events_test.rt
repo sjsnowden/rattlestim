@@ -1,0 +1,512 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/measurements_to_detection_events.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `measurements_to_detection_events.test.cc`.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::cmd::command_io::Sink;
+use crate::gates::gates::GateDataMap;
+use crate::io::measure_record_reader::Input;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::simulators::measurements_to_detection_events::{
+    measurements_to_detection_events, stream_measurements_to_detection_events,
+};
+use crate::util_bot::test_util::Runner;
+
+fn table<const L: usize>(text: &str, rows: usize, cols: usize) -> SimdBitTable<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    SimdBitTable::from_text(text, rows, cols).unwrap()
+}
+
+fn convert<const L: usize>(
+    data: &GateDataMap,
+    m: &SimdBitTable<L>,
+    sweep: &SimdBitTable<L>,
+    circuit: &str,
+    append: bool,
+    skip: bool,
+) -> SimdBitTable<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let circuit = Circuit::from_text(data, circuit).unwrap();
+    measurements_to_detection_events(data, m, sweep, &circuit, append, skip).unwrap()
+}
+
+/// The streaming conversion of `input` text, returning what it wrote, or `None` if it refused.
+fn stream<const L: usize>(
+    input: &str,
+    in_format: SampleFormat,
+    sweep: Option<(&str, SampleFormat)>,
+    out_format: SampleFormat,
+    circuit: &str,
+    append: bool,
+) -> Option<String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let circuit = Circuit::from_text(&data, circuit).unwrap();
+    let mut input = Input::from_text(input);
+    let mut sweep_input = sweep.map(|(text, _)| Input::from_text(text));
+    let sweep_format = sweep.map_or(SampleFormat::Format01, |(_, f)| f);
+    let mut sink = Sink::new(None).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let result = stream_measurements_to_detection_events::<L, _>(
+        &data,
+        &mut input,
+        in_format,
+        sweep_input.as_mut(),
+        sweep_format,
+        &mut sink,
+        out_format,
+        &circuit,
+        append,
+        false,
+        None,
+        SampleFormat::Format01,
+        &mut |bytes: &[u8]| out.extend_from_slice(bytes),
+    );
+    match result {
+        Ok(()) => Some(String::from_utf8(out).unwrap()),
+        Err(_) => {
+            assert!(out.is_empty());
+            None
+        }
+    }
+}
+
+fn popcnt<const L: usize>(t: &SimdBitTable<L>, row: usize) -> usize
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut n = 0;
+    for k in 0..t.num_minor_bits_padded() {
+        n += t.get(row, k) as usize;
+    }
+    n
+}
+
+fn single_detector_no_sweep_data<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let mut m: SimdBitTable<L> = SimdBitTable::new(1, 256);
+    let sw: SimdBitTable<L> = SimdBitTable::new(0, 256);
+    // Matches false expectation.
+    assert!(convert::<L>(&data, &m, &sw, "M 0\n\
+    DETECTOR rec[-1]", false, false).equals(&table("0", 1, 256)));
+    // Violates true expectation.
+    assert!(convert::<L>(&data, &m, &sw, "M !0\n\
+    DETECTOR rec[-1]", false, false).get(0, 0));
+    assert!(convert::<L>(&data, &m, &sw, "X 0\n\
+    M 0\n\
+    DETECTOR rec[-1]", false, false).get(0, 0));
+    // Violates false expectation.
+    m.set(0, 0, true);
+    assert!(convert::<L>(&data, &m, &sw, "M 0\n\
+    DETECTOR rec[-1]", false, false).get(0, 0));
+    // Matches true expectation.
+    assert!(!convert::<L>(&data, &m, &sw, "M !0\n\
+    DETECTOR rec[-1]", false, false).get(0, 0));
+    assert!(!convert::<L>(&data, &m, &sw, "X 0\n\
+    M 0\n\
+    DETECTOR rec[-1]", false, false).get(0, 0));
+    // Indexing.
+    assert!(!convert::<L>(&data, &m, &sw, "M 0 1\n\
+    DETECTOR rec[-1]", false, false).get(0, 0));
+    assert!(convert::<L>(&data, &m, &sw, "M 0 1\n\
+    DETECTOR rec[-2]", false, false).get(0, 0));
+    assert!(convert::<L>(&data, &m, &sw, "M 0 1\n\
+    DETECTOR rec[-1] rec[-2]", false, false).get(0, 0));
+    assert!(!convert::<L>(&data, &m, &sw, "M 0 1\n\
+    DETECTOR", false, false).get(0, 0));
+}
+
+fn sweep_data<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let mut expected: SimdBitTable<L> = table(
+        "..1.....1\n\
+        111....1.\n\
+        .._1..1..\n\
+        ..1..111.\n\
+        ..1.1..11\n\
+        ..11.....\n\
+        11_......\n\
+        .1_1.....\n\
+        1.1...11.\n\
+        ..1....11\n\
+        11_1..1_1",
+        0,
+        0,
+    );
+    for k in 11..expected.num_major_bits_padded() {
+        expected.set(k, 2, true);
+    }
+    let m: SimdBitTable<L> = table::<L>(
+        ".........1\n\
+        ........1.\n\
+        .......1..\n\
+        ......1...\n\
+        .....1....\n\
+        ....1.....\n\
+        ...1......\n\
+        ..1.......\n\
+        .1........\n\
+        1.........\n\
+        ..........",
+        0,
+        0,
+    )
+    .transposed();
+    let sw: SimdBitTable<L> = table::<L>(
+        "....\n\
+        1...\n\
+        .1..\n\
+        ..1.\n\
+        ...1\n\
+        ....\n\
+        1...\n\
+        .1..\n\
+        ..1.\n\
+        ...1\n\
+        1111",
+        0,
+        0,
+    )
+    .transposed();
+    let got = convert::<L>(&data, &m, &sw, "CNOT sweep[0] 1 sweep[0] 2\n\
+    CNOT sweep[1] 3 sweep[1] 4\n\
+    CNOT sweep[3] 8 sweep[3] 9\n\
+    CNOT sweep[2] 8 sweep[2] 7\n\
+    X 3\n\
+    X_ERROR(1) 4\n\
+    M 0 1 2 3 4 5 6 7 8 9\n\
+    DETECTOR rec[-9]\n\
+    DETECTOR rec[-8]\n\
+    DETECTOR rec[-7]\n\
+    DETECTOR rec[-6]\n\
+    DETECTOR rec[-5]\n\
+    DETECTOR rec[-4]\n\
+    DETECTOR rec[-3]\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]", false, false);
+    assert!(got.transposed().equals(&expected));
+}
+
+fn empty_cases<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let m: SimdBitTable<L> = SimdBitTable::new(256, 256);
+    let sw: SimdBitTable<L> = SimdBitTable::new(0, 256);
+    let got = convert::<L>(&data, &m, &sw, "", false, false);
+    assert_eq!(got.num_major_bits_padded(), 0);
+    assert_eq!(got.num_minor_bits_padded(), 256);
+    let got = convert::<L>(&data, &m, &sw, "X 0\n\
+    M 0", false, false);
+    assert_eq!(got.num_major_bits_padded(), 0);
+    assert_eq!(got.num_minor_bits_padded(), 256);
+}
+
+fn big_shots<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let m: SimdBitTable<L> = SimdBitTable::new(256, 512);
+    let sw: SimdBitTable<L> = SimdBitTable::new(0, 512);
+    let got = convert::<L>(&data, &m, &sw, "M 0 !1\n\
+    REPEAT 50 {\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]\n\
+    }", false, false);
+    assert_eq!(popcnt(&got, 0), 0);
+    assert_eq!(popcnt(&got, 1), 512);
+    assert_eq!(popcnt(&got, 2), 0);
+    assert_eq!(popcnt(&got, 3), 512);
+    assert_eq!(popcnt(&got, 98), 0);
+    assert_eq!(popcnt(&got, 99), 512);
+    assert_eq!(popcnt(&got, 100), 0);
+    assert_eq!(popcnt(&got, 101), 0);
+}
+
+fn big_data<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let m: SimdBitTable<L> = SimdBitTable::new(512, 256);
+    let sw: SimdBitTable<L> = SimdBitTable::new(0, 256);
+    let got = convert::<L>(&data, &m, &sw, "M 0 !1\n\
+    REPEAT 200 {\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]\n\
+    }", false, false);
+    assert_eq!(popcnt(&got, 0), 0);
+    assert_eq!(popcnt(&got, 1), 256);
+    assert_eq!(popcnt(&got, 2), 0);
+    assert_eq!(popcnt(&got, 3), 256);
+    assert_eq!(popcnt(&got, 398), 0);
+    assert_eq!(popcnt(&got, 399), 256);
+    assert_eq!(popcnt(&got, 400), 0);
+    assert_eq!(popcnt(&got, 401), 0);
+}
+
+fn append_observables<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let m: SimdBitTable<L> = SimdBitTable::new(256, 256);
+    let sw: SimdBitTable<L> = SimdBitTable::new(0, 256);
+    let min_bits = 64 * L;
+
+    // Appended.
+    let got = convert::<L>(&data, &m, &sw, "X 0\n\
+    M 0\n\
+    OBSERVABLE_INCLUDE(9) rec[-1]", true, false);
+    assert_eq!(got.num_major_bits_padded(), min_bits);
+    assert_eq!(got.num_minor_bits_padded(), 256);
+    assert_eq!(got.get(0, 0), false);
+    assert_eq!(got.get(1, 0), false);
+    assert_eq!(got.get(9, 0), true);
+    assert_eq!(got.get(11, 0), false);
+    let got = convert::<L>(&data, &m, &sw, "X 0\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    OBSERVABLE_INCLUDE(9) rec[-1]\n\
+    DETECTOR rec[-1]", true, false);
+    assert_eq!(got.num_major_bits_padded(), min_bits);
+    assert_eq!(got.num_minor_bits_padded(), 256);
+    assert_eq!(got.get(0, 0), true);
+    assert_eq!(got.get(1, 0), true);
+    assert_eq!(got.get(9, 0), false);
+    assert_eq!(got.get(11, 0), true);
+    // Not appended.
+    let got = convert::<L>(&data, &m, &sw, "X 0\n\
+    M 0\n\
+    OBSERVABLE_INCLUDE(9) rec[-1]", false, false);
+    assert_eq!(got.num_major_bits_padded(), 0);
+    assert_eq!(got.num_minor_bits_padded(), 256);
+    let got = convert::<L>(&data, &m, &sw, "X 0\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    OBSERVABLE_INCLUDE(9) rec[-1]\n\
+    DETECTOR rec[-1]", false, false);
+    assert_eq!(got.get(0, 0), true);
+    assert_eq!(got.get(1, 0), true);
+    assert_eq!(got.get(9, 0), false);
+    assert_eq!(got.get(11, 0), false);
+}
+
+fn file_01_to_dets_no_obs<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(stream::<L>("0\n0\n1\n", SampleFormat::Format01, None, SampleFormat::FormatDets, "X 0\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    OBSERVABLE_INCLUDE(9) rec[-1]\n\
+    DETECTOR\n\
+    DETECTOR rec[-1]", false) == Some("shot D0 D2\nshot D0 D2\nshot\n").map(|s: &str| s.to_string()));
+}
+
+fn file_01_to_dets_yes_obs<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(stream::<L>("0\n0\n1\n", SampleFormat::Format01, None, SampleFormat::FormatDets, "X 0\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    OBSERVABLE_INCLUDE(9) rec[-1]\n\
+    DETECTOR\n\
+    DETECTOR rec[-1]", true) == Some("shot D0 D2 L9\nshot D0 D2 L9\nshot\n").map(|s: &str| s.to_string()));
+}
+
+fn with_error_propagation<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(stream::<L>("00\n00\n00\n00\n00\n00\n01\n01\n11\n11\n", SampleFormat::Format01, Some(("0000\n1000\n0100\n0010\n0001\n1111\n0000\n1111\n0000\n1111\n", SampleFormat::Format01)), SampleFormat::FormatDets, "CX sweep[0] 0\n\
+    CX sweep[1] 1\n\
+    CZ sweep[2] 0\n\
+    CZ sweep[3] 1\n\
+    H 0 1\n\
+    CZ 0 1\n\
+    M 0\n\
+    MX 1\n\
+    DETECTOR rec[-1] rec[-2]", true) == Some("shot\nshot\nshot D0\nshot\nshot\nshot D0\nshot D0\nshot\nshot\nshot D0\n").map(|s: &str| s.to_string()));
+}
+
+fn many_shots<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = String::new();
+    let mut expected = String::new();
+    for _k in 0..500 {
+        input.push_str("0\n1\n");
+        expected.push_str("shot D0 D1\nshot\n");
+    }
+    assert!(stream::<L>(&input, SampleFormat::Format01, None, SampleFormat::FormatDets, "X 0\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    DETECTOR rec[-1]", true) == Some(expected.as_str()).map(|s: &str| s.to_string()));
+}
+
+fn many_measurements_and_detectors<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut input = String::new();
+    let mut expected = "shot".to_string();
+    for k in 0..500 {
+        input.push_str("01");
+        expected.push_str(&format!(" D{}", 2 * k + 1));
+    }
+    expected.push('\n');
+    input.push('\n');
+    assert!(stream::<L>(&input, SampleFormat::Format01, None, SampleFormat::FormatDets, "REPEAT 500 {\n\
+    M 0 1\n\
+    DETECTOR rec[-2]\n\
+    DETECTOR rec[-1]\n\
+    }", true) == Some(expected.as_str()).map(|s: &str| s.to_string()));
+}
+
+fn file_01_to_01_yes_obs<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(stream::<L>("0\n0\n1\n", SampleFormat::Format01, None, SampleFormat::Format01, "X 0\n\
+    M 0\n\
+    DETECTOR rec[-1]\n\
+    OBSERVABLE_INCLUDE(9) rec[-1]\n\
+    DETECTOR\n\
+    DETECTOR rec[-1]", true) == Some("1010000000001\n1010000000001\n0000000000000\n").map(|s: &str| s.to_string()));
+}
+
+fn empty_input_01_empty_sweep_b8<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(stream::<L>("", SampleFormat::Format01, Some(("", SampleFormat::FormatB8)), SampleFormat::Format01, "", true) == Some("").map(|s: &str| s.to_string()));
+}
+
+fn some_input_01_empty_sweep_b8<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(stream::<L>("\n\n", SampleFormat::Format01, Some(("", SampleFormat::FormatB8)), SampleFormat::Format01, "", true) == Some("\n\n").map(|s: &str| s.to_string()));
+}
+
+fn empty_input_b8_empty_sweep_b8<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(stream::<L>("", SampleFormat::FormatB8, Some(("", SampleFormat::FormatB8)), SampleFormat::Format01, "", true) == None.map(|s: &str| s.to_string()));
+}
+
+pub fn run(t: &mut Runner) {
+    t.start_at_width("measurements_to_detection_events.single_detector_no_sweep_data", 64);
+    single_detector_no_sweep_data::<1>();
+    t.start_at_width("measurements_to_detection_events.single_detector_no_sweep_data", 128);
+    single_detector_no_sweep_data::<2>();
+    t.start_at_width("measurements_to_detection_events.single_detector_no_sweep_data", 256);
+    single_detector_no_sweep_data::<4>();
+    t.start_at_width("measurements_to_detection_events.sweep_data", 64);
+    sweep_data::<1>();
+    t.start_at_width("measurements_to_detection_events.sweep_data", 128);
+    sweep_data::<2>();
+    t.start_at_width("measurements_to_detection_events.sweep_data", 256);
+    sweep_data::<4>();
+    t.start_at_width("measurements_to_detection_events.empty_cases", 64);
+    empty_cases::<1>();
+    t.start_at_width("measurements_to_detection_events.empty_cases", 128);
+    empty_cases::<2>();
+    t.start_at_width("measurements_to_detection_events.empty_cases", 256);
+    empty_cases::<4>();
+    t.start_at_width("measurements_to_detection_events.big_shots", 64);
+    big_shots::<1>();
+    t.start_at_width("measurements_to_detection_events.big_shots", 128);
+    big_shots::<2>();
+    t.start_at_width("measurements_to_detection_events.big_shots", 256);
+    big_shots::<4>();
+    t.start_at_width("measurements_to_detection_events.big_data", 64);
+    big_data::<1>();
+    t.start_at_width("measurements_to_detection_events.big_data", 128);
+    big_data::<2>();
+    t.start_at_width("measurements_to_detection_events.big_data", 256);
+    big_data::<4>();
+    t.start_at_width("measurements_to_detection_events.append_observables", 64);
+    append_observables::<1>();
+    t.start_at_width("measurements_to_detection_events.append_observables", 128);
+    append_observables::<2>();
+    t.start_at_width("measurements_to_detection_events.append_observables", 256);
+    append_observables::<4>();
+    t.start_at_width("measurements_to_detection_events.file_01_to_dets_no_obs", 64);
+    file_01_to_dets_no_obs::<1>();
+    t.start_at_width("measurements_to_detection_events.file_01_to_dets_no_obs", 128);
+    file_01_to_dets_no_obs::<2>();
+    t.start_at_width("measurements_to_detection_events.file_01_to_dets_no_obs", 256);
+    file_01_to_dets_no_obs::<4>();
+    t.start_at_width("measurements_to_detection_events.file_01_to_dets_yes_obs", 64);
+    file_01_to_dets_yes_obs::<1>();
+    t.start_at_width("measurements_to_detection_events.file_01_to_dets_yes_obs", 128);
+    file_01_to_dets_yes_obs::<2>();
+    t.start_at_width("measurements_to_detection_events.file_01_to_dets_yes_obs", 256);
+    file_01_to_dets_yes_obs::<4>();
+    t.start_at_width("measurements_to_detection_events.with_error_propagation", 64);
+    with_error_propagation::<1>();
+    t.start_at_width("measurements_to_detection_events.with_error_propagation", 128);
+    with_error_propagation::<2>();
+    t.start_at_width("measurements_to_detection_events.with_error_propagation", 256);
+    with_error_propagation::<4>();
+    t.start_at_width("measurements_to_detection_events.many_shots", 64);
+    many_shots::<1>();
+    t.start_at_width("measurements_to_detection_events.many_shots", 128);
+    many_shots::<2>();
+    t.start_at_width("measurements_to_detection_events.many_shots", 256);
+    many_shots::<4>();
+    t.start_at_width("measurements_to_detection_events.many_measurements_and_detectors", 64);
+    many_measurements_and_detectors::<1>();
+    t.start_at_width("measurements_to_detection_events.many_measurements_and_detectors", 128);
+    many_measurements_and_detectors::<2>();
+    t.start_at_width("measurements_to_detection_events.many_measurements_and_detectors", 256);
+    many_measurements_and_detectors::<4>();
+    t.start_at_width("measurements_to_detection_events.file_01_to_01_yes_obs", 64);
+    file_01_to_01_yes_obs::<1>();
+    t.start_at_width("measurements_to_detection_events.file_01_to_01_yes_obs", 128);
+    file_01_to_01_yes_obs::<2>();
+    t.start_at_width("measurements_to_detection_events.file_01_to_01_yes_obs", 256);
+    file_01_to_01_yes_obs::<4>();
+    t.start_at_width("measurements_to_detection_events.empty_input_01_empty_sweep_b8", 64);
+    empty_input_01_empty_sweep_b8::<1>();
+    t.start_at_width("measurements_to_detection_events.empty_input_01_empty_sweep_b8", 128);
+    empty_input_01_empty_sweep_b8::<2>();
+    t.start_at_width("measurements_to_detection_events.empty_input_01_empty_sweep_b8", 256);
+    empty_input_01_empty_sweep_b8::<4>();
+    t.start_at_width("measurements_to_detection_events.some_input_01_empty_sweep_b8", 64);
+    some_input_01_empty_sweep_b8::<1>();
+    t.start_at_width("measurements_to_detection_events.some_input_01_empty_sweep_b8", 128);
+    some_input_01_empty_sweep_b8::<2>();
+    t.start_at_width("measurements_to_detection_events.some_input_01_empty_sweep_b8", 256);
+    some_input_01_empty_sweep_b8::<4>();
+    t.start_at_width("measurements_to_detection_events.empty_input_b8_empty_sweep_b8", 64);
+    empty_input_b8_empty_sweep_b8::<1>();
+    t.start_at_width("measurements_to_detection_events.empty_input_b8_empty_sweep_b8", 128);
+    empty_input_b8_empty_sweep_b8::<2>();
+    t.start_at_width("measurements_to_detection_events.empty_input_b8_empty_sweep_b8", 256);
+    empty_input_b8_empty_sweep_b8::<4>();
+}

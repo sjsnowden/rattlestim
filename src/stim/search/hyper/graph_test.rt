@@ -1,0 +1,82 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/hyper/graph.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/hyper/graph.test.cc`.
+
+use crate::util_bot::test_util::Runner;
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::dem::dem_instruction::{DemInstruction, DemTarget};
+use crate::mem::sparse_xor_vec::SparseXorVec;
+use crate::search::graphlike::edge::ObsMask;
+use crate::search::hyper::{edge::Edge, graph::Graph, node::Node};
+
+fn om(v: u64) -> ObsMask {
+    let mut m = ObsMask::new(64);
+    for k in 0..64 {
+        if (v >> k) & 1 == 1 {
+            m.set(k, true);
+        }
+    }
+    m
+}
+
+fn dem(text: &str) -> DetectorErrorModel {
+    DetectorErrorModel::from_text(text).unwrap()
+}
+
+fn targets(model: &DetectorErrorModel) -> Vec<DemTarget> {
+    let mut out = Vec::new();
+    model.iter_flatten_error_instructions(&mut |e: DemInstruction<'_>| out.extend_from_slice(e.target_data));
+    out
+}
+
+fn s(items: &[u64]) -> SparseXorVec<u64> {
+    let mut out = SparseXorVec::new();
+    out.xor_sorted_items(items);
+    out
+}
+
+fn n(edges: &[(&[u64], u64)]) -> Node {
+    Node { edges: edges.iter().map(|&(a, b)| Edge { nodes: s(a), crossing_observable_mask: om(b) }).collect() }
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("search_hyper_graph.equality");
+    equality();
+    t.start("search_hyper_graph.add_edge_from_dem_targets");
+    add_edge();
+    t.start("search_hyper_graph.str");
+    graph_str();
+    t.start("search_hyper_graph.from_dem");
+    from_dem();
+}
+
+fn equality() {
+    assert!(Graph::new(1, 64).equals(&Graph::new(1, 64)));
+    assert!(!Graph::new(1, 64).equals(&Graph::new(2, 64)));
+    assert!(!Graph::new(1, 64).equals(&Graph::new(1, 32)));
+    let a = Graph::new(1, 64);
+    let mut b = Graph::new(1, 64);
+    assert!(a.equals(&b));
+    b.distance_1_error_mask.set(0, true);
+    assert!(!a.equals(&b));
+}
+
+fn add_edge() {
+    let mut g = Graph::new(3, 64);
+    g.add_edge_from_dem_targets(&targets(&dem("error(0.01) D0 D1 L3 ^ D0\n")), usize::MAX);
+    assert!(g.equals(&Graph::from_parts(vec![n(&[]), n(&[(&[1], 8)]), n(&[])], 64, om(0))));
+    g.add_edge_from_dem_targets(&targets(&dem("error(0.01) D0 D1 D2 L0\n")), usize::MAX);
+    assert!(g.equals(&Graph::from_parts(vec![n(&[(&[0, 1, 2], 1)]), n(&[(&[1], 8), (&[0, 1, 2], 1)]), n(&[(&[0, 1, 2], 1)])], 64, om(0))));
+}
+
+fn graph_str() {
+    let g = Graph::from_parts(vec![n(&[]), n(&[(&[1], 0), (&[1, 3], 32)]), n(&[]), n(&[(&[1, 3], 32)])], 64, om(0));
+    assert!(g.str() == "0:\n1:\n    [boundary] D1\n    D1 D3 L5\n2:\n3:\n    D1 D3 L5\n");
+}
+
+fn from_dem() {
+    let model = dem("error(0.1) D0\nrepeat 3 {\n    error(0.1) D0 D1\n    shift_detectors 1\n}\nerror(0.1) D0 L7\nerror(0.1) D2 ^ D3 D4 L2\ndetector D5\n");
+    assert!(Graph::from_dem(&model, usize::MAX).equals(&Graph::from_parts(vec![n(&[(&[0], 0), (&[0, 1], 0)]), n(&[(&[0, 1], 0), (&[1, 2], 0)]), n(&[(&[1, 2], 0), (&[2, 3], 0)]), n(&[(&[2, 3], 0), (&[3], 128)]), n(&[]), n(&[(&[5, 6, 7], 4)]), n(&[(&[5, 6, 7], 4)]), n(&[(&[5, 6, 7], 4)]), n(&[])], 8, om(0))));
+    assert!(Graph::from_dem(&model, 2).equals(&Graph::from_parts(vec![n(&[(&[0], 0), (&[0, 1], 0)]), n(&[(&[0, 1], 0), (&[1, 2], 0)]), n(&[(&[1, 2], 0), (&[2, 3], 0)]), n(&[(&[2, 3], 0), (&[3], 128)]), n(&[]), n(&[]), n(&[]), n(&[]), n(&[])], 8, om(0))));
+    assert!(Graph::from_dem(&model, 1).equals(&Graph::from_parts(vec![n(&[(&[0], 0)]), n(&[]), n(&[]), n(&[(&[3], 128)]), n(&[]), n(&[]), n(&[]), n(&[]), n(&[])], 8, om(0))));
+}

@@ -1,0 +1,225 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+mod Shots where
+
+-- The loop that flips the reference sample into each shot's row, lane by lane.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, [], bit_xor, cond, ltb, drop, inl, inr, length, min, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with
+from Rattle.core.specs.Numbers.Simd use u64, zip_with
+from Rattle.speedups.specs use HasRow, Width, Word, cell, lane, flip_reference, row, steps, with_row, xored
+from Rattle.speedups.types use memory-SimdBits, memory-SimdBitTable
+from Rattle.speedups.crate.proofs.Blocks use Wide
+from Rattle.speedups.crate.proofs.Facts use get_inside
+from Rattle.speedups.crate.proofs.Turning use lane_digits
+from native.Bits use bit_xor-zero
+from native.Decide use ℕ_discrete
+from native.List use
+    get_or, get_or-append, get_or-append_right, get_or-drop, get_or-eq_default, get_or-take, length-append, length-drop,
+    length-take
+from native.Nat use mul-le-mul_right
+from std.Path use ap, sym, ◌∙◌
+
+pub length_xored : (a b : List Word) → length (xored a b) ≡ length a
+length_xored [] _ = refl
+length_xored (x ∷ a) [] = refl
+length_xored (x ∷ a) (y ∷ b) = grind only (length_xored a b)
+
+pub xored_at : (a b : List Word) (c : ℕ) → c < length a → c < length b
+    → get_or (xored a b) c [] ≡ zip_with u64.xor (get_or a c []) (get_or b c [])
+xored_at [] _ c below _ = absurd (omega only below)
+xored_at (x ∷ a) [] c _ below = absurd (omega only below)
+xored_at (x ∷ a) (y ∷ b) zero _ _ = refl
+xored_at (x ∷ a) (y ∷ b) (suc c) in_a in_b = xored_at a b c (omega only in_a) (omega only in_b)
+
+-- A list with its middle, from `s` up to `e`, replaced by a list of the same length.
+abbrev pub replaced : List Word → List Word → (s e : ℕ) → List Word
+replaced ws new s e = take s (take e ws) ++ new ++ drop e ws
+
+front : (ws : List Word) (s e : ℕ) → s ≤ e → e ≤ length ws → length (take s (take e ws)) ≡ s
+front ws s e order within = grind only (order, within, length-take)
+
+both : (ws new : List Word) (s e : ℕ) → s ≤ e → e ≤ length ws → length new ≡ e - s
+    → length (take s (take e ws) ++ new) ≡ e
+both ws new s e order within size =
+  length-append (take s (take e ws)) new ∙ omega only (front ws s e order within, size, order)
+
+in_middle : (ws new : List Word) (s e c : ℕ) → s + c < e → e ≤ length ws → length new ≡ e - s
+    → get_or (replaced ws new s e) (s + c) [] ≡ get_or new c []
+in_middle ws new s e c below within size =
+  let order : s ≤ e = omega only below in
+  get_or-append (take s (take e ws) ++ new) (drop e ws) [] (s + c)
+    (omega only (both ws new s e order within size, below))
+  ∙ get_or-append_right (take s (take e ws)) new [] (s + c) (omega only (front ws s e order within))
+  ∙ ap (λ n. get_or new n []) (omega only (front ws s e order within))
+
+in_front : (ws new : List Word) (s e i : ℕ) → i < s → s ≤ e → e ≤ length ws → length new ≡ e - s
+    → get_or (replaced ws new s e) i [] ≡ get_or ws i []
+in_front ws new s e i below order within size =
+  get_or-append (take s (take e ws) ++ new) (drop e ws) [] i
+    (omega only (both ws new s e order within size, below, order))
+  ∙ get_or-append (take s (take e ws)) new [] i (omega only (front ws s e order within, below))
+  ∙ get_or-take s (take e ws) i [] below
+  ∙ get_or-take e ws i [] (omega only (below, order))
+
+in_back : (ws new : List Word) (s e i : ℕ) → s ≤ e → e ≤ i → e ≤ length ws → length new ≡ e - s
+    → get_or (replaced ws new s e) i [] ≡ get_or ws i []
+in_back ws new s e i order from within size =
+  get_or-append_right (take s (take e ws) ++ new) (drop e ws) [] i
+    (omega only (both ws new s e order within size, from))
+  ∙ get_or-drop e ws (i - length (take s (take e ws) ++ new)) []
+  ∙ ap (λ n. get_or ws n []) (omega only (both ws new s e order within size, from))
+
+length_replaced : (ws new : List Word) (s e : ℕ) → s ≤ e → e ≤ length ws → length new ≡ e - s
+    → length (replaced ws new s e) ≡ length ws
+length_replaced ws new s e order within size =
+  length-append (take s (take e ws) ++ new) (drop e ws)
+  ∙ omega only (both ws new s e order within size, length-drop e ws, within)
+
+-- Word `c` of a row after the reference sample is flipped in.
+abbrev pub mixed : List Word → (c : ℕ) → Word → Word
+mixed reference c word = cond (ltb c (length reference)) (zip_with u64.xor word (get_or reference c [])) word
+
+abbrev pub new_row : (reference R : List Word) → List Word
+new_row reference R = xored (take (length reference) R) reference ++ drop (length reference) R
+
+length_new_row : (reference R : List Word) → length reference ≤ length R → length (new_row reference R) ≡ length R
+length_new_row reference R fits =
+  length-append (xored (take (length reference) R) reference) (drop (length reference) R)
+  ∙ omega only (length_xored (take (length reference) R) reference, length-take (length reference) R,
+      length-drop (length reference) R, fits)
+
+new_row_at : (reference R : List Word) (c : ℕ) → length reference ≤ length R → c < length R
+    → get_or (new_row reference R) c [] ≡ mixed reference c (get_or R c [])
+new_row_at reference R c fits below = go omega
+  where
+    n : ℕ
+    n = length reference
+    size : length (xored (take n R) reference) ≡ n
+    size = length_xored (take n R) reference ∙ grind only (length-take, fits)
+    go : (c < n) ⊎ (n ≤ c) → get_or (new_row reference R) c [] ≡ mixed reference c (get_or R c [])
+    go (inl low) =
+      get_or-append (xored (take n R) reference) (drop n R) [] c (omega only (size, low))
+      ∙ xored_at (take n R) reference c (omega only (size, low, length_xored (take n R) reference)) low
+      ∙ ap (λ word. zip_with u64.xor word (get_or reference c [])) (get_or-take n R c [] low)
+      ∙ grind only low
+    go (inr high) =
+      get_or-append_right (xored (take n R) reference) (drop n R) [] c (omega only (size, high))
+      ∙ get_or-drop n R (c - length (xored (take n R) reference)) []
+      ∙ ap (λ i. get_or R i []) {y = c} (omega only (size, high))
+      ∙ grind only high
+
+-- After `count` shots: the shape, the words of the rows done, and those of the rest.
+pub record Flipped (reference : List Word) (count : ℕ) (before after : memory-SimdBitTable) : Type 0 where
+  pub minor : after.num_simd_words_minor ≡ before.num_simd_words_minor
+  pub size : length after.«data».words ≡ length before.«data».words
+  pub done : (r c : ℕ) → r < count → c < before.num_simd_words_minor
+    → get_or after.«data».words (r * before.num_simd_words_minor + c) []
+      ≡ mixed reference c (get_or before.«data».words (r * before.num_simd_words_minor + c) [])
+  pub rest : (r c : ℕ) → count ≤ r → c < before.num_simd_words_minor
+    → get_or after.«data».words (r * before.num_simd_words_minor + c) []
+      ≡ get_or before.«data».words (r * before.num_simd_words_minor + c) []
+
+one_flipped : (reference : memory-SimdBits) (count : ℕ) (before now : memory-SimdBitTable)
+    → length reference.words ≤ before.num_simd_words_minor → HasRow before count
+    → Flipped reference.words count before now → Flipped reference.words (suc count) before (flip_reference reference count now)
+one_flipped reference count before now fits inside so_far = record {
+    minor = so_far.minor;
+    size = length_replaced words new s e order within sized ∙ so_far.size;
+    done = done;
+    rest = λ r c from below. other r c (inr (omega only from)) below ∙ so_far.rest r c (omega only from) below;
+  }
+  where
+    M : ℕ
+    M = before.num_simd_words_minor
+    words : List Word
+    words = now.«data».words
+    s : ℕ
+    s = count * now.num_simd_words_minor
+    e : ℕ
+    e = (count + 1) * now.num_simd_words_minor
+    new : List Word
+    new = new_row reference.words (row now count)
+    at_s : s ≡ count * M
+    at_s = ap (λ m. count * m) so_far.minor
+    at_e : e ≡ count * M + M
+    at_e = ap (λ m. (count + 1) * m) so_far.minor ∙ omega
+    order : s ≤ e
+    order = omega only (at_s, at_e)
+    within : e ≤ length words
+    within = omega only (at_e, inside, so_far.size)
+    long : length (row now count) ≡ M
+    long = grind only (length-drop, length-take, within, order, at_s, at_e)
+    sized : length new ≡ e - s
+    sized = length_new_row reference.words (row now count) (omega only (long, fits)) ∙ omega only (long, at_s, at_e)
+    here : (c : ℕ) → c < M
+        → get_or (replaced words new s e) (count * M + c) [] ≡ mixed reference.words c (get_or words (count * M + c) [])
+    here c below =
+      ap (λ s'. get_or (replaced words new s e) (s' + c) []) (sym at_s)
+      ∙ in_middle words new s e c (omega only (at_s, at_e, below)) within sized
+      ∙ new_row_at reference.words (row now count) c (omega only (long, fits)) (omega only (long, below))
+      ∙ ap (mixed reference.words c)
+          (get_inside words s e c [] (omega only (at_s, at_e, below)) ∙ ap (λ s'. get_or words (s' + c) []) at_s)
+    other : (r c : ℕ) → (r < count) ⊎ (count + 1 ≤ r) → c < M
+        → get_or (replaced words new s e) (r * M + c) [] ≡ get_or words (r * M + c) []
+    other r c (inl less) below =
+      let far : (r + 1) * M ≤ count * M = mul-le-mul_right M (omega only less) in
+      in_front words new s e (r * M + c) (omega only (far, below, at_s)) order within sized
+    other r c (inr more) below =
+      let far : (count + 1) * M ≤ r * M = mul-le-mul_right M more in
+      in_back words new s e (r * M + c) order (omega only (far, at_e)) within sized
+    done : (r c : ℕ) → r < suc count → c < M
+        → get_or (replaced words new s e) (r * M + c) [] ≡ mixed reference.words c (get_or before.«data».words (r * M + c) [])
+    done r c below in_c = go (omega only below)
+      where
+        go : (r < count) ⊎ (r ≡ count)
+            → get_or (replaced words new s e) (r * M + c) []
+              ≡ mixed reference.words c (get_or before.«data».words (r * M + c) [])
+        go (inl less) = other r c (inl less) in_c ∙ so_far.done r c less in_c
+        go (inr same) =
+          ap (λ r. get_or (replaced words new s e) (r * M + c) []) same
+          ∙ here c in_c
+          ∙ ap (mixed reference.words c) (so_far.rest count c omega in_c)
+          ∙ ap (λ r. mixed reference.words c (get_or before.«data».words (r * M + c) [])) (sym same)
+
+pub flipped : (reference : memory-SimdBits) (count : ℕ) (before : memory-SimdBitTable)
+    → (0 < count → length reference.words ≤ before.num_simd_words_minor)
+    → ((r : ℕ) → r < count → HasRow before r)
+    → Flipped reference.words count before (steps (flip_reference reference) count before)
+flipped reference zero before _ _ = record {
+    minor = refl;
+    size = refl;
+    done = λ r c below _. absurd (omega only below);
+    rest = λ _ _ _ _. refl;
+  }
+flipped reference (suc count) before fits inside =
+  one_flipped reference count before (steps (flip_reference reference) count before) (fits omega) (inside count omega)
+    (flipped reference count before (λ _. fits omega) (λ r below. inside r (omega only below)))
+
+-- The same for one lane.
+pub lane_flipped : (L : ℕ) → Width L → (reference : memory-SimdBits) (count : ℕ) (before after : memory-SimdBitTable)
+    → Flipped reference.words count before after
+    → Wide L before.«data».words → Wide L reference.words
+    → (r u : ℕ) → r < count → HasRow before r → u / L < before.num_simd_words_minor
+    → cell L before.num_simd_words_minor after.«data».words r u
+      ≡ bit_xor (cell L before.num_simd_words_minor before.«data».words r u) (lane L reference.words u)
+lane_flipped L width reference count before after so_far wide_before wide_reference r u below inside low =
+  ap (λ word. get_or word (u % L) 0) (so_far.done r (u / L) below low) ∙ go omega
+  where
+    word : Word
+    word = get_or before.«data».words (r * before.num_simd_words_minor + u / L) []
+    lane_in : u % L < L
+    lane_in = (lane_digits L width u).1
+    go : (u / L < length reference.words) ⊎ (length reference.words ≤ u / L)
+        → get_or (mixed reference.words (u / L) word) (u % L) 0
+          ≡ bit_xor (get_or word (u % L) 0) (get_or (get_or reference.words (u / L) []) (u % L) 0)
+    go (inl there) =
+      let mixes : get_or (mixed reference.words (u / L) word) (u % L) 0
+          ≡ get_or (zip_with u64.xor word (get_or reference.words (u / L) [])) (u % L) 0 = grind only there in
+      mixes
+      ∙ get_or-zip_with u64.xor word (get_or reference.words (u / L) []) (u % L) 0 0 0
+          (omega only (wide_before (r * before.num_simd_words_minor + u / L) (omega only (inside, low)), lane_in))
+          (omega only (wide_reference (u / L) there, lane_in))
+    go (inr absent) =
+      grind only (absent, bit_xor-zero, get_or-eq_default)

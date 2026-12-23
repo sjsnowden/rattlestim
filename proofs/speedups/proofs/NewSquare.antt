@@ -1,0 +1,153 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod NewSquare ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], bit_and, bit_xor, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+use Rattle.speedups.crate.needs as needs
+from Rattle.speedups.crate.proofs.Facts use
+    doubled, far_partner, finished, next_power, round_done, unchanged, in_square, lane_kept, lane_partner, lane_swapped, one_more, ordered,
+    read_first, read_second, same_value, set_pair, which_round
+from Rattle.speedups.specs use Width, Word, exchange_lane, exchange_lanes, log_from, pass, rounds, steps
+from native.Bits use two-pow-pos
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other
+from native.List use get_elem?, get_or, set
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub new-inplace_transpose_square-mul-then-k-eq0-3-allowed {𝓁} :
+    needs.new-inplace_transpose_square-mul-then-k-eq0-3-allowed-goal {𝓁}
+new-inplace_transpose_square-mul-then-k-eq0-3-allowed generics known failed (width, has) =
+  omega only (in_square (known.loop-k.k + 64 * known.loop-b.b) width has
+    (far_partner generics.L known.loop-b.b known.loop-k.k
+      (which_round generics.L known.loop-b.b known.loop-b.invariant.0 width known.loop-b.invariant.1 known.loop-b-test.is)
+      known.loop-k-test.is known.if-k-eq0.is),
+    known.ranges.data-length, failed)
+
+pub new-inplace_transpose_square-add-j-allowed {𝓁} : needs.new-inplace_transpose_square-add-j-allowed-goal {𝓁}
+new-inplace_transpose_square-add-j-allowed generics known failed (width, has) =
+  omega only (in_square (known.loop-k.k + 64 * known.loop-b.b) width has
+    (far_partner generics.L known.loop-b.b known.loop-k.k
+      (which_round generics.L known.loop-b.b known.loop-b.invariant.0 width known.loop-b.invariant.1 known.loop-b-test.is)
+      known.loop-k-test.is known.if-k-eq0.is),
+    known.ranges.data-length, failed)
+
+pub new-inplace_transpose_square-check_bound-then-lane-ne0-allowed {𝓁} :
+    needs.new-inplace_transpose_square-check_bound-then-lane-ne0-allowed-goal {𝓁}
+new-inplace_transpose_square-check_bound-then-lane-ne0-allowed generics known failed (width, has) =
+  omega only (in_square (known.loop-k.k + 64 * known.loop-b.b) width has
+    (far_partner generics.L known.loop-b.b known.loop-k.k
+      (which_round generics.L known.loop-b.b known.loop-b.invariant.0 width known.loop-b.invariant.1 known.loop-b-test.is)
+      known.loop-k-test.is known.if-k-eq0.is),
+    known.loop-lane.data-keeps_length, known.loop-k.data-keeps_length, known.loop-b.data-keeps_length, known.borrow-transpose_two_passes.length,
+    known.borrow-transpose_two_passes-2.length, known.borrow-transpose_two_passes-3.length, known.j.is, failed)
+
+pub new-inplace_transpose_square-index-data-then-lane-ne0-allowed {𝓁} :
+    needs.new-inplace_transpose_square-index-data-then-lane-ne0-allowed-goal {𝓁}
+new-inplace_transpose_square-index-data-then-lane-ne0-allowed generics known failed (width, has) =
+  omega only (failed, lane_partner generics.L known.loop-b.b known.loop-lane.lane
+    (which_round generics.L known.loop-b.b known.loop-b.invariant.0 width known.loop-b.invariant.1 known.loop-b-test.is)
+    known.loop-lane-test.is)
+
+pub new-inplace_transpose_square-returns-clause-reached {𝓁} :
+    needs.new-inplace_transpose_square-returns-clause-reached-goal {𝓁}
+new-inplace_transpose_square-returns-clause-reached generics known width =
+  known.transpose_two_passes.ensures.reached width
+
+pub new-inplace_transpose_square-check_bound-allowed {𝓁} : needs.new-inplace_transpose_square-check_bound-allowed-goal {𝓁}
+new-inplace_transpose_square-check_bound-allowed generics known failed (width, has) =
+  omega only (in_square known.loop-k.k width has known.loop-k-test.is,
+    known.loop-lane.data-keeps_length, known.loop-k.data-keeps_length, known.loop-b.data-keeps_length,
+    known.borrow-transpose_two_passes.length,
+    known.borrow-transpose_two_passes-2.length, known.borrow-transpose_two_passes-3.length, known.i.is, failed)
+
+pub new-inplace_transpose_square-loop-b-preserved {𝓁} : needs.new-inplace_transpose_square-loop-b-preserved-goal {𝓁}
+new-inplace_transpose_square-loop-b-preserved generics known =
+  (suc known.loop-b.invariant.0,
+    known.b.is ∙ doubled known.loop-b.b known.loop-b.invariant.0 (address_space known.target) known.loop-b.invariant.1
+      (omega only (known.loop-b-test.is, known.mul.passed)),
+    next_power generics.L known.loop-b.b known.loop-b.invariant.0 known.loop-b.invariant.1 known.loop-b-test.is
+      known.loop-b.invariant.2,
+    λ more. round_done generics.L known.args.start known.args.stride known.loop-b.b known.loop-b.invariant.0 known.loop-k.k
+      known.loop-k.«data» known.loop-b.«data» known.borrow-transpose_two_passes-3.new known.loop-b.invariant.1
+      known.loop-k.is-between known.loop-k-test.is (known.loop-k.invariant more) (known.loop-b.invariant.3 more))
+
+pub new-inplace_transpose_square-returns {𝓁} : needs.new-inplace_transpose_square-returns-goal {𝓁}
+new-inplace_transpose_square-returns generics known more =
+  known.end-data
+  ∙ known.loop-b.invariant.3 more
+  ∙ ap (λ n. rounds generics.L known.args.start known.args.stride n known.borrow-transpose_two_passes-3.new)
+    (finished generics.L known.loop-b.b known.loop-b.invariant.0 known.loop-b.invariant.1 known.loop-b.invariant.2
+      known.loop-b-test.is)
+  ∙ ap (rounds generics.L known.args.start known.args.stride (log_from generics.L 0 generics.L))
+    (known.transpose_two_passes-3.ensures.value more
+      ∙ ap (λ words. pass generics.L known.args.start known.args.stride 32 0x00000000FFFFFFFF
+          (pass generics.L known.args.start known.args.stride 16 0x0000FFFF0000FFFF words))
+        (known.transpose_two_passes-2.ensures.value more
+          ∙ ap (λ words. pass generics.L known.args.start known.args.stride 8 0x00FF00FF00FF00FF
+              (pass generics.L known.args.start known.args.stride 4 0x0F0F0F0F0F0F0F0F words))
+            (known.transpose_two_passes.ensures.value more)))
+
+pub new-inplace_transpose_square-loop-lane-preserved {𝓁} : needs.new-inplace_transpose_square-loop-lane-preserved-goal {𝓁}
+new-inplace_transpose_square-loop-lane-preserved generics known more =
+  elim known.if-lane-ne0.branch [
+  | inl way ↦
+      let u : way.element-data.value ≡ X =
+        read_first d i j X Y apart (omega only (way.check_bound.ensures.value, known.loop-lane.data-keeps_length)) (shown i ∙ way.element-data.is) in
+      let v : way.element-data-2.value ≡ Y =
+        read_second d i j X Y (omega only (way.check_bound-then-lane-ne0.ensures.value, known.loop-lane.data-keeps_length)) (shown j ∙ way.element-data-2.is) in
+      let v' : way.element-data-3.value ≡ Y =
+        same_value
+          (sym way.element-data-3.is ∙ at_set_other known.loop-lane.«data» i j way.borrow-index_mut.new
+              (λ same. apart (sym same))
+            ∙ way.element-data-2.is)
+          ∙ v in
+      let first : way.borrow-index_mut.new ≡ set X known.loop-lane.lane way.index-data-then-lane-ne0.result.now =
+        way.index_mut-data.ensures.value.1 ∙ λ t. set (u t) known.loop-lane.lane (way.end-value t) in
+      let second : way.borrow-index_mut-then-lane-ne0.new
+          ≡ set Y (bit_xor known.loop-lane.lane known.loop-b.b) way.index-data.result.now =
+        way.index_mut-data-then-lane-ne0.ensures.value.1
+          ∙ λ t. set (v' t) (bit_xor known.loop-lane.lane known.loop-b.b) (way.end-value-2 t) in
+      way.data-is
+      ∙ (λ t. set (set (known.loop-lane.invariant more t) i (first t)) j (second t))
+      ∙ set_pair d i j X Y _ _ apart
+      ∙ ap put (lane_swapped known.loop-b.b known.loop-lane.lane way.if-lane-ne0.is refl
+        (ap (λ x. get_elem? x known.loop-lane.lane) (sym u) ∙ way.index-data.ensures.value)
+        (ap (λ y. get_elem? y (bit_xor known.loop-lane.lane known.loop-b.b)) (sym v)
+          ∙ way.index-data-then-lane-ne0.ensures.value))
+      ∙ ap (λ count. put (at count)) (sym next)
+  | inr way ↦
+      way.data-is
+      ∙ known.loop-lane.invariant more
+      ∙ ap put (lane_kept known.loop-b.b known.loop-lane.lane way.if-lane-ne0.is refl)
+      ∙ ap (λ count. put (at count)) (sym next)
+  ]
+  where
+    d : List Word
+    d = known.loop-k.«data»
+    i : ℕ
+    i = known.i.result
+    j : ℕ
+    j = known.j.result
+    at : ℕ → Word × Word
+    at count = steps (exchange_lane known.loop-b.b) count (get_or d i [], get_or d j [])
+    X : Word
+    X = (at known.loop-lane.lane).0
+    Y : Word
+    Y = (at known.loop-lane.lane).1
+    put : Word × Word → List Word
+    put both = set (set d i both.0) j both.1
+    shown : (n : ℕ) → get_elem? (set (set d i X) j Y) n ≡ get_elem? known.loop-lane.«data» n
+    shown n = ap (λ l. get_elem? l n) (sym (known.loop-lane.invariant more))
+    apart : i ≢ j
+    apart same = ordered known.args.start known.args.stride known.loop-k.k (64 * known.loop-b.b) more
+      (omega only (known.loop-b.invariant.1, two-pow-pos known.loop-b.invariant.0))
+      (sym known.i.is ∙ same ∙ known.j.is)
+    next : (known.loop-lane.lane + 1) % address_space known.target ≡ known.loop-lane.lane + 1
+    next = mod-eq_of_lt (omega only (known.loop-lane-test.is, known.ranges.generics-L))
+
+pub new-inplace_transpose_square-loop-lane-init {𝓁} : needs.new-inplace_transpose_square-loop-lane-init-goal {𝓁}
+new-inplace_transpose_square-loop-lane-init generics known more =
+  unchanged known.loop-k.«data» known.i.result known.j.result []

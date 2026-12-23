@@ -1,0 +1,282 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+-- Lemmas about the specs, with no goal of the crate in them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false, inl, inr, leb, length,
+    ltb, max, min, not, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same
+from Rattle.speedups.specs use 
+    HasSquare, Shift, Width, Word, both_rows, exchange_lane, exchange_lanes, exchanged_row, exchanged_rows, log_from, rounds, steps
+from native.Bits use bit_and-two-pow, bit_xor-lt-two-pow, lt-two-pow_self, test_bit, test_bit_def, two-pow-pos
+from native.List use
+    drop-set-add, drop-set_of_lt, elements, get_elem?, get_elem?-eq-get_or, get_or, get_or-drop, get_or-take,
+    length-set, set-get_or, set, set-set, set_comm, take-append-drop, take-set, take-set_of_le
+from native.Nat use mod-eq_of_lt, mul-le-mul_right, mul-pos, pow-suc
+from std.List use Perm, append-nil, append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub in_square : {L start stride : ℕ} {words : List Word} (m : ℕ)
+    → Width L → HasSquare L start stride words → m < 64 * L → start + m * stride < length words
+in_square {L} {start} {stride} m _ has below =
+  let most : m * stride ≤ (64 * L - 1) * stride = mul-le-mul_right stride (omega only (below)) in
+  omega only (most, has)
+
+pub clear : (e k : ℕ) → bit_and k (2 ^ e) ≡ 0 → k / 2 ^ e % 2 ≡ 0
+clear e k is = go (test_bit k e) refl
+  where
+    go : (b : Bool) → test_bit k e ≡ b → k / 2 ^ e % 2 ≡ 0
+    go true set_ = absurd (grind only (is, bit_and-two-pow e k, set_, two-pow-pos e))
+    go false clear_ = grind only (test_bit_def k e, clear_)
+
+-- `64 * L` is a multiple of every `2 * shift`.
+pub whole : (L : ℕ) → Width L → (n : ℕ) × (64 * L ≡ 64 * n) × (n ≤ 4)
+whole L (inl is) = (1, omega only is, omega)
+whole L (inr (inl is)) = (2, omega only is, omega)
+whole L (inr (inr is)) = (4, omega only is, omega)
+
+pub partner : (L shift k : ℕ)
+    → Width L → Shift shift → k < 64 * L → bit_and k shift ≡ 0 → k + shift < 64 * L
+partner L shift k width kind below is = go (whole L width) kind
+  where
+    at : (e : ℕ) → shift ≡ 2 ^ e → k / 2 ^ e % 2 ≡ 0
+    at e same = clear e k (ap (bit_and k) (sym same) ∙ is)
+    go : (n : ℕ) × (64 * L ≡ 64 * n) × (n ≤ 4) → Shift shift → k + shift < 64 * L
+    go (n, all, _) (inl same) = let half : k / 1 % 2 ≡ 0 = at 0 same in omega only (half, same, all, below)
+    go (n, all, _) (inr (inl same)) = let half : k / 2 % 2 ≡ 0 = at 1 same in omega only (half, same, all, below)
+    go (n, all, _) (inr (inr (inl same))) =
+      let half : k / 4 % 2 ≡ 0 = at 2 same in omega only (half, same, all, below)
+    go (n, all, _) (inr (inr (inr (inl same)))) =
+      let half : k / 8 % 2 ≡ 0 = at 3 same in omega only (half, same, all, below)
+    go (n, all, _) (inr (inr (inr (inr (inl same))))) =
+      let half : k / 16 % 2 ≡ 0 = at 4 same in omega only (half, same, all, below)
+    go (n, all, _) (inr (inr (inr (inr (inr same))))) =
+      let half : k / 32 % 2 ≡ 0 = at 5 same in omega only (half, same, all, below)
+
+-- The rounds of the last loop, as cases: which `b` are met at which width.
+pub Round : (L b : ℕ) → Type 0
+Round L b = ((L ≡ 2) × (b ≡ 1)) ⊎ ((L ≡ 4) × (b ≡ 1)) ⊎ ((L ≡ 4) × (b ≡ 2))
+
+pub which_round : (L b e : ℕ) → Width L → b ≡ 2 ^ e → b < L → Round L b
+unfolding Round
+which_round L b zero (inl one) is small = absurd (omega only (one, is, small))
+which_round L b zero (inr (inl two)) is small = inl (two, is)
+which_round L b zero (inr (inr four)) is small = inr (inl (four, is))
+which_round L b (suc zero) (inl one) is small = absurd (omega only (one, is, small))
+which_round L b (suc zero) (inr (inl two)) is small = absurd (omega only (two, is, small))
+which_round L b (suc zero) (inr (inr four)) is small = inr (inr (four, is))
+which_round L b (suc (suc e)) width is small = absurd (too_large width)
+  where
+    large : 4 ≤ b
+    large = omega only (is, two-pow-pos e)
+    too_large : Width L → ⊥
+    too_large (inl one) = omega only (one, large, small)
+    too_large (inr (inl two)) = omega only (two, large, small)
+    too_large (inr (inr four)) = omega only (four, large, small)
+
+-- The same for the exchanges of whole lanes.
+pub far_partner : (L b k : ℕ) → Round L b → k < 64 * L → bit_and k (64 * b) ≡ 0 → k + 64 * b < 64 * L
+unfolding Round
+far_partner L b k (inl (two, one)) below is =
+  let half : k / 64 % 2 ≡ 0 = clear 6 k (ap (λ b. bit_and k (64 * b)) (sym one) ∙ is) in
+  omega only (half, two, one, below)
+far_partner L b k (inr (inl (four, one))) below is =
+  let half : k / 64 % 2 ≡ 0 = clear 6 k (ap (λ b. bit_and k (64 * b)) (sym one) ∙ is) in
+  omega only (half, four, one, below)
+far_partner L b k (inr (inr (four, two))) below is =
+  let half : k / 128 % 2 ≡ 0 = clear 7 k (ap (λ b. bit_and k (64 * b)) (sym two) ∙ is) in
+  omega only (half, four, two, below)
+
+pub lane_partner : (L b lane : ℕ) → Round L b → lane < L → bit_xor lane b < L
+unfolding Round
+lane_partner L b lane (inl (two, one)) below =
+  subst (λ b. bit_xor lane b < L) (sym one) (subst (λ L. bit_xor lane 1 < L) (sym two)
+    (bit_xor-lt-two-pow 1 lane 1 (omega only (two, below)) omega))
+lane_partner L b lane (inr (inl (four, one))) below =
+  subst (λ b. bit_xor lane b < L) (sym one) (subst (λ L. bit_xor lane 1 < L) (sym four)
+    (bit_xor-lt-two-pow 2 lane 1 (omega only (four, below)) omega))
+lane_partner L b lane (inr (inr (four, two))) below =
+  subst (λ b. bit_xor lane b < L) (sym two) (subst (λ L. bit_xor lane 2 < L) (sym four)
+    (bit_xor-lt-two-pow 2 lane 2 (omega only (four, below)) omega))
+
+-- How many rounds there were.
+pub rounds_done : (L fuel n e : ℕ)
+    → n ≤ e → e ≤ n + fuel → ((m : ℕ) → m < e → 2 ^ m < L) → L ≤ 2 ^ e → log_from fuel n L ≡ e
+rounds_done L zero n e from to _ _ = omega only (from, to)
+rounds_done L (suc fuel) n e from to before done =
+  go (ltb (2 ^ n) L) refl (λ from. rounds_done L fuel (suc n) e from (omega only to) before done)
+  where
+    go : (t : Bool) → ltb (2 ^ n) L ≡ t → (suc n ≤ e → log_from fuel (suc n) L ≡ e)
+        → cond (ltb (2 ^ n) L) (log_from fuel (suc n) L) n ≡ e
+    go true more rest = ap (λ t. cond t (log_from fuel (suc n) L) n) more ∙ rest (later (omega only from))
+      where
+        later : (n ≡ e) ⊎ (suc n ≤ e) → suc n ≤ e
+        later (inl same) = absurd (grind only (more, done, ap (λ n. 2 ^ n) same))
+        later (inr le) = le
+    go false over _ = ap (λ t. cond t (log_from fuel (suc n) L) n) over ∙ last (omega only from)
+      where
+        last : (n ≡ e) ⊎ (n < e) → n ≡ e
+        last (inl same) = same
+        last (inr less) = absurd (grind only (over, before n less))
+
+pub few_rounds : (L e : ℕ) → ((m : ℕ) → m < e → 2 ^ m < L) → e ≤ L
+few_rounds L zero _ = omega
+few_rounds L (suc e) before = omega only (before e omega, lt-two-pow_self e)
+
+-- ---- Writing two rows over and over
+
+pub set_pair : {A : Type 0} (l : List A) (i j : ℕ) (a b c d : A) → i ≢ j
+    → set (set (set (set l i a) j b) i c) j d ≡ set (set l i c) j d
+set_pair l i j a b c d apart =
+  ap (λ l. set l j d) (set_comm (set l i a) j i b c (λ same. apart (sym same)))
+  ∙ set-set (set (set l i a) i c) j b d
+  ∙ ap (λ l. set l j d) (set-set l i a c)
+
+pub got : {A : Type 0} (l : List A) (i : ℕ) (d : A) {x : A} → get_elem? l i ≡ Some x → get_or l i d ≡ x
+got l i d is = grind only (is, at_bound l i is, get_elem?-eq-get_or l d (at_bound l i is))
+
+pub both_rows_are : {A : Type 0} {none : A} (f g : A → A → A) (i j : ℕ) (rows : List A) {x y : A}
+    → get_elem? rows i ≡ Some x → get_elem? rows j ≡ Some y
+    → both_rows none f g i j rows ≡ set (set rows i (f x y)) j (g x y)
+both_rows_are {none = none} f g i j rows at_i at_j =
+  λ t. set (set rows i (f (got rows i none at_i t) (got rows j none at_j t))) j
+    (g (got rows i none at_i t) (got rows j none at_j t))
+
+pub one_more : {A : Type 0} (step : ℕ → A → A) (k : ℕ) (start : A)
+    → steps step (k + 1) start ≡ step k (steps step k start)
+one_more step k start = let next : k + 1 ≡ suc k = omega in ap (λ n. steps step n start) next
+
+-- A step whose test fails leaves the words, and one whose test holds writes both rows.
+pub skipped : {A : Type 0} (n : ℕ) (a b : A) → n ≢ 0 → cond (eqb n 0) a b ≡ b
+skipped zero a b not_zero = absurd (not_zero refl)
+skipped (suc n) a b _ = grind
+
+pub taken : {A : Type 0} (n : ℕ) (a b : A) → n ≡ 0 → cond (eqb n 0) a b ≡ a
+taken n a b is = ap (λ n. cond (eqb n 0) a b) is
+
+pub both_written : {A : Type 0} {none : A} (f g : A → A → A) {i j i' j' : ℕ} (rows : List A) {x y x' y' : A}
+    → i ≡ i' → j ≡ j' → get_elem? rows i ≡ Some x → get_elem? rows j ≡ Some y → x' ≡ f x y → y' ≡ g x y
+    → set (set rows i x') j y' ≡ both_rows none f g i' j' rows
+both_written {none = none} f g {i} {j} rows i_is j_is at_i at_j x_is y_is =
+  (λ t. set (set rows i (x_is t)) j (y_is t))
+  ∙ sym (both_rows_are f g i j rows at_i at_j)
+  ∙ (λ t. both_rows none f g (i_is t) (j_is t) rows)
+
+-- ---- Writing a word through a slice of its row
+
+pub set_inside : {A : Type 0} (ws : List A) (s e q : ℕ) (v : A) → s + q < e
+    → take s (take e ws) ++ set (drop s (take e ws)) q v ++ drop e ws ≡ set ws (s + q) v
+set_inside ws s e q v below =
+  (λ t. sym (take-set_of_le s (take e ws) (s + q) v omega) t ++ sym (drop-set-add s (take e ws) q v) t ++ drop e ws)
+  ∙ (λ t. take-append-drop s (set (take e ws) (s + q) v) t ++ drop e ws)
+  ∙ (λ t. sym (take-set e ws (s + q) v) t ++ sym (drop-set_of_lt e ws (s + q) v below) t)
+  ∙ take-append-drop e (set ws (s + q) v)
+
+pub get_inside : {A : Type 0} (ws : List A) (s e q : ℕ) (d : A) → s + q < e
+    → get_or (drop s (take e ws)) q d ≡ get_or ws (s + q) d
+get_inside ws s e q d below = get_or-drop s (take e ws) q d ∙ get_or-take e ws (s + q) d below
+
+-- ---- Exchanging lanes
+
+pub lane_kept : (b lane : ℕ) {x y : Word} {p : Word × Word} → bit_and lane b ≡ 0 → (x, y) ≡ steps (exchange_lane b) lane p
+    → (x, y) ≡ steps (exchange_lane b) (lane + 1) p
+lane_kept b lane {x} {y} {p} clear is =
+  sym (taken (bit_and lane b) (x, y) _ clear)
+  ∙ ap (exchange_lane b lane) is
+  ∙ sym (one_more (exchange_lane b) lane p)
+
+pub lane_swapped : (b lane : ℕ) {x y : Word} {p : Word × Word} {a c : ℕ} → bit_and lane b ≢ 0
+    → (x, y) ≡ steps (exchange_lane b) lane p
+    → get_elem? x lane ≡ Some a → get_elem? y (bit_xor lane b) ≡ Some c
+    → (set x lane c, set y (bit_xor lane b) a) ≡ steps (exchange_lane b) (lane + 1) p
+lane_swapped b lane {x} {y} {p} not_clear is at_x at_y =
+  (λ t. (set x lane (sym (got y (bit_xor lane b) 0 at_y) t), set y (bit_xor lane b) (sym (got x lane 0 at_x) t)))
+  ∙ sym (skipped (bit_and lane b) (x, y) _ not_clear)
+  ∙ ap (exchange_lane b lane) is
+  ∙ sym (one_more (exchange_lane b) lane p)
+
+-- Rows `i` and `j` hold `x` and `y`, for different `i` and `j`, and are read back.
+pub read_first : (d : List Word) (i j : ℕ) (x y : Word) {u : Word} → i ≢ j → i < length d
+    → get_elem? (set (set d i x) j y) i ≡ Some u → u ≡ x
+read_first d i j x y apart below at =
+  let same = sym at ∙ at_set_other (set d i x) j i y apart ∙ at_set_same d i x below in cc only same
+
+pub read_second : (d : List Word) (i j : ℕ) (x y : Word) {u : Word} → j < length d
+    → get_elem? (set (set d i x) j y) j ≡ Some u → u ≡ y
+read_second d i j x y below at =
+  let same = sym at ∙ at_set_same (set d i x) j y (grind only (below, length-set d i x)) in cc only same
+
+pub ordered : (start stride k far : ℕ) → 0 < stride → 0 < far → start + k * stride ≢ start + (k + far) * stride
+ordered start stride k far some more same =
+  let apart : 0 < far * stride = mul-pos more some in omega only (apart, same)
+
+-- The first pass reaches the square's last row.
+pub last_row : (L : ℕ) {start stride size : ℕ} → Width L
+    → ((k : ℕ) → k < 64 * L → bit_and k 1 ≡ 0 → start + (k + 1) * stride < size)
+    → start + (64 * L - 1) * stride < size
+last_row L {start} {stride} {size} (inl one) reached =
+  subst (λ L. start + (64 * L - 1) * stride < size) (sym one) (reached 62 (omega only one) refl)
+last_row L {start} {stride} {size} (inr (inl two)) reached =
+  subst (λ L. start + (64 * L - 1) * stride < size) (sym two) (reached 126 (omega only two) refl)
+last_row L {start} {stride} {size} (inr (inr four)) reached =
+  subst (λ L. start + (64 * L - 1) * stride < size) (sym four) (reached 254 (omega only four) refl)
+
+-- ---- The rounds of the last loop
+
+pub finished : (L b e : ℕ) → b ≡ 2 ^ e → ((m : ℕ) → m < e → 2 ^ m < L) → L ≤ b → e ≡ log_from L 0 L
+finished L b e is before done =
+  sym (rounds_done L L 0 e omega (omega only (few_rounds L e before)) before (subst (λ b. L ≤ b) is done))
+
+pub round_done : (L start stride b e k : ℕ) (now middle first : List Word)
+    → b ≡ 2 ^ e → k ≤ 64 * L → 64 * L ≤ k
+    → now ≡ steps (exchange_lanes L start stride b) k middle
+    → middle ≡ rounds L start stride e first
+    → now ≡ rounds L start stride (suc e) first
+round_done L start stride b e k now middle first is most all now_is middle_is =
+  let end : k ≡ 64 * L = omega only (most, all) in
+  now_is ∙ λ t. steps (exchange_lanes L start stride (is t)) (end t) (middle_is t)
+
+pub doubled : (b e size : ℕ) → b ≡ 2 ^ e → b * 2 < size → b * 2 ^ 1 % size ≡ 2 ^ suc e
+doubled b e size is small = mod-eq_of_lt small ∙ grind only (is, pow-suc 2 e)
+
+pub next_power : (L b e : ℕ) → b ≡ 2 ^ e → b < L → ((m : ℕ) → m < e → 2 ^ m < L) → (m : ℕ) → m < suc e → 2 ^ m < L
+next_power L b e is less before m below = go (omega only below)
+  where
+    go : (m < e) ⊎ (m ≡ e) → 2 ^ m < L
+    go (inl earlier) = before m earlier
+    go (inr same) = subst (λ n. n < L) (is ∙ ap (λ n. 2 ^ n) (sym same)) less
+
+pub unchanged : {A : Type 0} (l : List A) (i j : ℕ) (d : A) → l ≡ set (set l i (get_or l i d)) j (get_or l j d)
+unchanged l i j d = sym (set-get_or l j d) ∙ ap (λ m. set m j (get_or l j d)) (sym (set-get_or l i d))
+
+pub same_value : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+same_value is = cc only is
+
+-- ---- exchange_low_indices
+
+pub row_done : (L stride major count next : ℕ) (now middle first : List Word)
+    → next ≡ major + 1 → count ≤ stride → stride ≤ count
+    → now ≡ exchanged_row L stride major count middle
+    → middle ≡ exchanged_rows L stride major first
+    → now ≡ exchanged_rows L stride next first
+row_done L stride major count next now middle first next_is most all now_is middle_is =
+  let end : count ≡ stride = omega only (most, all) in
+  now_is
+  ∙ (λ t. exchanged_row L stride major (end t) (middle_is t))
+  ∙ sym (one_more (λ major_high. exchanged_row L stride major_high stride) major first)
+  ∙ ap (λ n. exchanged_rows L stride n first) (sym next_is)
+
+pub row_reached : (L stride major count next size : ℕ) → Width L → 0 < stride → next ≡ major + 1 → stride ≤ count
+    → (major * 64 * L + 0) * stride + (count - 1) + (64 * L - 1) * stride < size
+    → next * (64 * L) * stride ≤ size
+row_reached L stride major count next size width some next_is all reached = go width
+  where
+    at : (w : ℕ) → L ≡ w → (major * 64 * w + 0) * stride + (count - 1) + (64 * w - 1) * stride < size
+    at w is = subst (λ L. (major * 64 * L + 0) * stride + (count - 1) + (64 * L - 1) * stride < size) is reached
+    back : (w : ℕ) → L ≡ w → (major + 1) * (64 * w) * stride ≤ size → next * (64 * L) * stride ≤ size
+    back w is = subst (λ goal. goal * stride ≤ size) (λ t. sym next_is t * (64 * sym is t))
+    go : Width L → next * (64 * L) * stride ≤ size
+    go (inl one) = back 1 one (omega only (at 1 one, some, all))
+    go (inr (inl two)) = back 2 two (omega only (at 2 two, some, all))
+    go (inr (inr four)) = back 4 four (omega only (at 4 four, some, all))

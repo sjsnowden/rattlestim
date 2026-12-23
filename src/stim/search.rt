@@ -1,0 +1,7 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/`: the shortest undetectable logical errors of a model.
+
+pub mod graphlike;
+pub mod hyper;
+pub mod sat;
+pub mod test_circuits;

@@ -1,0 +1,702 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_bits.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
+
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as range;
+use crate::mem::simd_word::min_bits_to_num_bits_padded;
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::test_util::{independent_test_rng, uniform, uniform_real, Runner};
+
+fn construct<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let d = SimdBits::<L>::new(1024);
+    assert_eq!(d.num_simd_words(), 1024 / (64 * L));
+    assert_eq!(d.num_bits_padded(), 1024);
+    assert_eq!(d.num_u8_padded(), 128);
+    assert_eq!(d.num_u64_padded(), 16);
+}
+
+fn aliased_editing_and_bit_refs<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut d = SimdBits::<L>::new(1024);
+    let byte = |d: &SimdBits<L>, k: usize| (d.u64_at(k / 8) >> (8 * (k % 8))) as u8;
+    assert_eq!(byte(&d, 0), 0);
+    assert_eq!(byte(&d, 13), 0);
+    d.bit(5).set(true);
+    assert_eq!(byte(&d, 0), 32);
+    d.bit(0).set(true);
+    assert_eq!(byte(&d, 0), 33);
+    d.set(100, true);
+    assert_eq!(d.get(100), true);
+    assert_eq!(byte(&d, 12), 16);
+    let cleared = d.u64_at(1) & !(0xFFu64 << 32);
+    d.set_u64(1, cleared);
+    assert_eq!(d.get(100), false);
+}
+
+fn padded<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let f = min_bits_to_num_bits_padded::<L>;
+    // Stim's three tables, one for each width.
+    let want: [usize; 6] = if L == 4 {
+        [0, 256, 256, 256, 256, 512]
+    } else if L == 2 {
+        [0, 128, 128, 256, 256, 256 + 128]
+    } else {
+        [0, 64, 128, 256, 256, 256 + 64]
+    };
+    assert_eq!(f(0), want[0]);
+    assert_eq!(f(1), want[1]);
+    assert_eq!(f(100), want[2]);
+    assert_eq!(f(255), want[3]);
+    assert_eq!(f(256), want[4]);
+    assert_eq!(f(257), want[5]);
+    assert_eq!(f((1 << 30) - 1), 1 << 30);
+    assert_eq!(f(1 << 30), 1 << 30);
+    assert_eq!(f((1 << 30) + 1), (1 << 30) + 64 * L);
+}
+
+fn str<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut d = SimdBits::<L>::new(256);
+    let blank: String = (0..256usize).map(|_| '_').collect();
+    assert_eq!(d.to_string(), blank);
+    d.set(5, true);
+    let one: String = (0..256usize).map(|k| if k == 5 { '1' } else { '_' }).collect();
+    assert_eq!(d.to_string(), one);
+}
+
+fn randomize<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut d = SimdBits::<L>::new(1024);
+    let mut rng = independent_test_rng();
+    d.randomize(64 + 57, &mut rng);
+    let mask = (1u64 << 57) - 1;
+    assert!(d.u64_at(0) != 0);
+    assert!(d.u64_at(0) != u64::MAX);
+    assert!(d.u64_at(1) & mask != 0);
+    assert_eq!(d.u64_at(1) & !mask, 0);
+    assert_eq!(d.u64_at(2), 0);
+    assert_eq!(d.u64_at(3), 0);
+    for k in 0..d.num_u64_padded() {
+        d.set_u64(k, u64::MAX);
+    }
+    d.randomize(64 + 57, &mut rng);
+    assert!(d.u64_at(0) != 0);
+    assert!(d.u64_at(0) != u64::MAX);
+    assert!(d.u64_at(1) & mask != 0);
+    assert_eq!(d.u64_at(1) & !mask, u64::MAX & !mask);
+    assert_eq!(d.u64_at(2), u64::MAX);
+    assert_eq!(d.u64_at(3), u64::MAX);
+}
+
+fn xor_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let m0 = SimdBits::<L>::random(512, &mut rng);
+    let m1 = SimdBits::<L>::random(512, &mut rng);
+    let mut m2 = SimdBits::<L>::new(512);
+    m2.xor_assign(&m0.words);
+    assert!(m0.equals(&m2.words));
+    m2.xor_assign(&m1.words);
+    for k in 0..m0.num_u64_padded() {
+        assert_eq!(m2.u64_at(k), m0.u64_at(k) ^ m1.u64_at(k));
+    }
+}
+
+fn from_u64s<const L: usize>(values: &[u64]) -> SimdBits<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut bits = SimdBits::<L>::new(values.len() * 64);
+    for k in 0..values.len() {
+        bits.set_u64(k, values[k]);
+    }
+    bits
+}
+
+fn add_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = SimdBits::<L>::new(512);
+    let mut m1 = SimdBits::<L>::new(512);
+    let all_set = u64::MAX;
+    let on_off = 0x0F0F0F0F0F0F0F0Fu64;
+    for word in 0..m0.num_u64_padded() {
+        let v = if word % 2 == 0 { all_set } else { on_off };
+        m0.set_u64(word, v);
+        m1.set_u64(word, v);
+    }
+    m0.add_assign(&m1.words);
+    for word in 0..m0.num_u64_padded() {
+        let want = if word % 2 == 0 { 0xFFFFFFFFFFFFFFFEu64 } else { 0x1E1E1E1E1E1E1E1F };
+        assert_eq!(m0.u64_at(word), want);
+    }
+    for k in 0..m0.num_u64_padded() / 2 {
+        m1.set_u64(2 * k, 0);
+        m1.set_u64(2 * k + 1, 0);
+    }
+    m0.add_assign(&m1.words);
+    for word in 0..m0.num_u64_padded() {
+        let want = if word % 2 == 0 { 0xFFFFFFFFFFFFFFFEu64 } else { 0x1E1E1E1E1E1E1E1F };
+        assert_eq!(m0.u64_at(word), want);
+    }
+    m0.clear();
+    m1.clear();
+    m1.set(0, true);
+    for _i in 0..512 {
+        m0.add_assign(&m1.words);
+    }
+    for k in 0..64 {
+        assert_eq!(m0.get(k), k == 9);
+    }
+    m0.clear();
+    m0.set_u64(0, all_set);
+    m0.add_assign(&m1.words);
+    assert_eq!(m0.get(0), false);
+    assert_eq!(m0.get(64), true);
+    // Carrying across multiple words.
+    let num_bits = 193;
+    let mut add = SimdBits::<L>::new(num_bits);
+    let mut one = SimdBits::<L>::new(num_bits);
+    for word in 0..add.num_u64_padded() - 1 {
+        add.set_u64(word, u64::MAX);
+    }
+    one.set(0, true);
+    add.add_assign(&one.words);
+    for k in 0..num_bits - 1 {
+        assert_eq!(add.get(k), false);
+    }
+    assert_eq!(add.get(num_bits - 1), true);
+    // From python.
+    let mut a = from_u64s::<L>(&[
+        0,
+        14988672980522980357,
+        18446744073709551615,
+        18446744073709551615,
+        6866573900576593249,
+        0,
+        18446744073709551615,
+        0,
+    ]);
+    let b = from_u64s::<L>(&[
+        4413476325400229597,
+        0,
+        9428810821357656676,
+        7863636477302268070,
+        0,
+        18446744073709551615,
+        0,
+        15077824728923429555,
+    ]);
+    let reference = from_u64s::<L>(&[
+        4413476325400229597,
+        14988672980522980357,
+        9428810821357656675,
+        7863636477302268070,
+        6866573900576593250,
+        18446744073709551615,
+        18446744073709551615,
+        15077824728923429555,
+    ]);
+    a.add_assign(&b.words);
+    assert!(a.equals(&reference.words));
+}
+
+fn set_random_words_to_all_set<const L: usize>(bits: &mut SimdBits<L>, num_bits: usize, rng: &mut Mt19937_64)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    bits.randomize(num_bits, rng);
+    let mut max_bit = 64 * L;
+    for iword in 0..bits.num_simd_words() {
+        let r = uniform_real(rng);
+        if iword == bits.num_simd_words() - 1 {
+            max_bit = num_bits - 64 * L * iword;
+        }
+        if r < 1.0 / 3.0 {
+            let value = uniform_real(rng) > 0.5;
+            for k in 0..max_bit {
+                bits.set(iword * 64 * L + k, value);
+            }
+        }
+    }
+}
+
+fn fuzz_add_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    // a + b == b + a
+    for _i in 0..10 {
+        let num_bits = uniform(&mut rng, 1, 1200);
+        let mut m1 = SimdBits::<L>::new(num_bits);
+        let mut m2 = SimdBits::<L>::new(num_bits);
+        set_random_words_to_all_set(&mut m1, num_bits, &mut rng);
+        set_random_words_to_all_set(&mut m2, num_bits, &mut rng);
+        let ref1 = m1.clone();
+        let ref2 = m2.clone();
+        m1.add_assign(&ref2.words);
+        m2.add_assign(&ref1.words);
+        assert!(m1.equals(&m2.words));
+    }
+    // (a + 1) + ~a = allset
+    for _i in 0..10 {
+        let num_bits = uniform(&mut rng, 1, 1200);
+        let mut m1 = SimdBits::<L>::new(num_bits);
+        let zero = SimdBits::<L>::new(num_bits);
+        let mut one = SimdBits::<L>::new(num_bits);
+        one.set(0, true);
+        set_random_words_to_all_set(&mut m1, num_bits, &mut rng);
+        let mut m2 = m1.clone();
+        m2.invert_bits();
+        m1.add_assign(&one.words);
+        m1.add_assign(&m2.words);
+        assert!(m1.equals(&zero.words));
+    }
+    // m1 += x; m1 = ~m1; m1 += x; m1 is unchanged.
+    for _i in 0..10 {
+        let num_bits = uniform(&mut rng, 1, 1200);
+        let mut m1 = SimdBits::<L>::new(num_bits);
+        m1.randomize(num_bits, &mut rng);
+        set_random_words_to_all_set(&mut m1, num_bits, &mut rng);
+        let reference = m1.clone();
+        let m2 = SimdBits::<L>::new(num_bits);
+        m1.add_assign(&m2.words);
+        m1.invert_bits();
+        m1.add_assign(&m2.words);
+        m1.invert_bits();
+        assert!(m1.equals(&reference.words));
+    }
+    // a + (b + c) == (a + b) + c
+    for _i in 0..10 {
+        let num_bits = uniform(&mut rng, 1, 1200);
+        let mut alhs = SimdBits::<L>::new(num_bits);
+        let mut blhs = SimdBits::<L>::new(num_bits);
+        let mut clhs = SimdBits::<L>::new(num_bits);
+        set_random_words_to_all_set(&mut alhs, num_bits, &mut rng);
+        let mut arhs = alhs.clone();
+        set_random_words_to_all_set(&mut blhs, num_bits, &mut rng);
+        let brhs = blhs.clone();
+        set_random_words_to_all_set(&mut clhs, num_bits, &mut rng);
+        let crhs = clhs.clone();
+        blhs.add_assign(&clhs.words);
+        alhs.add_assign(&blhs.words);
+        arhs.add_assign(&brhs.words);
+        arhs.add_assign(&crhs.words);
+        assert!(alhs.equals(&arhs.words));
+    }
+}
+
+fn right_shift_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = SimdBits::<L>::new(512);
+    m0.set(511, true);
+    m0.shr_assign(64);
+    for word in 0..m0.num_u64_padded() {
+        let want = if word != m0.num_u64_padded() - 2 { 0 } else { 1u64 << 63 };
+        assert_eq!(m0.u64_at(word), want);
+    }
+    let mut m1 = m0.clone();
+    m1.shr_assign(0);
+    assert!(m0.equals(&m1.words));
+    let on_off = 0xAAAAAAAAAAAAAAAAu64;
+    m0.clear();
+    for word in 0..m0.num_u64_padded() {
+        m0.set_u64(word, on_off);
+    }
+    m0.shr_assign(1);
+    for word in 0..m0.num_u64_padded() {
+        assert_eq!(m0.u64_at(word), 0x5555555555555555);
+    }
+    m0.clear();
+    for word in 0..m0.num_u64_padded() {
+        m0.set_u64(word, on_off);
+    }
+    m0.shr_assign(128);
+    for word in 0..m0.num_u64_padded() {
+        assert_eq!(m0.u64_at(word), if word < 6 { on_off } else { 0 });
+    }
+}
+
+fn fuzz_right_shift_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for _i in 0..5 {
+        let num_bits = uniform(&mut rng, 1, 1200);
+        let mut m1 = SimdBits::<L>::new(num_bits);
+        m1.randomize(num_bits, &mut rng);
+        let m2 = m1.clone();
+        let shift = uniform(&mut rng, 0, m1.num_bits_padded());
+        m1.shr_assign(shift as u32);
+        for k in 0..m1.num_bits_padded() - shift {
+            assert_eq!(m1.get(k), m2.get(k + shift));
+        }
+        for k in m1.num_bits_padded() - shift..m1.num_bits_padded() {
+            assert_eq!(m1.get(k), false);
+        }
+    }
+}
+
+fn left_shift_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = SimdBits::<L>::new(512);
+    for w in 0..m0.num_u64_padded() {
+        m0.set_u64(w, 0xAAAAAAAAAAAAAAAA);
+    }
+    m0.shl_assign(1);
+    let mut m1 = m0.clone();
+    m1.shl_assign(0);
+    assert!(m0.equals(&m1.words));
+    for w in 0..m0.num_u64_padded() {
+        assert_eq!(m0.u64_at(w), if w == 0 { 0x5555555555555554 } else { 0x5555555555555555 });
+    }
+    m0.shl_assign(63);
+    for w in 0..m0.num_u64_padded() {
+        assert_eq!(m0.u64_at(w), if w == 0 { 0 } else { 0xAAAAAAAAAAAAAAAA });
+    }
+    m0.shl_assign(488);
+    assert!(!m0.not_zero());
+}
+
+fn fuzz_left_shift_assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for _i in 0..5 {
+        let num_bits = uniform(&mut rng, 1, 1200);
+        let mut m1 = SimdBits::<L>::new(num_bits);
+        m1.randomize(num_bits, &mut rng);
+        let m2 = m1.clone();
+        let shift = uniform(&mut rng, 0, m1.num_bits_padded());
+        m1.shl_assign(shift as u32);
+        for k in 0..m1.num_bits_padded() - shift {
+            assert_eq!(m1.get(k + shift), m2.get(k));
+        }
+        for k in 0..shift {
+            assert_eq!(m1.get(k), false);
+        }
+    }
+}
+
+fn assignment<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = SimdBits::<L>::new(512);
+    let mut m1 = SimdBits::<L>::new(512);
+    let mut rng = independent_test_rng();
+    m0.randomize(512, &mut rng);
+    m1.randomize(512, &mut rng);
+    let old_m1 = m1.u64_at(0);
+    assert!(!m0.equals(&m1.words));
+    m0 = m1.clone();
+    assert!(m0.equals(&m1.words));
+    assert_eq!(m0.u64_at(0), old_m1);
+    assert_eq!(m1.u64_at(0), old_m1);
+}
+
+fn equality<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = SimdBits::<L>::new(512);
+    let mut m1 = SimdBits::<L>::new(512);
+    let m4 = SimdBits::<L>::new(1024);
+    assert!(m0.equals(&m1.words));
+    assert!(!m0.equals(&m4.words));
+    m1.set(505, true);
+    assert!(!m0.equals(&m1.words));
+    m0.set(505, true);
+    assert!(m0.equals(&m1.words));
+}
+
+fn swap_with<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = SimdBits::<L>::new(512);
+    let mut m1 = SimdBits::<L>::new(512);
+    let mut rng = independent_test_rng();
+    m0.randomize(512, &mut rng);
+    m1.randomize(512, &mut rng);
+    let m2 = m0.clone();
+    let m3 = m1.clone();
+    assert!(m0.equals(&m2.words));
+    assert!(m1.equals(&m3.words));
+    m0.swap_with(&mut m1.words);
+    assert!(m0.equals(&m3.words));
+    assert!(m1.equals(&m2.words));
+}
+
+fn clear<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = SimdBits::<L>::new(512);
+    let mut rng = independent_test_rng();
+    m0.randomize(512, &mut rng);
+    assert!(m0.not_zero());
+    m0.clear();
+    assert!(!m0.not_zero());
+}
+
+fn not_zero<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = SimdBits::<L>::new(512);
+    assert!(!m0.not_zero());
+    m0.set(5, true);
+    assert!(m0.not_zero());
+    m0.set(511, true);
+    assert!(m0.not_zero());
+    m0.set(5, false);
+    assert!(m0.not_zero());
+}
+
+fn word_range_ref<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut d = SimdBits::<L>::new(1024);
+    range::set(d.word_range_mut(1, 2), 1, true);
+    assert!(!range::not_zero(d.word_range_ref(2, 2)));
+    let k = 64 * L + 1;
+    assert_eq!(range::get(d.word_range_ref(1, 2), k), false);
+    range::set(d.word_range_mut(2, 2), 1, true);
+    assert_eq!(range::get(d.word_range_ref(1, 2), k), true);
+}
+
+fn invert_bits<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut r = SimdBits::<L>::new(100);
+    r.set(5, true);
+    r.invert_bits();
+    for k in 0..100 {
+        assert_eq!(r.get(k), k != 5);
+    }
+}
+
+fn mask_assignment<const L: usize>(or: bool)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut a = SimdBits::<L>::new(4);
+    let mut b = SimdBits::<L>::new(4);
+    a.set(2, true);
+    a.set(3, true);
+    b.set(1, true);
+    b.set(3, true);
+    let mut expected = SimdBits::<L>::new(4);
+    if or {
+        b.or_assign(&a.words);
+        expected.set(1, true);
+        expected.set(2, true);
+    } else {
+        b.and_assign(&a.words);
+    }
+    expected.set(3, true);
+    assert!(b.equals(&expected.words));
+}
+
+fn truncated_overwrite_from<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let dat = SimdBits::<L>::random(1024, &mut rng);
+    let mut mutated = SimdBits::<L>::random(1024, &mut rng);
+    let old = mutated.clone();
+    mutated.truncated_overwrite_from(&dat.words, 455);
+    for k in 0..1024 {
+        assert_eq!(mutated.get(k), if k < 455 { dat.get(k) } else { old.get(k) });
+    }
+}
+
+fn popcnt<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = SimdBits::<L>::new(1024);
+    assert_eq!(data.popcnt(), 0);
+    data.set(101, true);
+    assert_eq!(data.popcnt(), 1);
+    data.set(0, true);
+    assert_eq!(data.popcnt(), 2);
+    data.set_u64(8, u64::MAX);
+    assert_eq!(data.popcnt(), 66);
+    assert_eq!(SimdBits::<L>::new(0).popcnt(), 0);
+}
+
+fn countr_zero<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = SimdBits::<L>::new(1024);
+    assert_eq!(data.countr_zero(), usize::MAX);
+    data.set(1000, true);
+    assert_eq!(data.countr_zero(), 1000);
+    data.set(101, true);
+    assert_eq!(data.countr_zero(), 101);
+    data.set(260, true);
+    assert_eq!(data.countr_zero(), 101);
+    data.set(0, true);
+    assert_eq!(data.countr_zero(), 0);
+}
+
+fn prefix_ref<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut data = SimdBits::<L>::new(1024);
+    assert!(!data.get(0));
+    let prefix = data.prefix_ref(257);
+    assert!(prefix.len() * 64 * L >= 257);
+    assert!(prefix.len() * 64 * L < 1024);
+    range::set(prefix, 0, true);
+    assert!(data.get(0));
+}
+
+fn low<const L: usize>(v: u64) -> [u64; L]
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut a = [0u64; L];
+    a[0] = v;
+    a
+}
+
+fn out_of_place_bit_masking<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = SimdBits::<L>::new(4);
+    let mut m1 = SimdBits::<L>::new(4);
+    m0.words[0] = Simd::from_array(low::<L>(0b0101));
+    m1.words[0] = Simd::from_array(low::<L>(0b0011));
+    assert_eq!(m0.and(&m1.words).words[0].to_array(), low::<L>(0b0001));
+    assert_eq!(m0.or(&m1.words).words[0].to_array(), low::<L>(0b0111));
+    assert_eq!(m0.xor(&m1.words).words[0].to_array(), low::<L>(0b0110));
+}
+
+fn destructive_resize<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut m0 = SimdBits::<L>::new(512);
+    m0.set(0, true);
+    assert!(m0.not_zero());
+    m0.destructive_resize(256);
+    assert!(!m0.not_zero());
+    m0.set(0, true);
+    assert!(m0.not_zero());
+    m0.destructive_resize(512);
+    assert!(!m0.not_zero());
+}
+
+fn preserving_resize<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut m0 = SimdBits::<L>::new(256);
+    m0.randomize(m0.num_bits_padded(), &mut rng);
+    let copy = m0.clone();
+    m0.preserving_resize(512);
+    assert_eq!(m0.words[0].to_array(), copy.words[0].to_array());
+    m0.preserving_resize(256);
+    assert!(m0.equals(&copy.words));
+}
+
+fn at_width<const L: usize>(t: &mut Runner)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("simd_bits.construct", 64 * L);
+    construct::<L>();
+    t.start_at_width("simd_bits.aliased_editing_and_bit_refs", 64 * L);
+    aliased_editing_and_bit_refs::<L>();
+    t.start_at_width("simd_bits.min_bits_to_num_bits_padded", 64 * L);
+    padded::<L>();
+    t.start_at_width("simd_bits.str", 64 * L);
+    str::<L>();
+    t.start_at_width("simd_bits.randomize", 64 * L);
+    randomize::<L>();
+    t.start_at_width("simd_bits.xor_assignment", 64 * L);
+    xor_assignment::<L>();
+    t.start_at_width("simd_bits.add_assignment", 64 * L);
+    add_assignment::<L>();
+    t.start_at_width("simd_bits.fuzz_add_assignment", 64 * L);
+    fuzz_add_assignment::<L>();
+    t.start_at_width("simd_bits.right_shift_assignment", 64 * L);
+    right_shift_assignment::<L>();
+    t.start_at_width("simd_bits.fuzz_right_shift_assignment", 64 * L);
+    fuzz_right_shift_assignment::<L>();
+    t.start_at_width("simd_bits.left_shift_assignment", 64 * L);
+    left_shift_assignment::<L>();
+    t.start_at_width("simd_bits.fuzz_left_shift_assignment", 64 * L);
+    fuzz_left_shift_assignment::<L>();
+    t.start_at_width("simd_bits.assignment", 64 * L);
+    assignment::<L>();
+    t.start_at_width("simd_bits.equality", 64 * L);
+    equality::<L>();
+    t.start_at_width("simd_bits.swap_with", 64 * L);
+    swap_with::<L>();
+    t.start_at_width("simd_bits.clear", 64 * L);
+    clear::<L>();
+    t.start_at_width("simd_bits.not_zero", 64 * L);
+    not_zero::<L>();
+    t.start_at_width("simd_bits.word_range_ref", 64 * L);
+    word_range_ref::<L>();
+    t.start_at_width("simd_bits.invert_bits", 64 * L);
+    invert_bits::<L>();
+    t.start_at_width("simd_bits.mask_assignment_and", 64 * L);
+    mask_assignment::<L>(false);
+    t.start_at_width("simd_bits.mask_assignment_or", 64 * L);
+    mask_assignment::<L>(true);
+    t.start_at_width("simd_bits.truncated_overwrite_from", 64 * L);
+    truncated_overwrite_from::<L>();
+    t.start_at_width("simd_bits.popcnt", 64 * L);
+    popcnt::<L>();
+    t.start_at_width("simd_bits.countr_zero", 64 * L);
+    countr_zero::<L>();
+    t.start_at_width("simd_bits.prefix_ref", 64 * L);
+    prefix_ref::<L>();
+    t.start_at_width("simd_bits.out_of_place_bit_masking", 64 * L);
+    out_of_place_bit_masking::<L>();
+    t.start_at_width("simd_bits.destructive_resize", 64 * L);
+    destructive_resize::<L>();
+    t.start_at_width("simd_bits.preserving_resize", 64 * L);
+    preserving_resize::<L>();
+}
+
+pub fn run(t: &mut Runner) {
+    at_width::<1>(t);
+    at_width::<2>(t);
+    at_width::<4>(t);
+}

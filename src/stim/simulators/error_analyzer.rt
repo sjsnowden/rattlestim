@@ -1,0 +1,1431 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/error_analyzer.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `error_analyzer.{h,cc}`: a circuit's detector error model, found by running it backwards.
+//!
+//! `Err` where Stim throws.
+//!
+//! Stim interns error keys in a monotonic buffer; here the map owns them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::format_g6;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_decomposition::{
+    decompose_mpp_operation, decompose_pair_instruction_into_disjoint_segments, decompose_spp_or_spp_dag_operation,
+};
+use crate::circuit::gate_target::*;
+use crate::dem::dem_instruction::{DemInstruction, DemInstructionType, DemTarget};
+use crate::dem::detector_error_model::{DemOperation, DetectorErrorModel};
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::mem::sparse_xor_vec::xor_merge_sort;
+use crate::simulators::sparse_rev_frame_tracker::{reversed, Sensitivity, SparseUnsignedRevFrameTracker};
+use crate::util_bot::error_decomp::{
+    depolarize1_probability_to_independent_per_channel_probability,
+    depolarize2_probability_to_independent_per_channel_probability, try_disjoint_to_independent_xyz_errors_approx,
+};
+
+/// The targets an error flips, sorted, and its tag. Ordered as Stim's `ErrorEquivalenceClass`.
+type ErrorKey = (Vec<DemTarget>, String);
+
+/// The options of `circuit_to_detector_error_model` that are ported.
+#[derive(Clone, Copy, Default)]
+pub struct ErrorAnalyzerOptions {
+    /// Replace repeated blocks by repeat blocks of the model, found by period finding.
+    pub fold_loops: bool,
+    /// Turn non-deterministic detectors into 50/50 error mechanisms instead of failing.
+    pub allow_gauge_detectors: bool,
+    /// How large a disjoint probability may be and still be approximated as independent. 0: none.
+    pub approximate_disjoint_errors_threshold: f64,
+    /// Split every error into parts that each flip at most two detectors, or fail.
+    pub decompose_errors: bool,
+    /// Put errors that fail to split into the model unsplit instead of failing.
+    pub ignore_decomposition_failures: bool,
+    /// When splitting, do not use a part that no error of the model has, even if errors add up to it.
+    pub block_decomposition_from_introducing_remnant_edges: bool,
+}
+
+fn xyz_to_xz(xyz: usize) -> usize {
+    xyz ^ (xyz >> 1)
+}
+
+fn xored(a: &[DemTarget], b: &[DemTarget]) -> Vec<DemTarget> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    xor_merge_sort(a, b, &mut out);
+    out
+}
+
+/// Whether every part of an error's targets (parts are separated by `^`) flips at most two detectors.
+pub fn is_graphlike(components: &[DemTarget]) -> bool {
+    let mut symptom_count = 0;
+    for &t in components.iter() {
+        if t.is_separator() {
+            symptom_count = 0;
+        } else if t.is_relative_detector_id() {
+            symptom_count += 1;
+            if symptom_count > 2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The detectors (one or two) that a part flips, to the whole part, observables included.
+pub type KnownSymptoms = BTreeMap<Vec<DemTarget>, Vec<DemTarget>>;
+
+/// The observables among `targets`, as a mask of values and a mask of their positions.
+fn obs_mask_of_targets(targets: &[DemTarget]) -> Result<(u64, u64), String> {
+    let mut obs_mask = 0u64;
+    let mut used_mask = 0u64;
+    for k in 0..targets.len() {
+        let t = targets[k];
+        if t.is_observable_id() {
+            if t.val() >= 64 {
+                return Err("Not implemented: decomposing errors observable ids larger than 63.".to_string());
+            }
+            obs_mask |= 1u64 << t.val();
+            used_mask |= 1u64 << k;
+        }
+    }
+    Ok((obs_mask, used_mask))
+}
+
+/// Covers `problem`'s detectors, from `start` on, with known parts whose observables add up to
+/// `remaining_obs_mask`. The parts found are pushed in reverse.
+fn brute_force_decomp_helper(
+    start: usize,
+    used_term_mask: u64,
+    remaining_obs_mask: u64,
+    problem: &[DemTarget],
+    known_symptoms: &KnownSymptoms,
+    out_result: &mut Vec<Vec<DemTarget>>,
+) -> Result<bool, String> {
+    let mut start = start;
+    let mut used_term_mask = used_term_mask;
+    loop {
+        if start >= problem.len() {
+            return Ok(remaining_obs_mask == 0);
+        }
+        if (used_term_mask >> start) & 1 == 0 {
+            break;
+        }
+        start += 1;
+    }
+    used_term_mask |= 1u64 << start;
+
+    let mut key = vec![problem[start]];
+    let mut k = start + 1;
+    while k <= problem.len() {
+        if k < problem.len() {
+            if (used_term_mask >> k) & 1 != 0 {
+                k += 1;
+                continue;
+            }
+            key.push(problem[k]);
+            used_term_mask ^= 1u64 << k;
+        }
+        if let Some(found) = known_symptoms.get(&key) {
+            let obs_change = obs_mask_of_targets(found)?.0;
+            if brute_force_decomp_helper(
+                start + 1,
+                used_term_mask,
+                remaining_obs_mask ^ obs_change,
+                problem,
+                known_symptoms,
+                out_result,
+            )? {
+                out_result.push(found.clone());
+                return Ok(true);
+            }
+        }
+        if k < problem.len() {
+            key.pop();
+            used_term_mask ^= 1u64 << k;
+        }
+        k += 1;
+    }
+    Ok(false)
+}
+
+/// Splits `problem` into known parts, appending each to `output` with a separator after it.
+pub fn brute_force_decomposition_into_known_graphlike_errors(
+    problem: &[DemTarget],
+    known_graphlike_errors: &KnownSymptoms,
+    output: &mut Vec<DemTarget>,
+) -> Result<bool, String> {
+    if problem.len() >= 64 {
+        return Err("Not implemented: decomposing errors with more than 64 terms.".to_string());
+    }
+    let mut out: Vec<Vec<DemTarget>> = Vec::new();
+    let (obs_mask, used_mask) = obs_mask_of_targets(problem)?;
+    let result = brute_force_decomp_helper(0, used_mask, obs_mask, problem, known_graphlike_errors, &mut out)?;
+    if result {
+        for k in (0..out.len()).rev() {
+            output.extend_from_slice(&out[k]);
+            output.push(DemTarget::separator());
+        }
+    }
+    Ok(result)
+}
+
+/// Splits a part into known parts and at most one remainder of at most two detectors, which no error has.
+/// Appends nothing when it fails.
+fn decompose_and_append_component_to_tail(
+    component: &[DemTarget],
+    known_symptoms: &KnownSymptoms,
+    tail: &mut Vec<DemTarget>,
+) -> bool {
+    let mut done = vec![false; component.len()];
+    let mut num_component_detectors = 0;
+    for k in 0..component.len() {
+        if component[k].is_relative_detector_id() {
+            num_component_detectors += 1;
+        } else {
+            done[k] = true;
+        }
+    }
+    if num_component_detectors <= 2 {
+        tail.extend_from_slice(component);
+        tail.push(DemTarget::separator());
+        return true;
+    }
+
+    let entry_len = tail.len();
+    let mut sparse: Vec<DemTarget> = component.to_vec();
+    for k in 0..component.len() {
+        if !done[k] {
+            for k2 in k + 1..component.len() {
+                if !done[k2] {
+                    if let Some(p) = known_symptoms.get(&vec![component[k], component[k2]]) {
+                        done[k] = true;
+                        done[k2] = true;
+                        tail.extend_from_slice(p);
+                        tail.push(DemTarget::separator());
+                        sparse = xored(&sparse, p);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut missed = 0;
+    for k in 0..component.len() {
+        if !done[k] {
+            if let Some(p) = known_symptoms.get(&vec![component[k]]) {
+                done[k] = true;
+                tail.extend_from_slice(p);
+                tail.push(DemTarget::separator());
+                sparse = xored(&sparse, p);
+            }
+        }
+        if !done[k] {
+            missed += 1;
+        }
+    }
+
+    if missed <= 2 {
+        if !sparse.is_empty() {
+            tail.extend_from_slice(&sparse);
+            tail.push(DemTarget::separator());
+        }
+        return true;
+    }
+
+    // Stim discards everything written for the error so far; only this part's is taken back here.
+    tail.truncate(entry_len);
+    false
+}
+
+/// Splits the composite cases of one noise channel into the simpler cases of the same channel, rewriting
+/// `stored`. `detector_masks` says which of the channel's detectors each case flips.
+fn decompose_helper_add_error_combinations(detector_masks: &[u64], stored: &mut [Vec<DemTarget>]) {
+    let n = stored.len();
+    let mut detector_counts = [0u32; 16];
+    for k in 1..n {
+        detector_counts[k] = detector_masks[k].count_ones();
+    }
+
+    // Find single-detector errors (and empty errors).
+    let mut solved = 0u64;
+    let mut single_detectors_union = 0u64;
+    for k in 1..n {
+        if detector_counts[k] == 1 {
+            single_detectors_union |= detector_masks[k];
+            solved |= 1u64 << k;
+        }
+    }
+
+    // Find irreducible double-detector errors.
+    let mut irreducible_pairs: Vec<usize> = Vec::new();
+    for k in 1..n {
+        if detector_counts[k] == 2 && (detector_masks[k] & !single_detectors_union) != 0 {
+            irreducible_pairs.push(k);
+            solved |= 1u64 << k;
+        }
+    }
+
+    // Solve the decomposition of each composite case.
+    for k in 1..n {
+        if detector_counts[k] == 0 || (solved >> k) & 1 != 0 {
+            continue;
+        }
+        let mut tail: Vec<DemTarget> = Vec::new();
+        let goal = detector_masks[k];
+        let mut remnants = append_involved_pairs(
+            goal,
+            k,
+            detector_masks,
+            single_detectors_union,
+            &irreducible_pairs,
+            stored,
+            &mut tail,
+        );
+
+        // Finish off the solution using single-detector components.
+        let mut k2 = 0;
+        while remnants != 0 && k2 < n {
+            if detector_counts[k2] == 1 && (detector_masks[k2] & !remnants) == 0 {
+                remnants &= !detector_masks[k2];
+                tail.extend_from_slice(&stored[k2]);
+                tail.push(DemTarget::separator());
+            }
+            k2 += 1;
+        }
+        if !tail.is_empty() {
+            tail.pop();
+        }
+        stored[k] = tail;
+    }
+}
+
+/// Writes the two-detector cases that bring case `goal_k` within reach of the one-detector cases, or the case
+/// itself if there are none, and returns the detectors left to cover.
+fn append_involved_pairs(
+    goal: u64,
+    goal_k: usize,
+    detector_masks: &[u64],
+    single_detectors_union: u64,
+    irreducible_pairs: &[usize],
+    stored: &[Vec<DemTarget>],
+    tail: &mut Vec<DemTarget>,
+) -> u64 {
+    // If single-detector excitations are sufficient, just use those.
+    if (goal & !single_detectors_union) == 0 {
+        return goal;
+    }
+
+    // Check if one double-detector excitation can get us into the single-detector region.
+    for &k in irreducible_pairs.iter() {
+        let m = detector_masks[k];
+        if (goal & m) == m && (goal & !(single_detectors_union | m)) == 0 {
+            tail.extend_from_slice(&stored[k]);
+            tail.push(DemTarget::separator());
+            return goal & !m;
+        }
+    }
+
+    // Check if two double-detector excitations can get us into the single-detector region.
+    for i1 in 0..irreducible_pairs.len() {
+        let mut k1 = irreducible_pairs[i1];
+        let m1 = detector_masks[k1];
+        for i2 in i1 + 1..irreducible_pairs.len() {
+            let mut k2 = irreducible_pairs[i2];
+            let m2 = detector_masks[k2];
+            if (m1 & m2) == 0 && (goal & !(single_detectors_union | m1 | m2)) == 0 {
+                if stored[k2] < stored[k1] {
+                    std::mem::swap(&mut k1, &mut k2);
+                }
+                tail.extend_from_slice(&stored[k1]);
+                tail.push(DemTarget::separator());
+                tail.extend_from_slice(&stored[k2]);
+                tail.push(DemTarget::separator());
+                return goal & !(m1 | m2);
+            }
+        }
+    }
+
+    // Failed to decompose into other components of the same composite Pauli channel.
+    // Put it into the result undecomposed, to be worked on more later.
+    tail.extend_from_slice(&stored[goal_k]);
+    tail.push(DemTarget::separator());
+    0
+}
+
+pub struct ErrorAnalyzer {
+    /// Set by the error matcher: a gauge is still removed, but is not recorded as an error.
+    pub(crate) skip_gauge_errors: bool,
+    pub tracker: SparseUnsignedRevFrameTracker,
+    /// When false, errors are skipped over instead of recorded.
+    accumulate_errors: bool,
+    options: ErrorAnalyzerOptions,
+    /// The output model as the circuit is traversed, so in reverse order.
+    pub(crate) flushed_reversed_model: DetectorErrorModel,
+    /// Recorded errors. Independent probabilities of flipping various sets of targets.
+    pub(crate) error_class_probabilities: BTreeMap<ErrorKey, f64>,
+    pub(crate) num_ticks_in_past: u64,
+    /// The circuit being analyzed and its number of ticks, for error messages.
+    current_circuit: Option<(Circuit, u64)>,
+}
+
+impl ErrorAnalyzer {
+    pub(crate) fn new(
+        num_measurements: u64,
+        num_detectors: u64,
+        num_qubits: usize,
+        num_ticks: u64,
+        options: ErrorAnalyzerOptions,
+    ) -> ErrorAnalyzer {
+        ErrorAnalyzer {
+            skip_gauge_errors: false,
+            tracker: SparseUnsignedRevFrameTracker::new(num_qubits, num_measurements, num_detectors, true),
+            accumulate_errors: true,
+            options,
+            flushed_reversed_model: DetectorErrorModel::new(),
+            error_class_probabilities: BTreeMap::new(),
+            num_ticks_in_past: num_ticks,
+            current_circuit: None,
+        }
+    }
+
+    pub fn circuit_to_detector_error_model(
+        gate_data: &GateDataMap,
+        circuit: &Circuit,
+        options: ErrorAnalyzerOptions,
+    ) -> Result<DetectorErrorModel, String> {
+        let stats = circuit.compute_stats(gate_data);
+        let mut analyzer = ErrorAnalyzer::new(
+            stats.num_measurements,
+            stats.num_detectors,
+            stats.num_qubits as usize,
+            stats.num_ticks,
+            options,
+        );
+        analyzer.current_circuit = Some((circuit.clone(), stats.num_ticks));
+        analyzer.undo_block(circuit, true)?;
+        analyzer.post_check_initialization()?;
+        analyzer.flush()?;
+        let mut base_detector_id = 0;
+        let mut seen = BTreeSet::new();
+        Ok(unreversed(&analyzer.flushed_reversed_model, &mut base_detector_id, &mut seen))
+    }
+
+    fn add_error(&mut self, probability: f64, targets: Vec<DemTarget>, tag: &str) {
+        let old_p = self.error_class_probabilities.entry((targets, tag.to_string())).or_insert(0.0);
+        *old_p = *old_p * (1.0 - probability) + (1.0 - *old_p) * probability;
+    }
+
+    /// Splits, with `decompose_errors`, the errors that still have a part of more than two detectors, using the
+    /// other errors recorded.
+    fn do_global_error_decomposition_pass(&mut self) -> Result<(), String> {
+        if !self.options.decompose_errors || !self.has_unflushed_ungraphlike_errors() {
+            return Ok(());
+        }
+
+        // Make a map from all known symptoms singlets and pairs to actual components including frame changes.
+        let mut known_symptoms: KnownSymptoms = BTreeMap::new();
+        let mut component_symptoms: Vec<DemTarget> = Vec::new();
+        for (key, &probability) in self.error_class_probabilities.iter() {
+            let targets = &key.0;
+            if probability == 0.0 || targets.is_empty() {
+                continue;
+            }
+            let mut start = 0;
+            for k in 0..targets.len() + 1 {
+                if k == targets.len() || targets[k].is_separator() {
+                    if component_symptoms.len() == 1 || component_symptoms.len() == 2 {
+                        known_symptoms.insert(component_symptoms.clone(), targets[start..k].to_vec());
+                    }
+                    component_symptoms.clear();
+                    start = k + 1;
+                } else if targets[k].is_relative_detector_id() {
+                    component_symptoms.push(targets[k]);
+                }
+            }
+        }
+
+        // Find how to rewrite hyper errors into graphlike errors.
+        let mut rewrites: Vec<(ErrorKey, Vec<DemTarget>)> = Vec::new();
+        for (key, &probability) in self.error_class_probabilities.iter() {
+            let targets = &key.0;
+            if probability == 0.0 || targets.is_empty() || is_graphlike(targets) {
+                continue;
+            }
+            let mut tail: Vec<DemTarget> = Vec::new();
+            let mut start = 0;
+            for k in 0..targets.len() + 1 {
+                if k != targets.len() && !targets[k].is_separator() {
+                    continue;
+                }
+                let problem = &targets[start..k];
+                if brute_force_decomposition_into_known_graphlike_errors(problem, &known_symptoms, &mut tail)? {
+                    // Solved using only existing edges.
+                } else if !self.options.block_decomposition_from_introducing_remnant_edges
+                    && decompose_and_append_component_to_tail(problem, &known_symptoms, &mut tail)
+                {
+                    // Solved using a remnant edge.
+                } else if self.options.ignore_decomposition_failures {
+                    tail.extend_from_slice(problem);
+                    tail.push(DemTarget::separator());
+                } else {
+                    let words: Vec<String> = problem.iter().map(|t| t.text()).collect();
+                    let mut message = "Failed to decompose errors into graphlike components with at most two symptoms.\n"
+                        .to_string();
+                    message.push_str(&format!(
+                        "The error component that failed to decompose is '{}'.\n",
+                        words.join(", ")
+                    ));
+                    message.push_str(
+                        "\nIn Python, you can ignore this error by passing `ignore_decomposition_failures=True` to `stim.Circuit.detector_error_model(...)`.\nFrom the command line, you can ignore this error by passing the flag `--ignore_decomposition_failures` to `stim analyze_errors`.",
+                    );
+                    if self.options.block_decomposition_from_introducing_remnant_edges {
+                        message.push_str("\n\nNote: `block_decomposition_from_introducing_remnant_edges` is ON.\n");
+                        message.push_str("Turning it off may prevent this error.");
+                    }
+                    return Err(message);
+                }
+                start = k + 1;
+            }
+            // Drop final separator.
+            if !tail.is_empty() {
+                tail.pop();
+            }
+            rewrites.push((key.clone(), tail));
+        }
+
+        for (old, targets) in rewrites.iter() {
+            let p = self.error_class_probabilities.remove(old).unwrap_or(0.0);
+            self.add_error(p, targets.clone(), &old.1);
+        }
+        Ok(())
+    }
+
+    fn has_unflushed_ungraphlike_errors(&self) -> bool {
+        for (key, &probability) in self.error_class_probabilities.iter() {
+            if probability != 0.0 && !is_graphlike(&key.0) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Empties `error_class_probabilities` into `flushed_reversed_model`.
+    fn flush(&mut self) -> Result<(), String> {
+        self.do_global_error_decomposition_pass()?;
+        for (key, &probability) in self.error_class_probabilities.iter().rev() {
+            if key.0.is_empty() || probability == 0.0 {
+                continue;
+            }
+            self.flushed_reversed_model.append_error_instruction(probability, &key.0, &key.1);
+        }
+        self.error_class_probabilities.clear();
+        Ok(())
+    }
+
+    /// When detectors anticommute with a reset, that set of detectors becomes a degree of freedom.
+    /// Use it to delete the largest detector in the set from the system.
+    fn remove_gauge(&mut self, sorted: &[DemTarget]) {
+        if sorted.is_empty() {
+            return;
+        }
+        let max = sorted[sorted.len() - 1];
+        // Stim: linear overhead due to not keeping an index of which detectors are used where.
+        for x in self.tracker.xs.iter_mut() {
+            if x.contains(max) {
+                x.xor_sorted_items(sorted);
+            }
+        }
+        for z in self.tracker.zs.iter_mut() {
+            if z.contains(max) {
+                z.xor_sorted_items(sorted);
+            }
+        }
+    }
+
+    /// Something that should be deterministic is random unless `potential_gauge` is empty.
+    fn check_for_gauge(
+        &mut self,
+        potential_gauge: Vec<DemTarget>,
+        context_op: &str,
+        context_qubit: u32,
+        tag: &str,
+    ) -> Result<(), String> {
+        if potential_gauge.is_empty() {
+            return Ok(());
+        }
+        let has_observables = potential_gauge.iter().any(|t| t.is_observable_id());
+        let mut has_detectors = potential_gauge.iter().any(|t| t.is_relative_detector_id());
+        if self.options.allow_gauge_detectors && !has_observables {
+            if !self.skip_gauge_errors {
+                self.add_error(0.5, potential_gauge.clone(), tag);
+            }
+            self.remove_gauge(&potential_gauge);
+            return Ok(());
+        }
+
+        has_detectors &= !self.options.allow_gauge_detectors;
+        Err(self.gauge_message(&potential_gauge, has_observables, has_detectors, context_op, context_qubit))
+    }
+
+    /// Which terms depend on which basis of which qubit, at this point of the analysis: 1 for X, 2 for Z, 3 for Y.
+    fn current_error_sensitivity_for(&self, t: DemTarget) -> Vec<(usize, u8)> {
+        let mut result = Vec::new();
+        for q in 0..self.tracker.xs.len() {
+            let p = self.tracker.xs[q].contains(t) as u8 + 2 * self.tracker.zs[q].contains(t) as u8;
+            if p != 0 {
+                result.push((q, p));
+            }
+        }
+        result
+    }
+
+    fn gauge_message(
+        &self,
+        potential_gauge: &[DemTarget],
+        has_observables: bool,
+        has_detectors: bool,
+        context_op: &str,
+        context_qubit: u32,
+    ) -> String {
+        let mut message = String::new();
+        if has_observables {
+            message.push_str("The circuit contains non-deterministic observables.\n");
+        }
+        if has_detectors {
+            message.push_str("The circuit contains non-deterministic detectors.\n");
+        }
+        let range_start = self.num_ticks_in_past - self.num_ticks_in_past.min(5);
+        let range_end = self.num_ticks_in_past + 5;
+        message.push_str("\nTo make an SVG picture of the problem, you can use the python API like this:\n    ");
+        message.push_str("your_circuit.diagram('detslice-with-ops-svg'");
+        message.push_str(&format!(", tick=range({range_start}, {range_end})"));
+        message.push_str(", filter_coords=[");
+        for d in potential_gauge.iter() {
+            message.push_str(&format!("'{}', ", d.text()));
+        }
+        message.push_str("])\nor the command line API like this:\n    ");
+        message.push_str("stim diagram --in your_circuit_file.stim --type detslice-with-ops-svg");
+        message.push_str(&format!(" --tick {range_start}:{range_end} --filter_coords "));
+        let words: Vec<String> = potential_gauge.iter().map(|t| t.text()).collect();
+        message.push_str(&words.join(":"));
+        message.push_str(" > output_image.svg\n");
+
+        let data = GateDataMap::new();
+        let qubit_coords = match &self.current_circuit {
+            Some((c, _)) => c.get_final_qubit_coords(),
+            None => BTreeMap::new(),
+        };
+        let numbers = |values: &[f64]| values.iter().map(|x| format_g6(*x)).collect::<Vec<String>>().join(", ");
+        let qubit_line = |message: &mut String, q: u64, p: u8| {
+            let names: [&str; 4] = ["qubit ", "X", "Z", "Y"];
+            message.push_str(&format!("\n    {}{q}", names[p as usize]));
+            if let Some(c) = qubit_coords.get(&q) {
+                if !c.is_empty() {
+                    message.push_str(&format!(" [coords ({})]", numbers(c)));
+                }
+            }
+        };
+
+        message.push_str(&format!("\nThis was discovered while analyzing {context_op} on:"));
+        qubit_line(&mut message, context_qubit as u64, 0);
+        message.push_str("\n\nThe collapse anti-commuted with these detectors/observables:");
+        for t in potential_gauge.iter() {
+            message.push_str(&format!("\n    {}", t.text()));
+            if t.is_relative_detector_id() {
+                if let Some((c, _)) = &self.current_circuit {
+                    if let Ok(coords) = c.coords_of_detector(&data, t.raw_id()) {
+                        if !coords.is_empty() {
+                            message.push_str(&format!(" [coords ({})]", numbers(&coords)));
+                        }
+                    }
+                }
+            }
+        }
+        for t in potential_gauge.iter() {
+            if t.is_relative_detector_id() && self.options.allow_gauge_detectors {
+                continue;
+            }
+            message.push_str(&format!("\n\nThe backward-propagating error sensitivity for {} was:", t.text()));
+            for (q, p) in self.current_error_sensitivity_for(*t) {
+                qubit_line(&mut message, q as u64, p);
+            }
+        }
+        message
+    }
+
+    fn add_stack_frame(&self, circuit: &Circuit, offset: usize, is_whole: bool, body: &str) -> String {
+        const MARKER: &str = "\n\nCircuit stack trace:\n    at instruction";
+        let found = body.find(MARKER);
+        let mut message = match found {
+            Some(p) => body[..p].to_string(),
+            None => body.to_string(),
+        };
+        message.push_str("\n\nCircuit stack trace:");
+        if is_whole {
+            if let Some((_, total_ticks)) = &self.current_circuit {
+                if *total_ticks > 0 {
+                    message.push_str(&format!(
+                        "\n    during TICK layer #{} of {}",
+                        self.num_ticks_in_past + 1,
+                        total_ticks + 1
+                    ));
+                }
+            }
+        }
+        message.push('\n');
+        message.push_str(&circuit.describe_instruction_location(&GateDataMap::new(), offset));
+        if let Some(p) = found {
+            message.push_str("\n    at block's instruction");
+            message.push_str(&body[p + MARKER.len()..]);
+        }
+        message
+    }
+
+    fn check_x_gauge(&mut self, q: usize, context_op: &str, tag: &str) -> Result<(), String> {
+        let gauge = self.tracker.xs[q].sorted_items.clone();
+        self.check_for_gauge(gauge, context_op, q as u32, tag)
+    }
+
+    fn check_z_gauge(&mut self, q: usize, context_op: &str, tag: &str) -> Result<(), String> {
+        let gauge = self.tracker.zs[q].sorted_items.clone();
+        self.check_for_gauge(gauge, context_op, q as u32, tag)
+    }
+
+    /// The Y basis: the X and Z sensitivities must be equal. As in Stim, the X sensitivity holds
+    /// their difference while the gauge is dealt with.
+    fn check_y_gauge(&mut self, q: usize, context_op: &str, tag: &str) -> Result<(), String> {
+        if self.tracker.xs[q] == self.tracker.zs[q] {
+            return Ok(());
+        }
+        let z = self.tracker.zs[q].sorted_items.clone();
+        self.tracker.xs[q].xor_sorted_items(&z);
+        self.check_x_gauge(q, context_op, tag)?;
+        let z = self.tracker.zs[q].sorted_items.clone();
+        self.tracker.xs[q].xor_sorted_items(&z);
+        Ok(())
+    }
+
+    fn clear_qubit(&mut self, q: usize) {
+        self.tracker.xs[q].clear();
+        self.tracker.zs[q].clear();
+    }
+
+    fn undo_rx_with_context(&mut self, inst: &CircuitInstruction<'_>, context_op: &str) -> Result<(), String> {
+        for k in (0..inst.targets.len()).rev() {
+            let q = inst.targets[k].qubit_value() as usize;
+            self.check_z_gauge(q, context_op, inst.tag)?;
+            self.clear_qubit(q);
+        }
+        Ok(())
+    }
+
+    fn undo_ry_with_context(&mut self, inst: &CircuitInstruction<'_>, context_op: &str) -> Result<(), String> {
+        for k in (0..inst.targets.len()).rev() {
+            let q = inst.targets[k].qubit_value() as usize;
+            self.check_y_gauge(q, context_op, inst.tag)?;
+            self.clear_qubit(q);
+        }
+        Ok(())
+    }
+
+    fn undo_rz_with_context(&mut self, inst: &CircuitInstruction<'_>, context_op: &str) -> Result<(), String> {
+        for k in (0..inst.targets.len()).rev() {
+            let q = inst.targets[k].qubit_value() as usize;
+            self.check_x_gauge(q, context_op, inst.tag)?;
+            self.clear_qubit(q);
+        }
+        Ok(())
+    }
+
+    /// Takes the newest unprocessed measurement's sensitivity, adding its measurement error.
+    fn take_record(&mut self, inst: &CircuitInstruction<'_>) -> Sensitivity {
+        self.tracker.num_measurements_in_past -= 1;
+        let d = self.tracker.rec_bits.remove(&self.tracker.num_measurements_in_past).unwrap_or_default();
+        self.xor_sorted_measurement_error(d.range(), inst);
+        d
+    }
+
+    fn xor_sorted_measurement_error(&mut self, targets: &[DemTarget], inst: &CircuitInstruction<'_>) {
+        if !inst.args.is_empty() && inst.args[0] > 0.0 {
+            self.add_error(inst.args[0], targets.to_vec(), inst.tag);
+        }
+    }
+
+    fn undo_mx_with_context(&mut self, inst: &CircuitInstruction<'_>, context_op: &str) -> Result<(), String> {
+        for k in (0..inst.targets.len()).rev() {
+            let q = inst.targets[k].qubit_value() as usize;
+            let d = self.take_record(inst);
+            self.tracker.xs[q].xor_sorted_items(d.range());
+            self.check_z_gauge(q, context_op, inst.tag)?;
+        }
+        Ok(())
+    }
+
+    fn undo_my_with_context(&mut self, inst: &CircuitInstruction<'_>, context_op: &str) -> Result<(), String> {
+        for k in (0..inst.targets.len()).rev() {
+            let q = inst.targets[k].qubit_value() as usize;
+            let d = self.take_record(inst);
+            self.tracker.xs[q].xor_sorted_items(d.range());
+            self.tracker.zs[q].xor_sorted_items(d.range());
+            self.check_y_gauge(q, context_op, inst.tag)?;
+        }
+        Ok(())
+    }
+
+    fn undo_mz_with_context(&mut self, inst: &CircuitInstruction<'_>, context_op: &str) -> Result<(), String> {
+        for k in (0..inst.targets.len()).rev() {
+            let q = inst.targets[k].qubit_value() as usize;
+            let d = self.take_record(inst);
+            self.tracker.zs[q].xor_sorted_items(d.range());
+            self.check_x_gauge(q, context_op, inst.tag)?;
+        }
+        Ok(())
+    }
+
+    /// `MRX`, `MRY` and `MR`: each target is a reset (undone first) after a measurement.
+    fn undo_demolition(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        for k in (0..inst.targets.len()).rev() {
+            let one = [inst.targets[k]];
+            let single = CircuitInstruction::new(inst.gate_type, inst.args, &one, inst.tag);
+            match inst.gate_type {
+                GateType::MRX => {
+                    let context = "an X-basis demolition measurement (MRX)";
+                    self.undo_rx_with_context(&single, context)?;
+                    self.undo_mx_with_context(&single, context)?;
+                }
+                GateType::MRY => {
+                    let context = "a Y-basis demolition measurement (MRY)";
+                    self.undo_ry_with_context(&single, context)?;
+                    self.undo_my_with_context(&single, context)?;
+                }
+                _ => {
+                    let context = "a Z-basis demolition measurement (MR)";
+                    self.undo_rz_with_context(&single, context)?;
+                    self.undo_mz_with_context(&single, context)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_can_approximate_disjoint(
+        &self,
+        op_name: &str,
+        probabilities: &[f64],
+        allow_single_component: bool,
+    ) -> Result<(), String> {
+        if allow_single_component && probabilities.iter().filter(|p| **p > 0.0).count() <= 1 {
+            return Ok(());
+        }
+        let threshold = self.options.approximate_disjoint_errors_threshold;
+        if threshold == 0.0 {
+            return Err(format!(
+                "Encountered the operation {op_name} during error analysis, but this operation requires the `approximate_disjoint_errors` option to be enabled.\nIf you're calling from python, using stim.Circuit.detector_error_model, you need to add the argument approximate_disjoint_errors=True.\n\nIf you're calling from the command line, you need to specify --approximate_disjoint_errors."
+            ));
+        }
+        for &p in probabilities.iter() {
+            if p > threshold {
+                return Err(format!(
+                    "{op_name} has a probability argument ({}) larger than the `approximate_disjoint_errors` threshold ({}).",
+                    format_g6(p),
+                    format_g6(threshold)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds each given error, and also each combination of them, to the possible errors.
+    /// `probabilities` has one entry for each of the `2^s` combinations of the `s` basis errors.
+    fn add_error_combinations(
+        &mut self,
+        probabilities: &[f64],
+        basis_errors: &[&[DemTarget]],
+        probabilities_are_disjoint: bool,
+        tag: &str,
+    ) -> Result<(), String> {
+        let n = probabilities.len();
+        assert!(n == 1 << basis_errors.len());
+        let mut probabilities = probabilities.to_vec();
+        let mut stored: Vec<Vec<DemTarget>> = vec![Vec::new(); n];
+        let mut detector_masks = [0u64; 16];
+        let mut involved_detectors: Vec<DemTarget> = Vec::new();
+        for k in 0..basis_errors.len() {
+            stored[1 << k] = basis_errors[k].to_vec();
+            if !self.options.decompose_errors {
+                continue;
+            }
+            for &id in basis_errors[k].iter() {
+                if !id.is_relative_detector_id() {
+                    continue;
+                }
+                let mut r = 0;
+                while r < involved_detectors.len() && involved_detectors[r] != id {
+                    r += 1;
+                }
+                if r == involved_detectors.len() {
+                    if r == 16 {
+                        return Err(too_many_symptoms(basis_errors));
+                    }
+                    involved_detectors.push(id);
+                }
+                detector_masks[1 << k] ^= 1u64 << r;
+            }
+        }
+        for k in 3..n {
+            let c1 = k & (k - 1);
+            let c2 = k ^ c1;
+            if c1 != 0 {
+                stored[k] = xored(&stored[c1], &stored[c2]);
+                detector_masks[k] = detector_masks[c1] ^ detector_masks[c2];
+            }
+        }
+        if self.options.decompose_errors {
+            decompose_helper_add_error_combinations(&detector_masks, &mut stored);
+        }
+        if probabilities_are_disjoint {
+            // Merge indistinguishable cases.
+            for k in 1..n {
+                if stored[k].is_empty() {
+                    // Since symptom k is empty, merge pairs A, B such that A^B = k.
+                    for k_dst in 0..n {
+                        let k_src = k_dst ^ k;
+                        if k_src > k_dst {
+                            probabilities[k_dst] += probabilities[k_src];
+                            probabilities[k_src] = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        for k in 1..n {
+            self.add_error(probabilities[k], stored[k].clone(), tag);
+        }
+        Ok(())
+    }
+
+    fn undo_heralded(&mut self, inst: &CircuitInstruction<'_>, probabilities: &[f64; 8]) -> Result<(), String> {
+        for k in (0..inst.targets.len()).rev() {
+            let q = inst.targets[k].qubit_value() as usize;
+            self.tracker.num_measurements_in_past -= 1;
+            let herald = self.tracker.rec_bits.remove(&self.tracker.num_measurements_in_past).unwrap_or_default();
+            if self.accumulate_errors {
+                let x = self.tracker.xs[q].sorted_items.clone();
+                let z = self.tracker.zs[q].sorted_items.clone();
+                self.add_error_combinations(probabilities, &[&x, &z, herald.range()], true, inst.tag)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn undo_heralded_erase(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.check_can_approximate_disjoint("HERALDED_ERASE", inst.args, false)?;
+        let p = inst.args[0] * 0.25;
+        let i = (1.0 - 4.0 * p).max(0.0);
+        self.undo_heralded(inst, &[i, 0.0, 0.0, 0.0, p, p, p, p])
+    }
+
+    fn undo_heralded_pauli_channel_1(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.check_can_approximate_disjoint("HERALDED_PAULI_CHANNEL_1", inst.args, true)?;
+        let hi = inst.args[0];
+        let hx = inst.args[1];
+        let hy = inst.args[2];
+        let hz = inst.args[3];
+        let i = (1.0 - hi - hx - hy - hz).max(0.0);
+        self.undo_heralded(inst, &[i, 0.0, 0.0, 0.0, hi, hz, hx, hy])
+    }
+
+    fn undo_depolarize1(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        if !self.accumulate_errors {
+            return Ok(());
+        }
+        if inst.args[0] > 0.75 {
+            return Err("Can't analyze over-mixing DEPOLARIZE1 errors (probability > 3/4).".to_string());
+        }
+        let p = depolarize1_probability_to_independent_per_channel_probability(inst.args[0])?;
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let x = self.tracker.xs[q].sorted_items.clone();
+            let z = self.tracker.zs[q].sorted_items.clone();
+            self.add_error_combinations(&[0.0, p, p, p], &[&x, &z], false, inst.tag)?;
+        }
+        Ok(())
+    }
+
+    fn undo_depolarize2(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        if !self.accumulate_errors {
+            return Ok(());
+        }
+        if inst.args[0] > 15.0 / 16.0 {
+            return Err("Can't analyze over-mixing DEPOLARIZE2 errors (probability > 15/16).".to_string());
+        }
+        let p = depolarize2_probability_to_independent_per_channel_probability(inst.args[0])?;
+        let mut probabilities = [p; 16];
+        probabilities[0] = 0.0;
+        let mut i = 0;
+        while i < inst.targets.len() {
+            let a = inst.targets[i].data as usize;
+            let b = inst.targets[i + 1].data as usize;
+            let xa = self.tracker.xs[a].sorted_items.clone();
+            let za = self.tracker.zs[a].sorted_items.clone();
+            let xb = self.tracker.xs[b].sorted_items.clone();
+            let zb = self.tracker.zs[b].sorted_items.clone();
+            self.add_error_combinations(&probabilities, &[&xa, &za, &xb, &zb], false, inst.tag)?;
+            i += 2;
+        }
+        Ok(())
+    }
+
+    fn undo_pauli_channel_1(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let dx = inst.args[0];
+        let dy = inst.args[1];
+        let dz = inst.args[2];
+        let (is_independent, mut ix, mut iy, mut iz) =
+            try_disjoint_to_independent_xyz_errors_approx(dx, dy, dz, 50)?;
+        if !is_independent {
+            self.check_can_approximate_disjoint("PAULI_CHANNEL_1", inst.args, true)?;
+            ix = dx;
+            iy = dy;
+            iz = dz;
+        }
+        if !self.accumulate_errors {
+            return Ok(());
+        }
+        for t in inst.targets.iter() {
+            let q = t.data as usize;
+            let z = self.tracker.zs[q].sorted_items.clone();
+            let x = self.tracker.xs[q].sorted_items.clone();
+            self.add_error_combinations(&[0.0, ix, iz, iy], &[&z, &x], !is_independent, inst.tag)?;
+        }
+        Ok(())
+    }
+
+    fn undo_pauli_channel_2(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.check_can_approximate_disjoint("PAULI_CHANNEL_2", inst.args, true)?;
+        let mut probabilities = [0.0; 16];
+        for k in 0..15 {
+            let k2 = xyz_to_xz((k + 1) & 3) | (xyz_to_xz(((k + 1) >> 2) & 3) << 2);
+            probabilities[k2] = inst.args[k];
+        }
+        if !self.accumulate_errors {
+            return Ok(());
+        }
+        let mut i = 0;
+        while i < inst.targets.len() {
+            let a = inst.targets[i].data as usize;
+            let b = inst.targets[i + 1].data as usize;
+            let zb = self.tracker.zs[b].sorted_items.clone();
+            let xb = self.tracker.xs[b].sorted_items.clone();
+            let za = self.tracker.zs[a].sorted_items.clone();
+            let xa = self.tracker.xs[a].sorted_items.clone();
+            self.add_error_combinations(&probabilities, &[&zb, &xb, &za, &xa], true, inst.tag)?;
+            i += 2;
+        }
+        Ok(())
+    }
+
+    fn add_composite_error(&mut self, probability: f64, targets: &[GateTarget], tag: &str) {
+        if !self.accumulate_errors {
+            return;
+        }
+        let mut flipped: Vec<DemTarget> = Vec::new();
+        for t in targets.iter() {
+            let q = t.qubit_value() as usize;
+            if t.data & TARGET_PAULI_Z_BIT != 0 {
+                flipped = xored(&flipped, self.tracker.xs[q].range());
+            }
+            if t.data & TARGET_PAULI_X_BIT != 0 {
+                flipped = xored(&flipped, self.tracker.zs[q].range());
+            }
+        }
+        self.add_error(probability, flipped, tag);
+    }
+
+    /// `dats` holds a chain from its last `ELSE_CORRELATED_ERROR` back to its `E`.
+    fn correlated_error_block(&mut self, dats: &[CircuitInstruction<'_>]) -> Result<(), String> {
+        assert!(!dats.is_empty());
+        if dats.len() == 1 {
+            self.add_composite_error(dats[0].args[0], dats[0].targets, dats[0].tag);
+            return Ok(());
+        }
+        self.check_can_approximate_disjoint("ELSE_CORRELATED_ERROR", &[], false)?;
+        let mut remaining_p: f64 = 1.0;
+        for k in (0..dats.len()).rev() {
+            let dat = dats[k];
+            let actual_p = dat.args[0] * remaining_p;
+            remaining_p *= 1.0 - dat.args[0];
+            let threshold = self.options.approximate_disjoint_errors_threshold;
+            if actual_p > threshold {
+                return Err(format!(
+                    "CORRELATED_ERROR/ELSE_CORRELATED_ERROR block has a component probability '{actual_p:.6}' larger than the `approximate_disjoint_errors` threshold of '{threshold:.6}'."
+                ));
+            }
+            self.add_composite_error(actual_p, dat.targets, dat.tag);
+        }
+        Ok(())
+    }
+
+    fn undo_mpp(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let backwards = reversed(inst.targets);
+        let num_qubits = self.tracker.xs.len();
+        let mut result: Result<(), String> = Ok(());
+        let op = CircuitInstruction::new(GateType::MPP, inst.args, &backwards, inst.tag);
+        let decomposed = decompose_mpp_operation(&op, num_qubits, &mut |sub: CircuitInstruction<'_>| {
+            if result.is_err() {
+                return;
+            }
+            result = if sub.gate_type == GateType::M {
+                let measured = reversed(sub.targets);
+                let single = CircuitInstruction::new(GateType::M, sub.args, &measured, sub.tag);
+                self.undo_mz_with_context(&single, "a Pauli product measurement (MPP)")
+            } else {
+                self.undo_gate(&sub)
+            };
+        });
+        decomposed?;
+        result
+    }
+
+    fn undo_spp(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let backwards = reversed(inst.targets);
+        let num_qubits = self.tracker.xs.len();
+        let mut result: Result<(), String> = Ok(());
+        let op = CircuitInstruction::new(GateType::SPP, inst.args, &backwards, inst.tag);
+        let decomposed = decompose_spp_or_spp_dag_operation(&op, num_qubits, false, &mut |sub: CircuitInstruction<'_>| {
+            if result.is_ok() {
+                result = self.undo_gate(&sub);
+            }
+        });
+        decomposed?;
+        result
+    }
+
+    /// Rotates a segment of pair measurements into single qubit ones, records them, and rotates back.
+    fn undo_disjoint_segment(&mut self, gate: GateType, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.rotate_segment(gate, inst.targets)?;
+        let mut k = 0;
+        while k < inst.targets.len() {
+            let one = [inst.targets[k]];
+            let single = CircuitInstruction::new(inst.gate_type, inst.args, &one, inst.tag);
+            match gate {
+                GateType::MXX => self.undo_mx_with_context(&single, "an X-basis pair measurement (MXX)")?,
+                GateType::MYY => self.undo_my_with_context(&single, "a Y-basis pair measurement (MYY)")?,
+                _ => self.undo_mz_with_context(&single, "a Z-basis pair measurement (MZZ)")?,
+            }
+            k += 2;
+        }
+        self.rotate_segment(gate, inst.targets)
+    }
+
+    fn rotate_segment(&mut self, gate: GateType, targets: &[GateTarget]) -> Result<(), String> {
+        match gate {
+            GateType::MXX => self.tracker.undo_zcx(targets),
+            GateType::MYY => self.tracker.undo_zcy(targets),
+            _ => self.tracker.undo_xcz(targets),
+        }
+    }
+
+    fn undo_pair_measurement(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let backwards = reversed(inst.targets);
+        let num_qubits = self.tracker.xs.len();
+        let gate = inst.gate_type;
+        let mut result: Result<(), String> = Ok(());
+        let op = CircuitInstruction::new(gate, inst.args, &backwards, inst.tag);
+        decompose_pair_instruction_into_disjoint_segments(&op, num_qubits, &mut |segment: CircuitInstruction<'_>| {
+            if result.is_ok() {
+                result = self.undo_disjoint_segment(gate, &segment);
+            }
+        });
+        result
+    }
+
+    pub fn undo_gate(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        match inst.gate_type {
+            GateType::DETECTOR => {
+                self.tracker.undo_detector(inst)?;
+                let id = DemTarget::relative_detector_id(self.tracker.num_detectors_in_past);
+                self.flushed_reversed_model.append_detector_instruction(inst.args, id, inst.tag);
+            }
+            GateType::OBSERVABLE_INCLUDE => {
+                self.tracker.undo_observable_include(inst)?;
+                let id = DemTarget::observable_id(inst.args[0] as u32 as u64);
+                self.flushed_reversed_model.append_logical_observable_instruction(id, inst.tag);
+            }
+            GateType::SHIFT_COORDS => {
+                self.flushed_reversed_model.append_shift_detectors_instruction(inst.args, 0, inst.tag);
+            }
+            GateType::TICK => self.num_ticks_in_past -= 1,
+            GateType::RX => self.undo_rx_with_context(inst, "an X-basis reset (RX)")?,
+            GateType::RY => self.undo_ry_with_context(inst, "an X-basis reset (RY)")?,
+            GateType::R => self.undo_rz_with_context(inst, "a Z-basis reset (R)")?,
+            GateType::MX => self.undo_mx_with_context(inst, "an X-basis measurement (MX)")?,
+            GateType::MY => self.undo_my_with_context(inst, "a Y-basis measurement (MY)")?,
+            GateType::M => self.undo_mz_with_context(inst, "a Z-basis measurement (M)")?,
+            GateType::MRX | GateType::MRY | GateType::MR => self.undo_demolition(inst)?,
+            GateType::MPP => self.undo_mpp(inst)?,
+            GateType::SPP | GateType::SPP_DAG => self.undo_spp(inst)?,
+            GateType::MXX | GateType::MYY | GateType::MZZ => self.undo_pair_measurement(inst)?,
+            GateType::MPAD => {
+                for _k in 0..inst.targets.len() {
+                    self.take_record(inst);
+                }
+            }
+            GateType::HERALDED_ERASE => self.undo_heralded_erase(inst)?,
+            GateType::HERALDED_PAULI_CHANNEL_1 => self.undo_heralded_pauli_channel_1(inst)?,
+            GateType::DEPOLARIZE1 => self.undo_depolarize1(inst)?,
+            GateType::DEPOLARIZE2 => self.undo_depolarize2(inst)?,
+            GateType::X_ERROR => {
+                if self.accumulate_errors {
+                    for t in inst.targets.iter() {
+                        let flipped = self.tracker.zs[t.data as usize].sorted_items.clone();
+                        self.add_error(inst.args[0], flipped, inst.tag);
+                    }
+                }
+            }
+            GateType::Y_ERROR => {
+                if self.accumulate_errors {
+                    for t in inst.targets.iter() {
+                        let q = t.data as usize;
+                        let flipped = xored(self.tracker.xs[q].range(), self.tracker.zs[q].range());
+                        self.add_error(inst.args[0], flipped, inst.tag);
+                    }
+                }
+            }
+            GateType::Z_ERROR => {
+                if self.accumulate_errors {
+                    for t in inst.targets.iter() {
+                        let flipped = self.tracker.xs[t.data as usize].sorted_items.clone();
+                        self.add_error(inst.args[0], flipped, inst.tag);
+                    }
+                }
+            }
+            GateType::PAULI_CHANNEL_1 => self.undo_pauli_channel_1(inst)?,
+            GateType::PAULI_CHANNEL_2 => self.undo_pauli_channel_2(inst)?,
+            GateType::E => self.add_composite_error(inst.args[0], inst.targets, inst.tag),
+            GateType::ELSE_CORRELATED_ERROR => {
+                if self.accumulate_errors {
+                    return Err(format!("Failed to analyze ELSE_CORRELATED_ERROR: {}", inst.str(&GateDataMap::new())));
+                }
+            }
+            GateType::QUBIT_COORDS
+            | GateType::REPEAT
+            | GateType::I
+            | GateType::II
+            | GateType::I_ERROR
+            | GateType::II_ERROR
+            | GateType::X
+            | GateType::Y
+            | GateType::Z => {}
+            // What is left are the unitary gates, which only move sensitivities.
+            _ => self.tracker.undo_gate(inst)?,
+        }
+        Ok(())
+    }
+
+    /// Processes the instructions of a circuit, in reverse order.
+    pub fn undo_circuit(&mut self, circuit: &Circuit) -> Result<(), String> {
+        self.undo_block(circuit, false)
+    }
+
+    /// `is_whole` says that this is the circuit being analyzed, not a block of it.
+    fn undo_block(&mut self, circuit: &Circuit, is_whole: bool) -> Result<(), String> {
+        let mut stacked: Vec<CircuitInstruction<'_>> = Vec::new();
+        let missing = "ELSE_CORRELATED_ERROR wasn't preceded by ELSE_CORRELATED_ERROR or CORRELATED_ERROR (E)";
+        for k in (0..circuit.operations.len()).rev() {
+            let op = circuit.operations[k].view();
+            let result = if op.gate_type == GateType::ELSE_CORRELATED_ERROR {
+                stacked.push(op);
+                Ok(())
+            } else if op.gate_type == GateType::E {
+                stacked.push(op);
+                let result = self.correlated_error_block(&stacked);
+                stacked.clear();
+                result
+            } else if !stacked.is_empty() {
+                Err(missing.to_string())
+            } else if op.gate_type == GateType::REPEAT {
+                self.run_loop(op.repeat_block_body(circuit), op.repeat_block_rep_count(), op.tag)
+            } else {
+                self.undo_gate(&op)
+            };
+            if let Err(e) = result {
+                return Err(self.add_stack_frame(circuit, k, is_whole, &e));
+            }
+        }
+        if !stacked.is_empty() {
+            return Err(missing.to_string());
+        }
+        Ok(())
+    }
+
+    /// Any sensitivity left must commute with the implicit Z basis start of the circuit.
+    fn post_check_initialization(&mut self) -> Result<(), String> {
+        for q in 0..self.tracker.xs.len() {
+            self.check_x_gauge(q, "qubit initialization into |0> at the start of the circuit", "")?;
+        }
+        Ok(())
+    }
+
+    /// Processes a block several times. With loop folding, looks for the block's period with a
+    /// tortoise and a hare.
+    fn run_loop(&mut self, body: &Circuit, iterations: u64, loop_tag: &str) -> Result<(), String> {
+        if !self.options.fold_loops {
+            for _k in 0..iterations {
+                self.undo_circuit(body)?;
+            }
+            return Ok(());
+        }
+
+        let mut hare_iter: u64 = 0;
+        let mut tortoise_iter: u64 = 0;
+        let mut hare = ErrorAnalyzer::new(
+            self.tracker.num_measurements_in_past,
+            self.tracker.num_detectors_in_past,
+            self.tracker.xs.len(),
+            self.num_ticks_in_past,
+            self.options,
+        );
+        hare.tracker = self.tracker.clone();
+        hare.accumulate_errors = false;
+
+        // Perform tortoise-and-hare cycle finding.
+        while hare_iter < iterations {
+            if hare.undo_circuit(body).is_err() {
+                // Abort loop folding so the error can be met again in the normal way.
+                hare_iter = iterations;
+                break;
+            }
+            hare_iter += 1;
+            if hare.tracker.is_shifted_copy(&self.tracker) {
+                break;
+            }
+            if hare_iter % 2 == 0 {
+                self.undo_circuit(body)?;
+                tortoise_iter += 1;
+                if hare.tracker.is_shifted_copy(&self.tracker) {
+                    break;
+                }
+            }
+        }
+
+        if hare_iter < iterations {
+            // Don't bother folding a single iteration into a repeated block.
+            let period = hare_iter - tortoise_iter;
+            let period_iterations = (iterations - tortoise_iter) / period;
+            let ticks_per_period = self.num_ticks_in_past - hare.num_ticks_in_past;
+            let detectors_per_period = self.tracker.num_detectors_in_past - hare.tracker.num_detectors_in_past;
+            let measurements_per_period =
+                self.tracker.num_measurements_in_past - hare.tracker.num_measurements_in_past;
+            if period_iterations > 1 {
+                // Stash the error model built so far.
+                self.flush()?;
+                let mut tmp = std::mem::take(&mut self.flushed_reversed_model);
+
+                // Rewrite the state as if the loop had run all but the last period.
+                let skipped = period_iterations - 1;
+                self.tracker.shift(
+                    -((skipped * measurements_per_period) as i64),
+                    -((skipped * detectors_per_period) as i64),
+                );
+                self.num_ticks_in_past -= skipped * ticks_per_period;
+                tortoise_iter += skipped * period;
+
+                // Compute the loop's error model.
+                for _k in 0..period {
+                    self.undo_circuit(body)?;
+                    tortoise_iter += 1;
+                }
+                self.flush()?;
+                let mut loop_model = std::mem::take(&mut self.flushed_reversed_model);
+
+                // The loop ends (starts, as all is reversed) by shifting the detectors.
+                let remaining = detectors_per_period - loop_model.total_detector_shift();
+                if remaining > 0 {
+                    if loop_model.instructions.is_empty()
+                        || loop_model.instructions[0].kind != DemInstructionType::DemShiftDetectors
+                    {
+                        loop_model.instructions.insert(
+                            0,
+                            DemOperation {
+                                arg_data: Vec::new(),
+                                target_data: vec![DemTarget { data: remaining }],
+                                tag: String::new(),
+                                kind: DemInstructionType::DemShiftDetectors,
+                            },
+                        );
+                    } else {
+                        loop_model.instructions[0].target_data[0].data += remaining;
+                    }
+                }
+
+                tmp.append_repeat_block(period_iterations, loop_model, loop_tag);
+                self.flushed_reversed_model = tmp;
+            }
+        }
+
+        // The iterations left over after jumping forward by whole periods.
+        while tortoise_iter < iterations {
+            self.undo_circuit(body)?;
+            tortoise_iter += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Stim's message when a noise channel flips more than 16 detectors.
+fn too_many_symptoms(basis_errors: &[&[DemTarget]]) -> String {
+    let mut message =
+        "An error case in a composite error exceeded the max supported number of symptoms (<=15).".to_string();
+    message.push_str(&format!(
+        "\nThe {} basis error cases (e.g. X, Z) used to form the combined error cases (e.g. Y = X*Z) are:\n",
+        basis_errors.len()
+    ));
+    for (k, basis) in basis_errors.iter().enumerate() {
+        let words: Vec<String> = basis.iter().map(|t| t.text()).collect();
+        let gap = if basis.is_empty() { "" } else { " " };
+        message.push_str(&format!("{k}:{gap}{}\n", words.join(", ")));
+    }
+    message
+}
+
+/// Puts the model in forward order, making detector ids relative and dropping declarations that say
+/// nothing.
+fn unreversed(rev: &DetectorErrorModel, base_detector_id: &mut u64, seen: &mut BTreeSet<DemTarget>) -> DetectorErrorModel {
+    let mut out = DetectorErrorModel::new();
+    for k in (0..rev.instructions.len()).rev() {
+        let e = rev.instructions[k].view();
+        match e.kind {
+            DemInstructionType::DemShiftDetectors => {
+                *base_detector_id += e.target_data[0].data;
+                out.append_shift_detectors_instruction(e.arg_data, e.target_data[0].data, e.tag);
+            }
+            DemInstructionType::DemError | DemInstructionType::DemDetector | DemInstructionType::DemLogicalObservable => {
+                if e.kind == DemInstructionType::DemError {
+                    for &t in e.target_data.iter() {
+                        seen.insert(t);
+                    }
+                } else if e.arg_data.is_empty() && e.tag.is_empty() && seen.contains(&e.target_data[0]) {
+                    continue;
+                }
+                let mut targets = e.target_data.to_vec();
+                for t in targets.iter_mut() {
+                    t.shift_if_detector_id(-(*base_detector_id as i64));
+                }
+                out.append_dem_instruction(DemInstruction::new(e.kind, e.arg_data, &targets, e.tag));
+            }
+            DemInstructionType::DemRepeatBlock => {
+                let repetitions = e.repeat_block_rep_count();
+                if repetitions != 0 {
+                    let old_base = *base_detector_id;
+                    let block = unreversed(e.repeat_block_body(rev), base_detector_id, seen);
+                    out.append_repeat_block(repetitions, block, e.tag);
+                    let loop_shift = *base_detector_id - old_base;
+                    *base_detector_id += loop_shift * (repetitions - 1);
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,364 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/frame_simulator_util.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `frame_simulator_util.inl`: the sampling of measurements and of detection events.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+use crate::circuit::circuit::Circuit;
+use crate::cmd::command_io::Sink;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::io::measure_record_batch_writer::MeasureRecordBatchWriter;
+use crate::io::measure_record_writer::{transposed_vs_ref, write_table_data};
+pub use crate::io::stim_data_formats::SampleFormat;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::mem::simd_bits::SimdBits;
+use crate::simulators::frame_simulator::FrameSimulator;
+use crate::simulators::frame_simulator_pooled::cursor_for_circuit;
+use crate::simulators::draw_method::{DrawMethod, DRAW_METHOD};
+use crate::simulators::pooled::BATCH_SHOTS;
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// Stim's batch size, which rule D1 (docs/DESIGN.md) fixes: changing it changes the output for a seed.
+const MAX_BATCH_SIZE: usize = 1024;
+
+/// Under rule D2 (docs/DESIGN.md) every batch is drawn whole, a stream to each, whatever the number of shots. Gives the simulator its
+/// cursor, and the key of the streams, taken from the caller's generator, which holds the seed.
+fn make_pooled<const L: usize>(sim: &mut FrameSimulator<L>, circuit: &Circuit) -> u64
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    sim.pooled = Some(cursor_for_circuit(circuit));
+    sim.rng.next_u64()
+}
+
+/// How `sample_batch_detection_events_writing_results_to_disk` lays out what it writes.
+#[derive(Clone, Copy)]
+pub struct DetectionOptions {
+    pub prepend_observables: bool,
+    pub append_observables: bool,
+    pub format: SampleFormat,
+    pub obs_out_format: SampleFormat,
+    /// Stim's `DebugForceResultStreamingRaii`: write the detection events as the circuit runs.
+    pub force_streaming: bool,
+}
+
+/// A circuit whose shots would hold more bits than this each is refused before anything is allocated.
+const MAX_BITS_PER_SHOT: u64 = 1 << 24;
+
+/// Samples detection events in batches of 1024 shots and a shorter last one, whatever the width (rule D1 (docs/DESIGN.md)). Stim
+/// rounds its batch up to the width and writes part of the last one.
+pub fn sample_batch_detection_events_writing_results_to_disk<const L: usize, F: FnMut(&[u8])>(
+    gate_data: &GateDataMap,
+    circuit: &Circuit,
+    num_shots: usize,
+    options: DetectionOptions,
+    rng: &mut Mt19937_64,
+    out: &mut Sink,
+    obs_out: Option<&mut Sink>,
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut obs_out = obs_out;
+    if num_shots == 0 {
+        // Vacuously complete.
+        return Ok(());
+    }
+    let stats = circuit.compute_stats(gate_data);
+    let num_detectors = stats.num_detectors as usize;
+    let num_observables = stats.num_observables as usize;
+
+    let pooled = DRAW_METHOD == DrawMethod::Pooled;
+    let mut batch_size = if pooled { BATCH_SHOTS } else { num_shots.min(MAX_BATCH_SIZE) };
+    let memory_per_full_shot = 2 * stats.num_qubits as u64
+        + 2 * stats.max_lookback as u64
+        + stats.num_observables
+        + stats.num_detectors;
+    let streaming = options.force_streaming
+        || should_use_streaming_because_bit_count_is_too_large_to_store(
+            memory_per_full_shot.saturating_mul(batch_size as u64),
+        );
+    if streaming && options.prepend_observables {
+        return Err("--prepend_observables isn't supported when sampling circuits so large that they require streaming the results".to_string());
+    }
+    if stats.num_qubits as u64 + stats.max_lookback as u64 + stats.num_observables > MAX_BITS_PER_SHOT
+        || (!streaming && stats.num_detectors > MAX_BITS_PER_SHOT)
+    {
+        return Err("too many bits per shot".to_string());
+    }
+    // While streaming, the detection events are not all held, so the record starts empty.
+    let mut record_stats = stats;
+    if streaming {
+        record_stats.num_detectors = 0;
+    }
+
+    let mut frame_sim: FrameSimulator<L> = FrameSimulator::new(gate_data, record_stats, batch_size, rng.clone());
+    let concat = options.prepend_observables || options.append_observables;
+    let num_out = if concat { num_detectors + num_observables } else { 0 };
+    let mut out_concat_buf = SimdBitTable::new(num_out, batch_size);
+    let mut shots_left = num_shots;
+    let mut bytes: Vec<u8> = Vec::new();
+    let key = if pooled { make_pooled(&mut frame_sim, circuit) } else { 0 };
+    let mut batch_number = 0;
+    while shots_left > 0 {
+        if pooled {
+            frame_sim.pooled_cursor().start_batch(key, batch_number);
+            batch_number += 1;
+        } else if shots_left < batch_size {
+            // The last batch is shorter. The generator goes on where it was.
+            batch_size = shots_left;
+            let rng = frame_sim.rng.clone();
+            frame_sim = FrameSimulator::new(gate_data, record_stats, batch_size, rng);
+            out_concat_buf = SimdBitTable::new(num_out, batch_size);
+        }
+        // The shots written of this batch.
+        let written = batch_size.min(shots_left);
+        if streaming {
+            rerun_frame_sim_while_streaming_dets_to_disk(
+                circuit, num_observables, &mut frame_sim, written, options, out, obs_out.as_deref_mut(), write,
+            )?;
+        } else {
+            if options.prepend_observables as u32 + options.append_observables as u32 + obs_out.is_some() as u32 > 1 {
+                return Err("Can't combine --prepend_observables, --append_observables, or --obs_out".to_string());
+            }
+            frame_sim.reset_all();
+            frame_sim.do_circuit(circuit);
+            if let Some(why) = frame_sim.refused.take() {
+                return Err(why);
+            }
+
+            let zero: SimdBits<L> = SimdBits::new(0);
+            if let Some(sink) = &mut obs_out {
+                bytes.clear();
+                write_table_data(&mut bytes, written, num_observables, &zero, &frame_sim.obs_record, options.obs_out_format, b'L', b'L', num_observables)?;
+                sink.put(&bytes, write);
+            }
+
+            let det_data = &frame_sim.det_record.storage;
+            bytes.clear();
+            if concat {
+                let (first, second, transition);
+                if options.prepend_observables {
+                    out_concat_buf.overwrite_major_range_with(num_observables, det_data, 0, num_detectors);
+                    out_concat_buf.overwrite_major_range_with(0, &frame_sim.obs_record, 0, num_observables);
+                    (first, second, transition) = (b'L', b'D', num_observables);
+                } else {
+                    out_concat_buf.overwrite_major_range_with(0, det_data, 0, num_detectors);
+                    out_concat_buf.overwrite_major_range_with(num_detectors, &frame_sim.obs_record, 0, num_observables);
+                    (first, second, transition) = (b'D', b'L', num_detectors);
+                }
+                write_table_data(&mut bytes, written, num_out, &zero, &out_concat_buf, options.format, first, second, transition)?;
+            } else {
+                write_table_data(&mut bytes, written, num_detectors, &zero, det_data, options.format, b'D', b'L', num_detectors)?;
+            }
+            out.put(&bytes, write);
+        }
+        shots_left -= written;
+    }
+
+    // The caller's generator goes on as if it had been used directly.
+    *rng = frame_sim.rng.clone();
+    out.done(&[], write)?;
+    if let Some(sink) = obs_out {
+        sink.done(&[], write)?;
+    }
+    Ok(())
+}
+
+fn rerun_frame_sim_while_streaming_dets_to_disk<const L: usize, F: FnMut(&[u8])>(
+    circuit: &Circuit,
+    num_observables: usize,
+    sim: &mut FrameSimulator<L>,
+    num_shots: usize,
+    options: DetectionOptions,
+    out: &mut Sink,
+    obs_out: Option<&mut Sink>,
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    const WRITE_SIZE: usize = 256;
+    let mut writer = MeasureRecordBatchWriter::new(num_shots, options.format)?;
+    sim.reset_all();
+    writer.begin_result_type(b'D');
+    circuit.for_each_operation(&mut |op| {
+        let is_detector = op.gate_type == GateType::DETECTOR;
+        sim.do_gate(op);
+        sim.m_record.mark_all_as_written();
+        if is_detector && sim.det_record.unwritten >= WRITE_SIZE {
+            writer.batch_write_bytes(&sim.det_record.storage, WRITE_SIZE >> 6);
+            sim.det_record.clear();
+        }
+    });
+    if let Some(why) = sim.refused.take() {
+        return Err(why);
+    }
+    for k in sim.det_record.stored - sim.det_record.unwritten..sim.det_record.stored {
+        writer.batch_write_bit(sim.det_record.storage.row(k));
+    }
+    if options.append_observables {
+        writer.begin_result_type(b'L');
+        for k in 0..num_observables {
+            writer.batch_write_bit(sim.obs_record.row(k));
+        }
+    }
+    let mut bytes = Vec::new();
+    writer.write_end(&mut bytes);
+    out.put(&bytes, write);
+
+    if let Some(sink) = obs_out {
+        bytes.clear();
+        let zero: SimdBits<L> = SimdBits::new(0);
+        write_table_data(&mut bytes, num_shots, num_observables, &zero, &sim.obs_record, options.obs_out_format, b'L', b'L', num_observables)?;
+        sink.put(&bytes, write);
+    }
+    Ok(())
+}
+
+/// Samples `num_shots` shots at once and returns the tables of detection events and of observable flips, whose rows
+/// are results and whose columns are shots.
+pub fn sample_batch_detection_events<const L: usize>(
+    gate_data: &GateDataMap,
+    circuit: &Circuit,
+    num_shots: usize,
+    rng: &mut Mt19937_64,
+) -> Result<(SimdBitTable<L>, SimdBitTable<L>), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let stats = circuit.compute_stats(gate_data);
+    let mut sim: FrameSimulator<L> = FrameSimulator::new(gate_data, stats, num_shots, rng.clone());
+    sim.reset_all();
+    sim.do_circuit(circuit);
+    if let Some(why) = sim.refused.take() {
+        return Err(why);
+    }
+    *rng = sim.rng.clone();
+    Ok((sim.det_record.storage, sim.obs_record))
+}
+
+/// `should_use_streaming_because_bit_count_is_too_large_to_store` (`force_streaming.cc`).
+pub fn should_use_streaming_because_bit_count_is_too_large_to_store(bit_count: u64) -> bool {
+    bit_count > (1u64 << 32)
+}
+
+/// Samples measurements into a table whose rows are results and whose columns are shots, or, if `transposed`, the
+/// other way about.
+pub fn sample_batch_measurements<const L: usize>(
+    gate_data: &GateDataMap,
+    circuit: &Circuit,
+    reference_sample: &SimdBits<L>,
+    num_samples: usize,
+    rng: &mut Mt19937_64,
+    transposed: bool,
+) -> Result<SimdBitTable<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let stats = circuit.compute_stats(gate_data);
+    let mut sim: FrameSimulator<L> = FrameSimulator::new(gate_data, stats, num_samples, rng.clone());
+    sim.reset_all();
+    sim.do_circuit(circuit);
+    if let Some(why) = sim.refused.take() {
+        return Err(why);
+    }
+    *rng = sim.rng.clone();
+    let mut result = sim.m_record.storage;
+    let mut transposed = transposed;
+
+    if reference_sample.not_zero() {
+        result = transposed_vs_ref(num_samples, &result, reference_sample);
+        transposed = !transposed;
+    }
+
+    if transposed {
+        result = result.transposed();
+    }
+
+    Ok(result)
+}
+
+/// Samples measurements and hands the output to `write`, batch by batch.
+///
+/// The batches are 1024 shots and a shorter last one, whatever the width and whether or not the results are streamed
+/// (rule D1 (docs/DESIGN.md)). Stim shrinks its batch by the word width when memory is short, which would make the output depend on
+/// the width; here only the storing changes. `force_streaming` is what Stim's `DebugForceResultStreamingRaii` does.
+pub fn sample_batch_measurements_writing_results_to_disk<const L: usize, F: FnMut(&[u8])>(
+    gate_data: &GateDataMap,
+    circuit: &Circuit,
+    reference_sample: &SimdBits<L>,
+    num_shots: u64,
+    format: SampleFormat,
+    rng: &mut Mt19937_64,
+    force_streaming: bool,
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if num_shots == 0 {
+        return Ok(());
+    }
+    let stats = circuit.compute_stats(gate_data);
+    let num_measurements = stats.num_measurements as usize;
+    let pooled = DRAW_METHOD == DrawMethod::Pooled;
+    let mut batch_size = if pooled { BATCH_SHOTS } else { num_shots.min(MAX_BATCH_SIZE as u64) as usize };
+    let memory_per_full_shot = 2 * stats.num_qubits as u64 + stats.num_measurements;
+    let streaming = force_streaming
+        || should_use_streaming_because_bit_count_is_too_large_to_store(memory_per_full_shot.saturating_mul(batch_size as u64));
+
+    let mut frame_sim: FrameSimulator<L> = FrameSimulator::new(gate_data, stats, batch_size, rng.clone());
+    let mut shots_left = num_shots;
+    let mut out: Vec<u8> = Vec::new();
+    let key = if pooled { make_pooled(&mut frame_sim, circuit) } else { 0 };
+    let mut batch_number = 0;
+    while shots_left > 0 {
+        if pooled {
+            frame_sim.pooled_cursor().start_batch(key, batch_number);
+            batch_number += 1;
+        } else if shots_left < batch_size as u64 {
+            batch_size = shots_left as usize;
+            let rng = frame_sim.rng.clone();
+            frame_sim = FrameSimulator::new(gate_data, stats, batch_size, rng);
+        }
+        out.clear();
+        frame_sim.reset_all();
+        // The shots written of this batch.
+        let written = (batch_size as u64).min(shots_left) as usize;
+        if streaming {
+            let mut writer = MeasureRecordBatchWriter::new(written, format)?;
+            let sim = &mut frame_sim;
+            circuit.for_each_operation(&mut |op| {
+                sim.do_gate(op);
+                sim.m_record.intermediate_write_unwritten_results_to(&mut writer, &reference_sample.words);
+            });
+            frame_sim.m_record.final_write_unwritten_results_to(&mut writer, &reference_sample.words, &mut out);
+        } else {
+            frame_sim.do_circuit(circuit);
+            // Before the table is written: a refused circuit may not have filled it.
+            if let Some(why) = frame_sim.refused.take() {
+                return Err(why);
+            }
+            write_table_data(
+                &mut out,
+                written,
+                num_measurements,
+                reference_sample,
+                &frame_sim.m_record.storage,
+                format,
+                b'M',
+                b'M',
+                0,
+            )?;
+        }
+        if let Some(why) = frame_sim.refused.take() {
+            return Err(why);
+        }
+        write(&out);
+        shots_left -= written as u64;
+    }
+    *rng = frame_sim.rng.clone();
+    Ok(())
+}

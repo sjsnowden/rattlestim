@@ -1,0 +1,90 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_m2d.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `command_m2d.cc`: converts measurement data into detection event data.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::cmd::command_io::{read_path_or_stdin, read_file, read_text_file, Sink};
+use crate::gates::gates::GateDataMap;
+use crate::io::measure_record_reader::Input;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::simulators::measurements_to_detection_events::stream_measurements_to_detection_events;
+use crate::util_bot::arg_parse::{
+    check_for_unknown_arguments, find_bool_argument, find_format_argument, find_path_argument,
+};
+use crate::util_top::transform_without_feedback::circuit_with_inlined_feedback;
+
+pub fn command_m2d<const L: usize, F: FnMut(&[u8])>(
+    gate_data: &GateDataMap,
+    args: &[String],
+    stdin: &dyn Fn() -> Result<Vec<u8>, String>,
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_for_unknown_arguments(
+        &[
+            "--circuit",
+            "--in_format",
+            "--append_observables",
+            "--out_format",
+            "--out",
+            "--in",
+            "--skip_reference_sample",
+            "--sweep",
+            "--sweep_format",
+            "--obs_out",
+            "--obs_out_format",
+            "--ran_without_feedback",
+        ],
+        &["--m2d"],
+        "m2d",
+        args,
+    )?;
+    let in_format = find_format_argument("--in_format", None, args)?;
+    let out_format = find_format_argument("--out_format", Some(SampleFormat::Format01), args)?;
+    let sweep_format = find_format_argument("--sweep_format", Some(SampleFormat::Format01), args)?;
+    let obs_out_format = find_format_argument("--obs_out_format", Some(SampleFormat::Format01), args)?;
+    let append_observables = find_bool_argument("--append_observables", args)?;
+    let skip_reference_sample = find_bool_argument("--skip_reference_sample", args)?;
+    let ran_without_feedback = find_bool_argument("--ran_without_feedback", args)?;
+    let circuit_path = match find_path_argument("--circuit", args)? {
+        Some(p) => p,
+        None => return Err("Missing command line argument: '--circuit'".to_string()),
+    };
+    let mut circuit = Circuit::from_text(gate_data, &read_text_file(circuit_path)?)?;
+    if ran_without_feedback {
+        circuit = circuit_with_inlined_feedback(gate_data, &circuit)?;
+    }
+    let in_path = find_path_argument("--in", args)?;
+    let out_path = find_path_argument("--out", args)?;
+    let sweep_path = find_path_argument("--sweep", args)?;
+    let obs_out_path = find_path_argument("--obs_out", args)?;
+    let mut input = Input::new(read_path_or_stdin(in_path, stdin)?);
+    let mut out = Sink::new(out_path)?;
+    let mut sweep_input = match sweep_path {
+        Some(p) => Some(Input::new(read_file(p)?)),
+        None => None,
+    };
+    let mut obs_out = match obs_out_path {
+        Some(p) => Some(Sink::new(Some(p))?),
+        None => None,
+    };
+    stream_measurements_to_detection_events::<L, F>(
+        gate_data,
+        &mut input,
+        in_format,
+        sweep_input.as_mut(),
+        sweep_format,
+        &mut out,
+        out_format,
+        &circuit,
+        append_observables,
+        skip_reference_sample,
+        obs_out.as_mut(),
+        obs_out_format,
+        write,
+    )
+}

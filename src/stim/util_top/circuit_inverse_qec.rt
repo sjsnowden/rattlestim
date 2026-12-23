@@ -1,0 +1,516 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_inverse_qec.{h,cc,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `util_top/circuit_inverse_qec.{h,inl,cc}`: the circuit run backwards, keeping its detecting regions and
+//! the flows it is given.
+//!
+//! Where it departs from Stim, which is wrong in these:
+//! - a reset or measure-reset that names a qubit twice: each target is counted once, where Stim counts all the
+//!   targets once for each disjoint segment;
+//! - coordinates: a detector or qubit is shifted by the `SHIFT_COORDS` before it, where Stim uses those after it;
+//! - a flow naming one result twice (as `rec[0]` and `rec[-1]`): the two cancel.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::{Circuit, Operation};
+use crate::circuit::circuit_instruction::{CircuitInstruction, CircuitStats};
+use crate::circuit::gate_decomposition::for_each_disjoint_target_segment_in_instruction_reversed;
+use crate::circuit::gate_target::GateTarget;
+use crate::dem::dem_instruction::DemTarget;
+use crate::gates::gate_type::{GateType, GATE_TARGETS_PAIRS};
+use crate::gates::gates::GateDataMap;
+use crate::simulators::sparse_rev_frame_tracker::SparseUnsignedRevFrameTracker;
+use crate::stabilizers::flow::Flow;
+use crate::stabilizers::pauli_string::PauliString;
+
+fn add_coords(target: &mut Vec<f64>, offset: &[f64]) {
+    while target.len() < offset.len() {
+        target.push(0.0);
+    }
+    for k in 0..offset.len() {
+        target[k] += offset[k];
+    }
+}
+
+/// The coordinate shift in force before each `SHIFT_COORDS`, in order, and at the end.
+fn shifts_before(circuit: &Circuit, total: &mut Vec<f64>, before: &mut Vec<Vec<f64>>) {
+    circuit.for_each_operation(&mut |op| {
+        if op.gate_type == GateType::SHIFT_COORDS {
+            before.push(total.clone());
+            add_coords(total, op.args);
+        }
+    });
+}
+
+fn shifted(args: &[f64], shift: &[f64]) -> Vec<f64> {
+    let mut out = Vec::new();
+    for k in 0..args.len() {
+        out.push(args[k] + if k < shift.len() { shift[k] } else { 0.0 });
+    }
+    out
+}
+
+struct CircuitFlowReverser<'g> {
+    data: &'g GateDataMap,
+    stats: CircuitStats,
+    dont_turn_measurements_into_resets: bool,
+    rev: SparseUnsignedRevFrameTracker,
+    num_new_measurements: u64,
+    inverted_circuit: Circuit,
+    d2tag: BTreeMap<DemTarget, String>,
+    d2coords: BTreeMap<DemTarget, Vec<f64>>,
+    coord_shifts: Vec<f64>,
+    earlier_shifts: Vec<Vec<f64>>,
+    qubit_coords: Vec<Operation>,
+    d2ms: BTreeMap<DemTarget, BTreeSet<u64>>,
+}
+
+impl<'g> CircuitFlowReverser<'g> {
+    fn active_terms(&self) -> BTreeSet<DemTarget> {
+        let mut active = BTreeSet::new();
+        for ds in self.rev.xs.iter().chain(self.rev.zs.iter()) {
+            for &t in ds.range() {
+                active.insert(t);
+            }
+        }
+        for (_, ds) in self.rev.rec_bits.iter() {
+            for &t in ds.range() {
+                active.insert(t);
+            }
+        }
+        active
+    }
+
+    /// The next result of the new circuit is the old result `index`.
+    fn reindex(&mut self, index: u64) {
+        if let Some(found) = self.rev.rec_bits.get(&index) {
+            for &dem_target in found.range() {
+                self.d2ms.entry(dem_target).or_default().insert(self.num_new_measurements);
+            }
+        }
+        self.num_new_measurements += 1;
+    }
+
+    fn do_rp_mrp_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let gate = self.data.get(inst.gate_type);
+        let num_qubits = inst.targets.iter().map(|t| t.qubit_value() as usize + 1).max().unwrap_or(0);
+        for_each_disjoint_target_segment_in_instruction_reversed(inst, num_qubits, &mut |segment| {
+            // Each reset effect becomes a measurement effect in the inverted circuit. Index these measurements.
+            for k in (0..segment.targets.len()).rev() {
+                let q = segment.targets[k].qubit_value() as usize;
+                for &d in self.rev.xs[q].range().iter().chain(self.rev.zs[q].range().iter()) {
+                    self.d2ms.entry(d).or_default().insert(self.num_new_measurements);
+                }
+                self.num_new_measurements += 1;
+            }
+
+            // Undo the gate, ignoring measurement noise.
+            self.rev.undo_gate(&segment)?;
+            self.inverted_circuit.safe_append_reversed_targets(
+                self.data,
+                CircuitInstruction::new(gate.best_candidate_inverse_id, &[], segment.targets, inst.tag),
+                false,
+            )?;
+
+            // Measurement noise becomes noise-after-reset in the reversed circuit.
+            if !inst.args.is_empty() {
+                let ejected_noise = match inst.gate_type {
+                    GateType::MRX | GateType::MRY => GateType::Z_ERROR,
+                    GateType::MR => GateType::X_ERROR,
+                    _ => return Err(format!("Don't know how to invert {}", inst.str(self.data))),
+                };
+                self.inverted_circuit.safe_append_reversed_targets(
+                    self.data,
+                    CircuitInstruction::new(ejected_noise, segment.args, segment.targets, inst.tag),
+                    false,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn do_m2r_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        // The type of reset each measurement might be turned into.
+        let reset = match inst.gate_type {
+            GateType::MX => GateType::RX,
+            GateType::MY => GateType::RY,
+            GateType::M => GateType::R,
+            _ => return Err(format!("Don't know how to invert {}", inst.str(self.data))),
+        };
+        let gate = self.data.get(inst.gate_type);
+        for k in (0..inst.targets.len()).rev() {
+            let t = [inst.targets[k]];
+            let q = t[0].qubit_value() as usize;
+            let past = self.rev.num_measurements_in_past.wrapping_sub(1);
+            if !self.dont_turn_measurements_into_resets
+                && self.rev.xs[q].is_empty()
+                && self.rev.zs[q].is_empty()
+                && self.rev.rec_bits.contains_key(&past)
+                && inst.args.is_empty()
+            {
+                // Noiseless measurements with past-dependence and no future-dependence become resets.
+                self.inverted_circuit
+                    .safe_append(self.data, CircuitInstruction::new(reset, inst.args, &t, inst.tag))?;
+            } else {
+                // Measurements that aren't turned into resets need to be re-indexed.
+                self.reindex(past);
+                self.inverted_circuit.safe_append(
+                    self.data,
+                    CircuitInstruction::new(gate.best_candidate_inverse_id, inst.args, &t, inst.tag),
+                )?;
+            }
+            self.rev.undo_gate(&CircuitInstruction::new(gate.id, &[], &t, inst.tag))?;
+        }
+        Ok(())
+    }
+
+    fn do_measuring_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let gate = self.data.get(inst.gate_type);
+        let m = inst.count_measurement_results(self.data);
+
+        // Re-index the measurements for the reversed detectors.
+        for k in 0..m {
+            self.reindex(self.rev.num_measurements_in_past.wrapping_sub(k + 1));
+        }
+        self.inverted_circuit.safe_append_reversed_targets(
+            self.data,
+            CircuitInstruction::new(gate.best_candidate_inverse_id, inst.args, inst.targets, inst.tag),
+            gate.flags & GATE_TARGETS_PAIRS != 0,
+        )?;
+
+        self.rev.undo_gate(inst)
+    }
+
+    fn do_simple_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let gate = self.data.get(inst.gate_type);
+        self.rev.undo_gate(inst)?;
+        self.inverted_circuit.safe_append_reversed_targets(
+            self.data,
+            CircuitInstruction::new(gate.best_candidate_inverse_id, inst.args, inst.targets, inst.tag),
+            gate.flags & GATE_TARGETS_PAIRS != 0,
+        )
+    }
+
+    fn flush_detectors_and_observables(&mut self) -> Result<(), String> {
+        let active = self.active_terms();
+        let mut terms_to_erase = Vec::new();
+        for (&d, measurements) in self.d2ms.iter() {
+            let id;
+            let out_args: &[f64];
+            let out_gate;
+            if d.is_observable_id() {
+                if d.raw_id() >= self.stats.num_observables {
+                    continue;
+                }
+                id = [d.raw_id() as f64];
+                out_args = &id;
+                out_gate = GateType::OBSERVABLE_INCLUDE;
+            } else if active.contains(&d) {
+                continue;
+            } else {
+                out_args = self.d2coords.entry(d).or_default();
+                out_gate = GateType::DETECTOR;
+            }
+            let mut targets = Vec::new();
+            for &e in measurements.iter() {
+                let lookback = e as i64 - self.num_new_measurements as i64;
+                if lookback < -((1i64 << 24) - 1) {
+                    return Err("Measurement lookback is too large.".to_string());
+                }
+                targets.push(GateTarget::rec(lookback as i32));
+            }
+            let tag = self.d2tag.get(&d).map_or("", |t| t.as_str());
+            self.inverted_circuit.safe_append(self.data, CircuitInstruction::new(out_gate, out_args, &targets, tag))?;
+            terms_to_erase.push(d);
+        }
+        for d in terms_to_erase.iter() {
+            self.d2coords.remove(d);
+            self.d2ms.remove(d);
+            self.d2tag.remove(d);
+        }
+        Ok(())
+    }
+
+    fn do_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        match inst.gate_type {
+            GateType::DETECTOR => {
+                self.rev.undo_gate(inst)?;
+                let id = DemTarget::relative_detector_id(self.rev.num_detectors_in_past);
+                self.d2tag.insert(id, inst.tag.to_string());
+                self.d2coords.insert(id, shifted(inst.args, &self.coord_shifts));
+            }
+            GateType::OBSERVABLE_INCLUDE => {
+                let mut paulis = Vec::new();
+                for &t in inst.targets.iter() {
+                    if t.is_pauli_target() {
+                        paulis.push(t);
+                    }
+                }
+                if paulis.is_empty() {
+                    self.d2tag.insert(DemTarget::observable_id(inst.args[0] as u64), inst.tag.to_string());
+                } else {
+                    self.inverted_circuit.operations.push(Operation {
+                        gate_type: GateType::OBSERVABLE_INCLUDE,
+                        args: inst.args.to_vec(),
+                        targets: paulis,
+                        tag: inst.tag.to_string(),
+                    });
+                }
+                self.rev.undo_gate(inst)?;
+            }
+            GateType::TICK
+            | GateType::I
+            | GateType::II
+            | GateType::I_ERROR
+            | GateType::II_ERROR
+            | GateType::X
+            | GateType::Y
+            | GateType::Z
+            | GateType::C_XYZ
+            | GateType::C_NXYZ
+            | GateType::C_XNYZ
+            | GateType::C_XYNZ
+            | GateType::C_ZYX
+            | GateType::C_NZYX
+            | GateType::C_ZNYX
+            | GateType::C_ZYNX
+            | GateType::SQRT_X
+            | GateType::SQRT_X_DAG
+            | GateType::SQRT_Y
+            | GateType::SQRT_Y_DAG
+            | GateType::S
+            | GateType::S_DAG
+            | GateType::SQRT_XX
+            | GateType::SQRT_XX_DAG
+            | GateType::SQRT_YY
+            | GateType::SQRT_YY_DAG
+            | GateType::SQRT_ZZ
+            | GateType::SQRT_ZZ_DAG
+            | GateType::SPP
+            | GateType::SPP_DAG
+            | GateType::SWAP
+            | GateType::ISWAP
+            | GateType::CXSWAP
+            | GateType::SWAPCX
+            | GateType::CZSWAP
+            | GateType::ISWAP_DAG
+            | GateType::XCX
+            | GateType::XCY
+            | GateType::YCX
+            | GateType::YCY
+            | GateType::H
+            | GateType::H_XY
+            | GateType::H_YZ
+            | GateType::H_NXZ
+            | GateType::H_NXY
+            | GateType::H_NYZ
+            | GateType::DEPOLARIZE1
+            | GateType::DEPOLARIZE2
+            | GateType::X_ERROR
+            | GateType::Y_ERROR
+            | GateType::Z_ERROR
+            | GateType::PAULI_CHANNEL_1
+            | GateType::PAULI_CHANNEL_2
+            | GateType::E
+            | GateType::HERALDED_ERASE
+            | GateType::HERALDED_PAULI_CHANNEL_1 => self.do_simple_instruction(inst)?,
+            GateType::XCZ | GateType::YCZ | GateType::CX | GateType::CY | GateType::CZ => {
+                for &t in inst.targets.iter() {
+                    if t.is_measurement_record_target() {
+                        return Err(format!(
+                            "Time-reversing feedback isn't supported yet. Found feedback in: {}",
+                            inst.str(self.data)
+                        ));
+                    }
+                }
+                self.do_simple_instruction(inst)?;
+            }
+            GateType::MRX | GateType::MRY | GateType::MR | GateType::RX | GateType::RY | GateType::R => {
+                self.do_rp_mrp_instruction(inst)?;
+                self.flush_detectors_and_observables()?;
+            }
+            GateType::MX | GateType::MY | GateType::M => {
+                self.do_m2r_instruction(inst)?;
+                self.flush_detectors_and_observables()?;
+            }
+            GateType::MPAD | GateType::MPP | GateType::MXX | GateType::MYY | GateType::MZZ => {
+                self.do_measuring_instruction(inst)?;
+                self.flush_detectors_and_observables()?;
+            }
+            GateType::QUBIT_COORDS => {
+                self.qubit_coords.push(Operation {
+                    gate_type: inst.gate_type,
+                    args: shifted(inst.args, &self.coord_shifts),
+                    targets: inst.targets.to_vec(),
+                    tag: inst.tag.to_string(),
+                });
+            }
+            GateType::SHIFT_COORDS => {
+                if let Some(before) = self.earlier_shifts.pop() {
+                    self.coord_shifts = before;
+                }
+            }
+            _ => return Err(format!("Don't know how to invert {}", inst.str(self.data))),
+        }
+        Ok(())
+    }
+
+    fn xor_pauli_string_into_tracker<const L: usize>(&mut self, pauli_string: &PauliString<L>, target: DemTarget)
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        for q in 0..pauli_string.num_qubits {
+            if pauli_string.xs.get(q) {
+                self.rev.xs[q].xor_item(target);
+            }
+            if pauli_string.zs.get(q) {
+                self.rev.zs[q].xor_item(target);
+            }
+        }
+    }
+
+    fn flow_target(&self, k: usize) -> DemTarget {
+        DemTarget::observable_id(self.stats.num_observables + k as u64)
+    }
+
+    fn xor_flow_measurements_into_tracker<const L: usize>(&mut self, flows: &[Flow<L>]) -> Result<(), String>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let count = self.stats.num_measurements as i64;
+        for k in 0..flows.len() {
+            let target = self.flow_target(k);
+            for &measurement in flows[k].measurements.iter() {
+                let mut m = measurement as i64;
+                if m < 0 {
+                    m += count;
+                }
+                if m < 0 || m >= count {
+                    return Err(format!("Out of range measurement in one of the flows: {}", flows[k].str()));
+                }
+                self.rev.rec_bits.entry(m as u64).or_default().xor_item(target);
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_flow_observables_disappeared<const L: usize>(&self, flows: &[Flow<L>]) -> Result<(), String>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let mut example: Option<DemTarget> = None;
+        for ds in self.rev.xs.iter().chain(self.rev.zs.iter()) {
+            for &e in ds.range() {
+                example = Some(e);
+            }
+        }
+        let example = match example {
+            Some(e) => e,
+            None => return Ok(()),
+        };
+        if example.is_relative_detector_id() || example.raw_id() < self.stats.num_observables {
+            Err(format!(
+                "The detecting region of {} reached the start of the circuit.\nOnly flows given as arguments are \
+                 permitted to touch the start or end of the circuit.",
+                example.text()
+            ))
+        } else {
+            let flow = &flows[(example.raw_id() - self.stats.num_observables) as usize];
+            Err(format!("The circuit didn't satisfy one of the given flows (ignoring sign): {}", flow.str()))
+        }
+    }
+
+    fn build_inverted_flows<const L: usize>(&self, flows: &[Flow<L>]) -> Vec<Flow<L>>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let mut inverted_flows = Vec::new();
+        for k in 0..flows.len() {
+            let f = &flows[k];
+            let mut input = f.output.clone();
+            let mut output = f.input.clone();
+            input.sign = false;
+            output.sign = false;
+            let mut measurements = Vec::new();
+            if let Some(found) = self.d2ms.get(&self.flow_target(k)) {
+                for &m in found.iter() {
+                    measurements.push((m as i64 - self.num_new_measurements as i64) as i32);
+                }
+            }
+            inverted_flows.push(Flow { input, output, measurements, observables: Vec::new() });
+        }
+        inverted_flows
+    }
+}
+
+/// The time-reversed circuit and the time-reversed flows.
+pub fn circuit_inverse_qec<const L: usize>(
+    data: &GateDataMap,
+    circuit: &Circuit,
+    flows: &[Flow<L>],
+    dont_turn_measurements_into_resets: bool,
+) -> Result<(Circuit, Vec<Flow<L>>), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut max_flow_qubit: usize = 0;
+    for flow in flows.iter() {
+        max_flow_qubit = max_flow_qubit.max(flow.input.num_qubits).max(flow.output.num_qubits);
+    }
+    if max_flow_qubit >= (1 << 24) - 1 {
+        return Err("Flow qubit is too large. Not supported.".to_string());
+    }
+
+    let mut stats = circuit.compute_stats(data);
+    stats.num_qubits = stats.num_qubits.max(max_flow_qubit as u32 + 1);
+
+    let mut coord_shifts = Vec::new();
+    let mut earlier_shifts = Vec::new();
+    shifts_before(circuit, &mut coord_shifts, &mut earlier_shifts);
+
+    let rev = SparseUnsignedRevFrameTracker::new(
+        stats.num_qubits as usize,
+        stats.num_measurements,
+        stats.num_detectors,
+        true,
+    );
+    let mut reverser = CircuitFlowReverser {
+        data,
+        stats,
+        dont_turn_measurements_into_resets,
+        rev,
+        num_new_measurements: 0,
+        inverted_circuit: Circuit::new(),
+        d2tag: BTreeMap::new(),
+        d2coords: BTreeMap::new(),
+        coord_shifts,
+        earlier_shifts,
+        qubit_coords: Vec::new(),
+        d2ms: BTreeMap::new(),
+    };
+
+    for k in 0..flows.len() {
+        let target = reverser.flow_target(k);
+        reverser.xor_pauli_string_into_tracker(&flows[k].output, target);
+    }
+    reverser.xor_flow_measurements_into_tracker(flows)?;
+    let mut failure: Result<(), String> = Ok(());
+    circuit.for_each_operation_reverse(&mut |inst: CircuitInstruction<'_>| {
+        if failure.is_ok() {
+            failure = reverser.do_instruction(&inst);
+        }
+    });
+    failure?;
+    for k in 0..flows.len() {
+        let target = reverser.flow_target(k);
+        reverser.xor_pauli_string_into_tracker(&flows[k].input, target);
+    }
+    reverser.verify_flow_observables_disappeared(flows)?;
+
+    let inverted_flows = reverser.build_inverted_flows(flows);
+    let mut result = Circuit::new();
+    result.operations = reverser.qubit_coords;
+    result.operations.reverse();
+    result.append(data, &reverser.inverted_circuit);
+    Ok((result, inverted_flows))
+}

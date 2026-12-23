@@ -1,0 +1,137 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! `rattlestim noise`: a noiseless circuit and a noise function give a noisy circuit, in Stim's format. Stim has no
+//! such command.
+//!
+//! The function is flat or spread noise, given by flags, each with a rate `p` or a spread `low:high`, or a device's
+//! table (`--table FILE`). `--times FILE` gives how long operations take, for idle noise. `--data_qubits rule` (the
+//! default), `idle` or a list such as `1,3,5` says how the data qubits are known.
+
+use std::io::Write;
+
+use stim::circuit::circuit::Circuit;
+use stim::gates::gates::GateDataMap;
+use stim::noise::apply::{apply_noise, exact_text, DataQubits, Times};
+use stim::noise::function::{NoiseFunction, Rate, RateKind, RateNoise};
+use stim::noise::table::TableNoise;
+
+const FLAGS: [(&str, RateKind); 7] = [
+    ("--after_clifford_depolarization", RateKind::AfterGate),
+    ("--after_reset_flip_probability", RateKind::AfterReset),
+    ("--before_measure_flip_probability", RateKind::BeforeMeasure),
+    ("--before_round_data_depolarization", RateKind::BeforeRound),
+    ("--idle_depolarization", RateKind::Idle),
+    ("--idle_x", RateKind::IdleX),
+    ("--idle_z", RateKind::IdleZ),
+];
+
+fn number(flag: &str, text: &str) -> Result<f64, String> {
+    text.parse::<f64>().map_err(|_| format!("{flag}: '{text}' is not a rate"))
+}
+
+fn file(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|_| format!("can't read {path}"))
+}
+
+fn data_qubits_of(value: &str) -> Result<DataQubits, String> {
+    match value {
+        "rule" => return Ok(DataQubits::ByRule),
+        "idle" => return Ok(DataQubits::Idle),
+        _ => {}
+    }
+    let mut named = Vec::new();
+    for word in value.split(',') {
+        match word.trim().parse::<u32>() {
+            Ok(q) => named.push(q),
+            Err(_) => return Err(format!("--data_qubits takes rule, idle or a list such as 1,3,5, not '{value}'")),
+        }
+    }
+    Ok(DataQubits::Named(named))
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let mut input = None;
+    let mut output = None;
+    let mut table = None;
+    let mut times = None;
+    let mut ticks_per_round = None;
+    let mut data_qubits = DataQubits::ByRule;
+    let mut seed = 0u64;
+    let mut rates: [Option<Rate>; 7] = [None; 7];
+    let mut given = false;
+    let mut k = 0;
+    while k < args.len() {
+        let flag = args[k].as_str();
+        if k + 1 >= args.len() {
+            return Err(format!("{flag} needs a value"));
+        }
+        let value = args[k + 1].as_str();
+        k += 2;
+        let whole = |v: &str| v.parse::<u64>().map_err(|_| format!("{flag}: '{v}' is not a number"));
+        match flag {
+            "--in" => input = Some(value),
+            "--out" => output = Some(value),
+            "--table" => table = Some(value),
+            "--times" => times = Some(value),
+            "--data_qubits" => data_qubits = data_qubits_of(value)?,
+            "--ticks_per_round" => ticks_per_round = Some(whole(value)?),
+            "--spread_seed" => seed = whole(value)?,
+            _ => {
+                let kind = match FLAGS.iter().find(|f| f.0 == flag) {
+                    Some(f) => f.1,
+                    None => return Err(format!("noise has no flag {flag}. `rattlestim help noise` lists its flags.")),
+                };
+                given = true;
+                rates[kind.index()] = Some(match value.split_once(':') {
+                    Some((low, high)) => Rate::Spread(number(flag, low)?, number(flag, high)?),
+                    None => Rate::Flat(number(flag, value)?),
+                });
+            }
+        }
+    }
+    let data = GateDataMap::new();
+    let text = match input {
+        Some(path) => file(path)?,
+        None => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                .map_err(|_| "can't read standard input".to_string())?;
+            text
+        }
+    };
+    let circuit = Circuit::from_text(&data, &text)?;
+    let times = match times {
+        Some(path) => Some(Times::from_csv(&data, &file(path)?)?),
+        None => None,
+    };
+    let function: Box<dyn NoiseFunction> = match table {
+        Some(path) => {
+            if given {
+                return Err("give either --table or rates, not both".to_string());
+            }
+            Box::new(TableNoise::from_csv(&file(path)?)?)
+        }
+        None => Box::new(RateNoise::new(rates, seed)?),
+    };
+    let applied = apply_noise(&data, &circuit, function.as_ref(), times.as_ref(), ticks_per_round, &data_qubits)?;
+    if data_qubits == DataQubits::ByRule {
+        if let Some(list) = &applied.data_qubits {
+            let names: Vec<String> = list.iter().map(|q| format!("{q}")).collect();
+            eprintln!("data qubits by rule: {}", names.join(" "));
+        }
+    }
+    let result = exact_text(&data, &applied.circuit);
+    match output {
+        Some(path) => std::fs::write(path, result).map_err(|_| format!("can't write {path}")),
+        None => {
+            let mut stdout = std::io::stdout();
+            stdout.write_all(result.as_bytes()).and_then(|_| stdout.flush()).map_err(|_| "can't write".to_string())
+        }
+    }
+}
+
+pub fn main_noise(args: &[String]) {
+    if let Err(e) = run(args) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}

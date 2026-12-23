@@ -1,0 +1,1233 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/tableau.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `tableau.test.cc`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::gates::gate_type::GATE_TARGETS_PAIRS;
+use crate::gates::gates::GateDataMap;
+use crate::stabilizers::pauli_string::{pauli_xz_to_xyz, PauliString};
+use crate::stabilizers::tableau::{gate_tableau, Tableau};
+use crate::stabilizers::tableau_transposed_raii::TableauTransposedRaii;
+use crate::simulators::vector_simulator::VectorSimulator;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn ps<const L: usize>(text: &str) -> PauliString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    PauliString::from_str(text).unwrap()
+}
+
+/// Stim's `GATE_DATA.at(name).tableau<W>()`.
+fn gt<const L: usize>(data: &GateDataMap, name: &str) -> Tableau<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    gate_tableau(data.at(name).unwrap()).unwrap()
+}
+
+fn row_text<const L: usize>(t: &Tableau<L>, is_z: bool, q: usize) -> String
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if is_z { t.zs.row(q).to_owned_string().str() } else { t.xs.row(q).to_owned_string().str() }
+}
+
+// suite tableau
+fn t_identity<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let t = Tableau::<L>::identity(4);
+    assert_eq!(t.str(), "+-xz-xz-xz-xz-\n| ++ ++ ++ ++\n| XZ __ __ __\n| __ XZ __ __\n| __ __ XZ __\n| __ __ __ XZ");
+}
+
+fn t_gate1<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let gate1 = Tableau::<L>::gate1("+X", "+Z");
+    assert_eq!(row_text(&gate1, false, 0), "+X");
+    assert_eq!(gate1.eval_y_obs(0).str(), "+Y");
+    assert_eq!(row_text(&gate1, true, 0), "+Z");
+}
+
+fn tableau_agrees_with_unitary<const L: usize>(data: &GateDataMap, tableau: &Tableau<L>, unitary: &[&[(f32, f32)]]) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let n = tableau.num_qubits;
+    assert!(unitary.len() == 1usize << n);
+
+    let mut basis: Vec<PauliString<L>> = Vec::new();
+    for x in 0..2 {
+        for k in 0..n {
+            let mut p = PauliString::<L>::new(n);
+            if x == 1 {
+                p.xs.set(k, true);
+            } else {
+                p.zs.set(k, true);
+            }
+            basis.push(p);
+        }
+    }
+
+    for input_side_obs in basis.iter() {
+        let mut sim = VectorSimulator::new(n * 2);
+        // Create EPR pairs to test all possible inputs via state channel duality.
+        for q in 0..n {
+            sim.apply(data.at("H").unwrap().unitary_data, &[q]);
+            sim.apply(data.at("CX").unwrap().unitary_data, &[q, q + n]);
+        }
+        // Apply input-side observable.
+        sim.apply_pauli_string(data, input_side_obs.view(), n);
+        // Apply operation's unitary.
+        let mut qs = Vec::new();
+        for q in 0..n {
+            qs.push(q + n);
+        }
+        sim.apply(unitary, &qs);
+        // Apply output-side observable, which should cancel input-side.
+        let out = tableau.eval(input_side_obs.view()).unwrap();
+        sim.apply_pauli_string(data, out.view(), n);
+
+        // Verify that the state encodes the unitary matrix, with the input-side and output-side observables
+        // having perfectly cancelled out.
+        let mut scale = 1.0f32;
+        for _k in 0..n {
+            scale *= 0.5f32.sqrt();
+        }
+        for row in 0..1usize << n {
+            for col in 0..1usize << n {
+                let a = sim.state[(row << n) | col];
+                let b = (unitary[row][col].0 * scale, unitary[row][col].1 * scale);
+                let d = (a.0 - b.0, a.1 - b.1);
+                if (d.0 * d.0 + d.1 * d.1).sqrt() > 1e-4 {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
+}
+
+fn t_big_not_seeing_double<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let t = Tableau::<L>::new(500);
+    let s = row_text(&t, false, 0);
+    let mut n = 0;
+    for &c in s.as_bytes()[1..].iter() {
+        if c != b'_' {
+            n += 1;
+        }
+    }
+    assert_eq!(n, 1);
+}
+
+fn t_str<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    assert_eq!(Tableau::<L>::gate1("+X", "-Z").str(), "+-xz-\n| +-\n| XZ");
+    assert_eq!(gt::<L>(&data, "X").str(), "+-xz-\n| +-\n| XZ");
+    assert_eq!(gt::<L>(&data, "SQRT_Z").str(), "+-xz-\n| ++\n| YZ");
+    assert_eq!(gt::<L>(&data, "SQRT_Z_DAG").str(), "+-xz-\n| -+\n| YZ");
+    assert_eq!(gt::<L>(&data, "H_XZ").str(), "+-xz-\n| ++\n| ZX");
+    assert_eq!(gt::<L>(&data, "ZCX").str(), "+-xz-xz-\n| ++ ++\n| XZ _Z\n| X_ XZ");
+
+    let mut t = Tableau::<L>::new(4);
+    t.prepend_H_XZ(0);
+    t.prepend_H_XZ(1);
+    t.prepend_SQRT_Z(1);
+    t.prepend_ZCX(0, 2);
+    t.prepend_ZCX(1, 3);
+    t.prepend_ZCX(0, 1);
+    t.prepend_ZCX(1, 0);
+    assert_eq!(t.inverse(false).str(), "+-xz-xz-xz-xz-\n| ++ +- ++ ++\n| Z_ ZY _Z _Z\n| ZX _X _Z __\n| _X __ XZ __\n| __ _X __ XZ");
+    assert_eq!(t.inverse(true).str(), "+-xz-xz-xz-xz-\n| ++ ++ ++ ++\n| Z_ ZY _Z _Z\n| ZX _X _Z __\n| _X __ XZ __\n| __ _X __ XZ");
+    assert_eq!(t.str(), "+-xz-xz-xz-xz-\n| -+ ++ ++ ++\n| Z_ ZX _X __\n| YX _X __ _X\n| X_ X_ XZ __\n| X_ __ __ XZ");
+}
+
+fn t_gate_tableau_data_vs_unitary_data<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    for gate in data.items.iter() {
+        if gate.has_known_unitary_matrix() {
+            let t: Tableau<L> = gate_tableau(gate).unwrap();
+            assert!(tableau_agrees_with_unitary(&data, &t, gate.unitary_data), "{}", gate.name);
+        }
+    }
+}
+
+fn t_inverse_data<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    for gate in data.items.iter() {
+        if gate.has_known_unitary_matrix() {
+            let inv_gate = data.inverse(gate).unwrap();
+            let tab: Tableau<L> = gate_tableau(gate).unwrap();
+            let inv_tab: Tableau<L> = gate_tableau(inv_gate).unwrap();
+            assert!(tab.then(&inv_tab).equals(&Tableau::identity(tab.num_qubits)), "{} -> {}", gate.name, inv_gate.name);
+        }
+    }
+}
+
+fn t_eval<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let check = |t: &Tableau<L>, input: &str, want: &str| {
+        let p = ps::<L>(input);
+        assert!(t.eval(p.view()).unwrap().equals(&ps(want)));
+    };
+    let cnot = gt::<L>(&data, "ZCX");
+    for (a, b) in [("-XX", "-XI"), ("+XX", "+XI"), ("+ZZ", "+IZ"), ("+IY", "+ZY"), ("+YI", "+YX"), ("+YY", "-XZ")] {
+        check(&cnot, a, b);
+    }
+    let x2 = gt::<L>(&data, "SQRT_X");
+    for (a, b) in [("+X", "+X"), ("+Y", "+Z"), ("+Z", "-Y")] {
+        check(&x2, a, b);
+    }
+    let s = gt::<L>(&data, "SQRT_Z");
+    for (a, b) in [("+X", "+Y"), ("+Y", "-X"), ("+Z", "+Z")] {
+        check(&s, a, b);
+    }
+}
+
+fn t_apply_within<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let cnot = gt::<L>(&data, "ZCX");
+
+    let mut p1 = ps::<L>("-XX");
+    cnot.apply_within(&mut p1.ref_mut(), &[0, 1]);
+    assert!(p1.equals(&ps("-XI")));
+
+    let mut p2 = ps::<L>("+XX");
+    cnot.apply_within(&mut p2.ref_mut(), &[0, 1]);
+    assert!(p2.equals(&ps("+XI")));
+}
+
+fn t_equality<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    assert!(gt::<L>(&data, "SQRT_Z").equals(&gt(&data, "SQRT_Z")));
+    assert!(!gt::<L>(&data, "SQRT_Z").equals(&gt(&data, "ZCX")));
+    assert!(!gt::<L>(&data, "SQRT_Z").equals(&gt(&data, "SQRT_X")));
+    assert!(Tableau::<L>::new(1).equals(&gt(&data, "I")));
+    assert!(!Tableau::<L>::new(1).equals(&gt(&data, "X")));
+}
+
+fn check_scattered<const L: usize>(prepend: bool)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let add = |t: &mut Tableau<L>, name: &str, targets: &[usize]| {
+        if prepend {
+            t.inplace_scatter_prepend(&gt(&data, name), targets);
+        } else {
+            t.inplace_scatter_append(&gt(&data, name), targets);
+        }
+    };
+    let mut t1 = Tableau::<L>::identity(1);
+    add(&mut t1, "SQRT_Z", &[0]);
+    assert!(t1.equals(&gt(&data, "SQRT_Z")));
+    add(&mut t1, "SQRT_Z", &[0]);
+    assert!(t1.equals(&gt(&data, "Z")));
+    add(&mut t1, "SQRT_Z", &[0]);
+    assert!(t1.equals(&gt(&data, "SQRT_Z_DAG")));
+
+    // Test swap decomposition into exp(i pi/2 (XX + YY + ZZ)).
+    let mut t2 = Tableau::<L>::identity(2);
+    // ZZ^0.5
+    add(&mut t2, "SQRT_Z", &[0]);
+    add(&mut t2, "SQRT_Z", &[1]);
+    add(&mut t2, "ZCZ", &[0, 1]);
+    // YY^0.5
+    add(&mut t2, "SQRT_Y", &[0]);
+    add(&mut t2, "SQRT_Y", &[1]);
+    add(&mut t2, "H_YZ", &[0]);
+    add(&mut t2, "ZCY", &[0, 1]);
+    add(&mut t2, "H_YZ", &[0]);
+    // XX^0.5
+    add(&mut t2, "SQRT_X", &[0]);
+    add(&mut t2, "SQRT_X", &[1]);
+    add(&mut t2, "H_XZ", &[0]);
+    add(&mut t2, "ZCX", &[0, 1]);
+    add(&mut t2, "H_XZ", &[0]);
+    assert!(t2.equals(&gt(&data, "SWAP")));
+
+    // Test order dependence.
+    let mut t3 = Tableau::<L>::identity(2);
+    add(&mut t3, "H_XZ", &[0]);
+    add(&mut t3, "SQRT_X", &[1]);
+    add(&mut t3, "ZCX", &[0, 1]);
+    let want = if prepend {
+        [("XI", "ZX"), ("ZI", "XI"), ("IX", "IX"), ("IZ", "-XY")]
+    } else {
+        [("XI", "ZI"), ("ZI", "XX"), ("IX", "IX"), ("IZ", "-ZY")]
+    };
+    for (a, b) in want {
+        let p = ps::<L>(a);
+        assert!(t3.eval(p.view()).unwrap().equals(&ps(b)));
+    }
+}
+
+fn t_inplace_scatter_append<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_scattered::<L>(false);
+}
+
+fn t_inplace_scatter_prepend<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_scattered::<L>(true);
+}
+
+fn t_eval_y<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    for (name, q, want) in [("H_XZ", 0, "+X"), ("SQRT_Z", 0, "+Z"), ("H_YZ", 0, "+Y"), ("SQRT_Y", 0, "X"), ("SQRT_Y_DAG", 0, "-X"), ("ZCX", 1, "ZZ")] {
+        assert!(gt::<L>(&data, name).zs.row(q).to_owned_string().equals(&ps(want)));
+    }
+    for (name, q, want) in [
+        ("H_XZ", 0, "-Y"), ("SQRT_Z", 0, "-X"), ("H_YZ", 0, "+Z"), ("SQRT_Y", 0, "+Y"), ("SQRT_Y_DAG", 0, "+Y"),
+        ("SQRT_X", 0, "+Z"), ("SQRT_X_DAG", 0, "-Z"), ("ZCX", 1, "ZY"),
+    ] {
+        assert!(gt::<L>(&data, name).eval_y_obs(q).equals(&ps(want)));
+    }
+}
+
+/// Whether two ways of changing a tableau agree on a few tableaus and target lists.
+fn are_tableau_mutations_equivalent<const L: usize, F, G>(data: &GateDataMap, n: usize, mutation1: F, mutation2: G) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+    F: Fn(&mut Tableau<L>, &[usize]),
+    G: Fn(&mut Tableau<L>, &[usize]),
+{
+    let mut rng = independent_test_rng();
+    let mut test_tableau_dual = Tableau::<L>::identity(2 * n);
+    let mut targets1 = Vec::new();
+    let mut targets2 = Vec::new();
+    let mut targets3 = Vec::new();
+    for k in 0..n {
+        test_tableau_dual.inplace_scatter_append(&gt(data, "H_XZ"), &[k]);
+        test_tableau_dual.inplace_scatter_append(&gt(data, "ZCX"), &[k, k + n]);
+        targets1.push(k);
+        targets2.push(k + n);
+        targets3.push(k + (if k % 2 == 0 { 0 } else { n }));
+    }
+
+    let tableaus = vec![test_tableau_dual, Tableau::<L>::random(n + 10, &mut rng), Tableau::<L>::random(n + 30, &mut rng)];
+    let cases = vec![targets1, targets2, targets3];
+    for t in tableaus.iter() {
+        for targets in cases.iter() {
+            let mut t1 = t.clone();
+            let mut t2 = t.clone();
+            mutation1(&mut t1, targets);
+            mutation2(&mut t2, targets);
+            if !t1.equals(&t2) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn t_check_invariants<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    assert!(Tableau::<L>::gate1("X", "Z").satisfies_invariants());
+    assert!(Tableau::<L>::gate2("XI", "ZI", "IX", "IZ").satisfies_invariants());
+    assert!(!Tableau::<L>::gate1("X", "X").satisfies_invariants());
+    assert!(!Tableau::<L>::gate2("XI", "ZI", "XI", "ZI").satisfies_invariants());
+    assert!(!Tableau::<L>::gate2("XI", "II", "IX", "IZ").satisfies_invariants());
+}
+
+fn t_is_conjugation_by_pauli<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut tableau = Tableau::<L>::new(8);
+    assert!(tableau.is_pauli_product());
+    tableau.xs.signs.set(0, true);
+    tableau.xs.signs.set(3, true);
+    assert!(tableau.is_pauli_product());
+    tableau.xs.zt.set(0, 2, true);
+    tableau.zs.zt.set(0, 2, true);
+    assert!(!tableau.is_pauli_product());
+}
+
+fn t_to_pauli_string<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut tableau = Tableau::<L>::new(8);
+    tableau.xs.signs.set(3, true);
+    assert_eq!(tableau.to_pauli_string().unwrap().str(), "+___Z____");
+    tableau.zs.signs.set(3, true);
+    assert_eq!(tableau.to_pauli_string().unwrap().str(), "+___Y____");
+    tableau.xs.signs.set(3, false);
+    tableau.xs.signs.set(5, true);
+    assert_eq!(tableau.to_pauli_string().unwrap().str(), "+___X_Z__");
+    tableau.xs.zt.set(0, 1, true);
+    assert!(tableau.to_pauli_string().is_err());
+}
+
+fn t_from_pauli_string<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let empty = ps::<L>("");
+    let tableau_empty = Tableau::<L>::from_pauli_string(&empty);
+    assert!(tableau_empty.to_pauli_string().unwrap().equals(&empty));
+    let pauli_string = ps::<L>("+_XZX__YZZX");
+    let tableau = Tableau::<L>::from_pauli_string(&pauli_string);
+    assert!(tableau.to_pauli_string().unwrap().equals(&pauli_string));
+}
+
+fn t_random<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for n in [1usize, 2, 3, 30] {
+        for _k in 0..20 {
+            let t = Tableau::<L>::random(n, &mut rng);
+            assert!(t.satisfies_invariants());
+        }
+    }
+}
+
+fn prepends_agree<const L: usize, F>(data: &GateDataMap, name: &str, func: F) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+    F: Fn(&mut Tableau<L>, &[usize]),
+{
+    let n = if data.at(name).unwrap().flags & GATE_TARGETS_PAIRS != 0 { 2 } else { 1 };
+    are_tableau_mutations_equivalent(
+        data,
+        n,
+        |t: &mut Tableau<L>, targets: &[usize]| t.inplace_scatter_prepend(&gt(data, name), targets),
+        func,
+    )
+}
+
+fn appends_agree<const L: usize, F>(data: &GateDataMap, name: &str, func: F) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+    F: Fn(&mut Tableau<L>, &[usize]),
+{
+    let n = if data.at(name).unwrap().flags & GATE_TARGETS_PAIRS != 0 { 2 } else { 1 };
+    are_tableau_mutations_equivalent(
+        data,
+        n,
+        |t: &mut Tableau<L>, targets: &[usize]| t.inplace_scatter_append(&gt(data, name), targets),
+        func,
+    )
+}
+
+fn t_specialized_operation<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let by_name = |name: &'static str| {
+        let data = &data;
+        move |t: &mut Tableau<L>, targets: &[usize]| t.inplace_scatter_prepend(&gt(data, name), targets)
+    };
+    assert!(prepends_agree::<L, _>(&data, "X", by_name("X")));
+    assert!(prepends_agree::<L, _>(&data, "SQRT_Z", by_name("SQRT_Z")));
+    assert!(prepends_agree::<L, _>(&data, "ZCX", by_name("ZCX")));
+    assert!(!prepends_agree::<L, _>(&data, "H_XZ", by_name("SQRT_Y")));
+    assert!(!prepends_agree::<L, _>(&data, "ZCX", by_name("ZCZ")));
+
+    assert!(prepends_agree(&data, "H_XZ", |t: &mut Tableau<L>, q: &[usize]| t.prepend_H_XZ(q[0])), "H_XZ");
+    assert!(prepends_agree(&data, "H_YZ", |t: &mut Tableau<L>, q: &[usize]| t.prepend_H_YZ(q[0])), "H_YZ");
+    assert!(prepends_agree(&data, "H_XY", |t: &mut Tableau<L>, q: &[usize]| t.prepend_H_XY(q[0])), "H_XY");
+    assert!(prepends_agree(&data, "X", |t: &mut Tableau<L>, q: &[usize]| t.prepend_X(q[0])), "X");
+    assert!(prepends_agree(&data, "Y", |t: &mut Tableau<L>, q: &[usize]| t.prepend_Y(q[0])), "Y");
+    assert!(prepends_agree(&data, "Z", |t: &mut Tableau<L>, q: &[usize]| t.prepend_Z(q[0])), "Z");
+    assert!(prepends_agree(&data, "C_XYZ", |t: &mut Tableau<L>, q: &[usize]| t.prepend_C_XYZ(q[0])), "C_XYZ");
+    assert!(prepends_agree(&data, "C_ZYX", |t: &mut Tableau<L>, q: &[usize]| t.prepend_C_ZYX(q[0])), "C_ZYX");
+    assert!(prepends_agree(&data, "SQRT_X", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_X(q[0])), "SQRT_X");
+    assert!(prepends_agree(&data, "SQRT_Y", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_Y(q[0])), "SQRT_Y");
+    assert!(prepends_agree(&data, "SQRT_Z", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_Z(q[0])), "SQRT_Z");
+    assert!(prepends_agree(&data, "SQRT_X_DAG", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_X_DAG(q[0])), "SQRT_X_DAG");
+    assert!(prepends_agree(&data, "SQRT_Y_DAG", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_Y_DAG(q[0])), "SQRT_Y_DAG");
+    assert!(prepends_agree(&data, "SQRT_Z_DAG", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_Z_DAG(q[0])), "SQRT_Z_DAG");
+    assert!(prepends_agree(&data, "SWAP", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SWAP(q[0], q[1])), "SWAP");
+    assert!(prepends_agree(&data, "ZCX", |t: &mut Tableau<L>, q: &[usize]| t.prepend_ZCX(q[0], q[1])), "ZCX");
+    assert!(prepends_agree(&data, "ZCY", |t: &mut Tableau<L>, q: &[usize]| t.prepend_ZCY(q[0], q[1])), "ZCY");
+    assert!(prepends_agree(&data, "ZCZ", |t: &mut Tableau<L>, q: &[usize]| t.prepend_ZCZ(q[0], q[1])), "ZCZ");
+    assert!(prepends_agree(&data, "ISWAP", |t: &mut Tableau<L>, q: &[usize]| t.prepend_ISWAP(q[0], q[1])), "ISWAP");
+    assert!(prepends_agree(&data, "ISWAP_DAG", |t: &mut Tableau<L>, q: &[usize]| t.prepend_ISWAP_DAG(q[0], q[1])), "ISWAP_DAG");
+    assert!(prepends_agree(&data, "XCX", |t: &mut Tableau<L>, q: &[usize]| t.prepend_XCX(q[0], q[1])), "XCX");
+    assert!(prepends_agree(&data, "XCY", |t: &mut Tableau<L>, q: &[usize]| t.prepend_XCY(q[0], q[1])), "XCY");
+    assert!(prepends_agree(&data, "XCZ", |t: &mut Tableau<L>, q: &[usize]| t.prepend_XCZ(q[0], q[1])), "XCZ");
+    assert!(prepends_agree(&data, "YCX", |t: &mut Tableau<L>, q: &[usize]| t.prepend_YCX(q[0], q[1])), "YCX");
+    assert!(prepends_agree(&data, "YCY", |t: &mut Tableau<L>, q: &[usize]| t.prepend_YCY(q[0], q[1])), "YCY");
+    assert!(prepends_agree(&data, "YCZ", |t: &mut Tableau<L>, q: &[usize]| t.prepend_YCZ(q[0], q[1])), "YCZ");
+    assert!(prepends_agree(&data, "SQRT_XX", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_XX(q[0], q[1])), "SQRT_XX");
+    assert!(prepends_agree(&data, "SQRT_XX_DAG", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_XX_DAG(q[0], q[1])), "SQRT_XX_DAG");
+    assert!(prepends_agree(&data, "SQRT_YY", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_YY(q[0], q[1])), "SQRT_YY");
+    assert!(prepends_agree(&data, "SQRT_YY_DAG", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_YY_DAG(q[0], q[1])), "SQRT_YY_DAG");
+    assert!(prepends_agree(&data, "SQRT_ZZ", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_ZZ(q[0], q[1])), "SQRT_ZZ");
+    assert!(prepends_agree(&data, "SQRT_ZZ_DAG", |t: &mut Tableau<L>, q: &[usize]| t.prepend_SQRT_ZZ_DAG(q[0], q[1])), "SQRT_ZZ_DAG");
+    assert!(appends_agree(&data, "X", |t: &mut Tableau<L>, q: &[usize]| TableauTransposedRaii::new(t).append_X(q[0])), "X");
+    assert!(appends_agree(&data, "H_XZ", |t: &mut Tableau<L>, q: &[usize]| TableauTransposedRaii::new(t).append_H_XZ(q[0])), "H_XZ");
+    assert!(appends_agree(&data, "H_XY", |t: &mut Tableau<L>, q: &[usize]| TableauTransposedRaii::new(t).append_H_XY(q[0])), "H_XY");
+    assert!(appends_agree(&data, "H_YZ", |t: &mut Tableau<L>, q: &[usize]| TableauTransposedRaii::new(t).append_H_YZ(q[0])), "H_YZ");
+    assert!(appends_agree(&data, "S", |t: &mut Tableau<L>, q: &[usize]| TableauTransposedRaii::new(t).append_S(q[0])), "S");
+    assert!(appends_agree(&data, "ZCX", |t: &mut Tableau<L>, q: &[usize]| TableauTransposedRaii::new(t).append_ZCX(q[0], q[1])), "ZCX");
+    assert!(appends_agree(&data, "ZCY", |t: &mut Tableau<L>, q: &[usize]| TableauTransposedRaii::new(t).append_ZCY(q[0], q[1])), "ZCY");
+    assert!(appends_agree(&data, "ZCZ", |t: &mut Tableau<L>, q: &[usize]| TableauTransposedRaii::new(t).append_ZCZ(q[0], q[1])), "ZCZ");
+    assert!(appends_agree(&data, "SWAP", |t: &mut Tableau<L>, q: &[usize]| TableauTransposedRaii::new(t).append_SWAP(q[0], q[1])), "SWAP");
+}
+
+fn t_expand<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let t = Tableau::<L>::random(4, &mut rng);
+    let mut t2 = t.clone();
+    let mut n = 8;
+    while n < 500 {
+        t2.expand(n, 1.0);
+        assert_eq!(t2.num_qubits, n);
+        for k in 0..n {
+            check_expanded_row(&t, &t2, k);
+            for k2 in 0..n {
+                check_expanded(&t, &t2, k, k2);
+            }
+        }
+        n += 255;
+    }
+}
+
+fn check_expanded_row<const L: usize>(t: &Tableau<L>, t2: &Tableau<L>, k: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if k < 4 {
+        assert_eq!(t.xs.signs.get(k), t2.xs.signs.get(k));
+        assert_eq!(t.zs.signs.get(k), t2.zs.signs.get(k));
+    } else {
+        assert!(!t2.xs.signs.get(k));
+        assert!(!t2.zs.signs.get(k));
+    }
+}
+
+fn check_expanded<const L: usize>(t: &Tableau<L>, t2: &Tableau<L>, k: usize, k2: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if k < 4 && k2 < 4 {
+        assert_eq!(t.xs.row(k).x(k2), t2.xs.row(k).x(k2));
+        assert_eq!(t.xs.row(k).z(k2), t2.xs.row(k).z(k2));
+        assert_eq!(t.zs.row(k).x(k2), t2.zs.row(k).x(k2));
+        assert_eq!(t.zs.row(k).z(k2), t2.zs.row(k).z(k2));
+    } else {
+        let diagonal = k == k2;
+        assert_eq!(t2.xs.row(k).x(k2), diagonal);
+        assert!(!t2.xs.row(k).z(k2));
+        assert!(!t2.zs.row(k).x(k2));
+        assert_eq!(t2.zs.row(k).z(k2), diagonal);
+    }
+}
+
+fn t_expand_pad<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let t = Tableau::<L>::random(4, &mut rng);
+    let mut t2 = t.clone();
+    let mut n = 8;
+    while n < 10000 {
+        n += 1;
+        t2.expand(n, 2.0);
+    }
+
+    assert_eq!(t2.num_qubits, n);
+    for k in 0..n {
+        check_expanded_row(&t, &t2, k);
+        let mut k2 = 0;
+        while k2 < n {
+            if k2 == 4 && k > 8 {
+                k2 = k - 2;
+            }
+            if k2 == k + 2 {
+                k2 = n - 1;
+            }
+            check_expanded(&t, &t2, k, k2);
+            k2 += 1;
+        }
+    }
+}
+
+fn t_expand_pad_equals<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut t = Tableau::<L>::random(15, &mut rng);
+    let mut t2 = t.clone();
+    t.expand(500, 1.0);
+    t2.expand(500, 2.0);
+    assert!(t.equals(&t2));
+}
+
+fn t_transposed_access<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let n = if 64 * L > 256 { 1000 } else { 400 };
+    let mut t = Tableau::<L>::new(n);
+    let m = t.xs.xt.data.num_bits_padded();
+    t.xs.xt.data.randomize(m, &mut rng);
+    t.xs.zt.data.randomize(m, &mut rng);
+    t.zs.xt.data.randomize(m, &mut rng);
+    t.zs.zt.data.randomize(m, &mut rng);
+    let mut inp = 0;
+    while inp < n {
+        let mut out = 0;
+        while out < n {
+            let bxx = t.xs.xt.get(inp, out);
+            let bxz = t.xs.zt.get(inp, out);
+            let bzx = t.zs.xt.get(inp, out);
+            let bzz = t.zs.zt.get(inp, out);
+
+            assert_eq!(t.xs.row(inp).x(out), bxx);
+            assert_eq!(t.xs.row(inp).z(out), bxz);
+            assert_eq!(t.zs.row(inp).x(out), bzx);
+            assert_eq!(t.zs.row(inp).z(out), bzz);
+
+            {
+                let trans = TableauTransposedRaii::new(&mut t);
+                assert_eq!(trans.tableau.xs.xt.get(out, inp), bxx);
+                assert_eq!(trans.tableau.xs.zt.get(out, inp), bxz);
+                assert_eq!(trans.tableau.zs.xt.get(out, inp), bzx);
+                assert_eq!(trans.tableau.zs.zt.get(out, inp), bzz);
+            }
+            out += 99;
+        }
+        inp += 99;
+    }
+}
+
+fn t_inverse<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let mut rng = independent_test_rng();
+    let mut t1 = Tableau::<L>::new(1);
+    assert!(t1.equals(&t1.inverse(false)));
+    t1.prepend_X(0);
+    assert!(t1.equals(&gt(&data, "X")));
+    let t2 = t1.inverse(false);
+    assert!(t1.equals(&gt(&data, "X")));
+    assert!(t2.equals(&gt(&data, "X")));
+
+    let mut k = 5;
+    while k < 20 {
+        let t1 = Tableau::<L>::random(k, &mut rng);
+        let t2 = t1.inverse(false);
+        assert!(t2.satisfies_invariants());
+        let p = PauliString::<L>::random(k, &mut rng);
+        let mid = t2.eval(p.view()).unwrap();
+        assert!(t1.eval(mid.view()).unwrap().equals(&p));
+        let mid = t1.eval(p.view()).unwrap();
+        assert!(t2.eval(mid.view()).unwrap().equals(&p));
+        k += 7;
+    }
+}
+
+fn t_prepend_pauli_product<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut t = Tableau::<L>::random(6, &mut rng);
+    let mut other = t.clone();
+    let p = ps::<L>("_XYZ__");
+    t.prepend_pauli_product(p.view());
+    other.prepend_X(1);
+    other.prepend_Y(2);
+    other.prepend_Z(3);
+    assert!(t.equals(&other));
+    let p = ps::<L>("Y_ZX__");
+    t.prepend_pauli_product(p.view());
+    other.prepend_X(3);
+    other.prepend_Y(0);
+    other.prepend_Z(2);
+    assert!(t.equals(&other));
+}
+
+fn t_then<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let cnot = gt::<L>(&data, "CNOT");
+    let swap = gt::<L>(&data, "SWAP");
+    let mut hh = Tableau::<L>::new(2);
+    hh.inplace_scatter_append(&gt(&data, "H"), &[0]);
+    hh.inplace_scatter_append(&gt(&data, "H"), &[1]);
+
+    assert!(cnot.then(&cnot).equals(&Tableau::new(2)));
+    assert!(hh.then(&cnot).then(&hh).equals(&swap.then(&cnot).then(&swap)));
+    assert!(cnot.then(&cnot).equals(&Tableau::new(2)));
+
+    let mut t = Tableau::<L>::new(2);
+    t.inplace_scatter_append(&gt(&data, "SQRT_X_DAG"), &[1]);
+    t = t.then(&gt(&data, "CY"));
+    t.inplace_scatter_append(&gt(&data, "SQRT_X"), &[1]);
+    assert!(t.equals(&gt(&data, "CZ")));
+}
+
+fn t_raised_to<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let cnot = gt::<L>(&data, "CNOT");
+    let id2 = Tableau::<L>::new(2);
+    for (k, odd) in [(-97268202i64, false), (-97268201, true), (-3, true), (-2, false), (-1, true), (0, false), (1, true), (2, false), (3, true), (4, false), (97268201, true), (97268202, false)] {
+        assert!(cnot.raised_to(k).equals(if odd { &cnot } else { &id2 }));
+    }
+
+    let s = gt::<L>(&data, "S");
+    let powers = [Tableau::<L>::new(1), s.clone(), gt::<L>(&data, "Z"), gt::<L>(&data, "S_DAG")];
+    for r in 0..4i64 {
+        assert!(s.raised_to(4 * -437829 + r).equals(&powers[r as usize]));
+        assert!(s.raised_to(4 * 437829 + r).equals(&powers[r as usize]));
+    }
+    for k in -5..8i64 {
+        assert!(s.raised_to(k).equals(&powers[k.rem_euclid(4) as usize]));
+    }
+
+    let mut p15 = Tableau::<L>::new(3);
+    p15.inplace_scatter_append(&gt(&data, "SQRT_X"), &[0]);
+    p15.inplace_scatter_append(&s, &[2]);
+    p15.inplace_scatter_append(&cnot, &[0, 1]);
+    p15.inplace_scatter_append(&cnot, &[1, 2]);
+    let id3 = Tableau::<L>::new(3);
+    for k in 1..15 {
+        assert!(!p15.raised_to(k).equals(&id3));
+    }
+    assert!(p15.raised_to(15).equals(&id3));
+    assert!(p15.raised_to(15 * 47321 + 4).equals(&p15.raised_to(4)));
+    assert!(p15.raised_to(15 * 47321 + 1).equals(&p15));
+    assert!(p15.raised_to(15 * -47321 + 1).equals(&p15));
+}
+
+fn t_transposed_xz_input<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let mut t = Tableau::<L>::random(4, &mut rng);
+    let x0;
+    let x1;
+    {
+        let tmp = TableauTransposedRaii::new(&mut t);
+        x0 = tmp.unsigned_x_input(0);
+        x1 = tmp.unsigned_x_input(1);
+    }
+    let mut tx0 = t.eval(x0.view()).unwrap();
+    let mut tx1 = t.eval(x1.view()).unwrap();
+    tx0.sign = false;
+    tx1.sign = false;
+    assert!(tx0.equals(&ps("X___")));
+    assert!(tx1.equals(&ps("_X__")));
+}
+
+fn t_direct_sum<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let t1 = Tableau::<L>::random(160, &mut rng);
+    let t2 = Tableau::<L>::random(170, &mut rng);
+    let mut t3 = t1.clone();
+    t3.add_assign(&t2);
+    assert!(t3.equals(&t1.add(&t2)));
+
+    let mut p1 = t1.xs.row(5).to_owned_string();
+    p1.ensure_num_qubits(160 + 170, 1.0);
+    assert!(t3.xs.row(5).to_owned_string().equals(&p1));
+
+    let p2 = row_text(&t2, false, 6);
+    let p3 = row_text(&t3, false, 166);
+    let p2 = p2.as_bytes();
+    let p3 = p3.as_bytes();
+    assert_eq!(p2[0], p3[0]);
+    for k in 0..160 {
+        assert_eq!(p3[1 + k], b'_');
+    }
+    for k in 0..170 {
+        assert_eq!(p3[1 + 160 + k], p2[1 + k]);
+    }
+}
+
+fn t_pauli_access_methods<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let t = Tableau::<L>::random(3, &mut rng);
+    let t_inv = t.inverse(false);
+    for i in 0..3 {
+        let x = t.xs.row(i).to_owned_string();
+        let y = t.eval_y_obs(i);
+        let z = t.zs.row(i).to_owned_string();
+        for j in 0..3 {
+            let xyz = |p: &PauliString<L>| pauli_xz_to_xyz(p.xs.get(j), p.zs.get(j));
+            assert_eq!(t.x_output_pauli_xyz(i, j), Ok(xyz(&x)));
+            assert_eq!(t.y_output_pauli_xyz(i, j), Ok(xyz(&y)));
+            assert_eq!(t.z_output_pauli_xyz(i, j), Ok(xyz(&z)));
+            assert_eq!(t_inv.inverse_x_output_pauli_xyz(i, j), Ok(xyz(&x)));
+            assert_eq!(t_inv.inverse_y_output_pauli_xyz(i, j), Ok(xyz(&y)));
+            assert_eq!(t_inv.inverse_z_output_pauli_xyz(i, j), Ok(xyz(&z)));
+        }
+    }
+
+    let mut t = Tableau::<L>::new(3);
+    t.xs.set_row(0, &ps("+XXX"));
+    t.xs.set_row(1, &ps("-XZY"));
+    t.xs.set_row(2, &ps("+Z_Z"));
+    t.zs.set_row(0, &ps("-_XZ"));
+    t.zs.set_row(1, &ps("-_X_"));
+    t.zs.set_row(2, &ps("-X__"));
+
+    let want_x: [[u8; 3]; 3] = [[1, 1, 1], [1, 3, 2], [3, 0, 3]];
+    let want_z: [[u8; 3]; 3] = [[0, 1, 3], [0, 1, 0], [1, 0, 0]];
+    for i in 0..3 {
+        for j in 0..3 {
+            assert_eq!(t.x_output_pauli_xyz(i, j), Ok(want_x[i][j]));
+            assert_eq!(t.z_output_pauli_xyz(i, j), Ok(want_z[i][j]));
+        }
+    }
+
+    let t = t.inverse(false);
+    for i in 0..3 {
+        for j in 0..3 {
+            assert_eq!(t.inverse_x_output_pauli_xyz(i, j), Ok(want_x[i][j]));
+            assert_eq!(t.inverse_z_output_pauli_xyz(i, j), Ok(want_z[i][j]));
+        }
+    }
+}
+
+fn t_inverse_pauli_string_acces_methods<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let t = Tableau::<L>::random(5, &mut rng);
+    let mut t_inv = t.inverse(false);
+    for skip_sign in [false, true] {
+        let mut y: Vec<PauliString<L>> = Vec::new();
+        for k in 0..3 {
+            y.push(t_inv.eval_y_obs(k));
+        }
+        if skip_sign {
+            t_inv.xs.signs.clear();
+            t_inv.zs.signs.clear();
+            for p in y.iter_mut() {
+                p.sign = false;
+            }
+        }
+        for k in 0..3 {
+            assert!(t.inverse_x_output(k, skip_sign).unwrap().equals(&t_inv.xs.row(k).to_owned_string()));
+            assert!(t.inverse_y_output(k, skip_sign).unwrap().equals(&y[k]));
+            assert!(t.inverse_z_output(k, skip_sign).unwrap().equals(&t_inv.zs.row(k).to_owned_string()));
+        }
+    }
+}
+
+/// The real entries `v`, as the simulator writes them.
+fn reals(v: &[f32]) -> Vec<(f32, f32)> {
+    v.iter().map(|&x| (x, 0.0)).collect()
+}
+
+/// The diagonal matrix of the entries.
+fn diagonal(entries: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let n = entries.len();
+    let mut out = Vec::new();
+    for row in 0..n {
+        for col in 0..n {
+            out.push(if row == col { entries[row] } else { (0.0, 0.0) });
+        }
+    }
+    out
+}
+
+fn check_unitary<const L: usize>(big: bool)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let is = |t: &Tableau<L>, little_endian: bool, want: Vec<(f32, f32)>| {
+        assert_eq!(t.to_flat_unitary_matrix(&data, little_endian), want);
+    };
+    let one = (1.0f32, 0.0f32);
+    let minus = (-1.0f32, 0.0f32);
+    let i = (0.0f32, 1.0f32);
+    let identity4 = reals(&[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.]);
+    let swap_low = reals(&[0., 1., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 1., 0.]);
+    let swap_high = reals(&[0., 0., 1., 0., 0., 0., 0., 1., 1., 0., 0., 0., 0., 1., 0., 0.]);
+    let anti = reals(&[0., 0., 0., 1., 0., 0., 1., 0., 0., 1., 0., 0., 1., 0., 0., 0.]);
+    // Stim's test of the big endian form asks for the little endian one of the single qubit matrices.
+    let e = big;
+
+    let mut t = Tableau::<L>::new(1);
+    is(&t, e, reals(&[1., 0., 0., 1.]));
+    t.prepend_SQRT_Y(0);
+    let s = 0.5f32.sqrt();
+    is(&t, false, reals(&[s, -s, s, s]));
+    t.prepend_SQRT_Y(0);
+    is(&t, false, reals(&[0., 1., -1., 0.]));
+    t.prepend_SQRT_Y(0);
+    is(&t, false, reals(&[s, s, -s, s]));
+
+    let mut t = Tableau::<L>::new(2);
+    is(&t, e, identity4.clone());
+    t.prepend_X(1);
+    is(&t, e, if big { swap_high.clone() } else { swap_low.clone() });
+    t.prepend_X(0);
+    is(&t, e, anti.clone());
+    t.prepend_X(1);
+    is(&t, e, if big { swap_low.clone() } else { swap_high.clone() });
+    t.prepend_X(0);
+
+    is(&t, e, identity4.clone());
+    t.prepend_Z(1);
+    is(&t, e, if big { diagonal(&[one, one, minus, minus]) } else { diagonal(&[one, minus, one, minus]) });
+    t.prepend_Z(0);
+    is(&t, e, diagonal(&[one, minus, minus, one]));
+    t.prepend_Z(1);
+    is(&t, e, if big { diagonal(&[one, minus, one, minus]) } else { diagonal(&[one, one, minus, minus]) });
+    t.prepend_Z(0);
+
+    t.prepend_SQRT_Z(0);
+    is(&t, e, if big { diagonal(&[one, i, one, i]) } else { diagonal(&[one, one, i, i]) });
+    t.prepend_SQRT_Z_DAG(0);
+
+    t.prepend_H_XZ(0);
+    t.prepend_H_XZ(1);
+    is(&t, e, reals(&[0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5]));
+}
+
+fn t_unitary_little_endian<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_unitary::<L>(false);
+}
+
+fn t_unitary_big_endian<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_unitary::<L>(true);
+}
+
+fn t_unitary_vs_gate_data<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    for gate in data.items.iter() {
+        if gate.has_known_unitary_matrix() {
+            let mut flat_expected = Vec::new();
+            for row in gate.unitary_data.iter() {
+                for &v in row.iter() {
+                    flat_expected.push(v);
+                }
+            }
+            let mut v = VectorSimulator::new(0);
+            v.state = flat_expected;
+            v.canonicalize_assuming_stabilizer_state(if gate.flags & GATE_TARGETS_PAIRS != 0 { 4.0 } else { 2.0 });
+            let t: Tableau<L> = gate_tableau(gate).unwrap();
+            assert_eq!(t.to_flat_unitary_matrix(&data, true), v.state, "{}", gate.name);
+        }
+    }
+}
+
+fn t_inverse_not_confused_by_size_padding<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    // The padding that avoids quadratic overhead goes past a word boundary.
+    let mut t = Tableau::<L>::new(1);
+    t.add_assign(&Tableau::new(500));
+
+    // Inverting it does not produce garbage.
+    let t_inv = t.inverse(false);
+    assert!(t_inv.equals(&t));
+}
+
+// suite tableau_ours
+// Not Stim's: two rows of one half written at once, in either order, with signs in one word and in two.
+fn t_with_two_rows<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let t = Tableau::<L>::random(300, &mut rng);
+    for (a, b) in [(0usize, 1usize), (1, 0), (3, 299), (299, 3), (63, 64), (255, 256)] {
+        let mut t2 = t.clone();
+        t2.xs.with_two_rows(a, b, |x, y| {
+            x.swap_with(y);
+            let flipped = !x.sign.get();
+            x.sign.set(flipped);
+        });
+        let mut want_a = t.xs.row(b).to_owned_string();
+        want_a.sign ^= true;
+        assert!(t2.xs.row(a).to_owned_string().equals(&want_a));
+        assert!(t2.xs.row(b).to_owned_string().equals(&t.xs.row(a).to_owned_string()));
+        for k in 0..300 {
+            if k != a && k != b {
+                assert!(t2.xs.row(k).to_owned_string().equals(&t.xs.row(k).to_owned_string()));
+            }
+        }
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    t.start_at_width("tableau.identity", 64);
+    t_identity::<1>();
+    t.start_at_width("tableau.identity", 128);
+    t_identity::<2>();
+    t.start_at_width("tableau.identity", 256);
+    t_identity::<4>();
+    t.start_at_width("tableau.gate1", 64);
+    t_gate1::<1>();
+    t.start_at_width("tableau.gate1", 128);
+    t_gate1::<2>();
+    t.start_at_width("tableau.gate1", 256);
+    t_gate1::<4>();
+    t.start_at_width("tableau.big_not_seeing_double", 64);
+    t_big_not_seeing_double::<1>();
+    t.start_at_width("tableau.big_not_seeing_double", 128);
+    t_big_not_seeing_double::<2>();
+    t.start_at_width("tableau.big_not_seeing_double", 256);
+    t_big_not_seeing_double::<4>();
+    t.start_at_width("tableau.str", 64);
+    t_str::<1>();
+    t.start_at_width("tableau.str", 128);
+    t_str::<2>();
+    t.start_at_width("tableau.str", 256);
+    t_str::<4>();
+    t.start_at_width("tableau.gate_tableau_data_vs_unitary_data", 64);
+    t_gate_tableau_data_vs_unitary_data::<1>();
+    t.start_at_width("tableau.gate_tableau_data_vs_unitary_data", 128);
+    t_gate_tableau_data_vs_unitary_data::<2>();
+    t.start_at_width("tableau.gate_tableau_data_vs_unitary_data", 256);
+    t_gate_tableau_data_vs_unitary_data::<4>();
+    t.start_at_width("tableau.inverse_data", 64);
+    t_inverse_data::<1>();
+    t.start_at_width("tableau.inverse_data", 128);
+    t_inverse_data::<2>();
+    t.start_at_width("tableau.inverse_data", 256);
+    t_inverse_data::<4>();
+    t.start_at_width("tableau.eval", 64);
+    t_eval::<1>();
+    t.start_at_width("tableau.eval", 128);
+    t_eval::<2>();
+    t.start_at_width("tableau.eval", 256);
+    t_eval::<4>();
+    t.start_at_width("tableau.apply_within", 64);
+    t_apply_within::<1>();
+    t.start_at_width("tableau.apply_within", 128);
+    t_apply_within::<2>();
+    t.start_at_width("tableau.apply_within", 256);
+    t_apply_within::<4>();
+    t.start_at_width("tableau.equality", 64);
+    t_equality::<1>();
+    t.start_at_width("tableau.equality", 128);
+    t_equality::<2>();
+    t.start_at_width("tableau.equality", 256);
+    t_equality::<4>();
+    t.start_at_width("tableau.inplace_scatter_append", 64);
+    t_inplace_scatter_append::<1>();
+    t.start_at_width("tableau.inplace_scatter_append", 128);
+    t_inplace_scatter_append::<2>();
+    t.start_at_width("tableau.inplace_scatter_append", 256);
+    t_inplace_scatter_append::<4>();
+    t.start_at_width("tableau.inplace_scatter_prepend", 64);
+    t_inplace_scatter_prepend::<1>();
+    t.start_at_width("tableau.inplace_scatter_prepend", 128);
+    t_inplace_scatter_prepend::<2>();
+    t.start_at_width("tableau.inplace_scatter_prepend", 256);
+    t_inplace_scatter_prepend::<4>();
+    t.start_at_width("tableau.eval_y", 64);
+    t_eval_y::<1>();
+    t.start_at_width("tableau.eval_y", 128);
+    t_eval_y::<2>();
+    t.start_at_width("tableau.eval_y", 256);
+    t_eval_y::<4>();
+    t.start_at_width("tableau.check_invariants", 64);
+    t_check_invariants::<1>();
+    t.start_at_width("tableau.check_invariants", 128);
+    t_check_invariants::<2>();
+    t.start_at_width("tableau.check_invariants", 256);
+    t_check_invariants::<4>();
+    t.start_at_width("tableau.is_conjugation_by_pauli", 64);
+    t_is_conjugation_by_pauli::<1>();
+    t.start_at_width("tableau.is_conjugation_by_pauli", 128);
+    t_is_conjugation_by_pauli::<2>();
+    t.start_at_width("tableau.is_conjugation_by_pauli", 256);
+    t_is_conjugation_by_pauli::<4>();
+    t.start_at_width("tableau.to_pauli_string", 64);
+    t_to_pauli_string::<1>();
+    t.start_at_width("tableau.to_pauli_string", 128);
+    t_to_pauli_string::<2>();
+    t.start_at_width("tableau.to_pauli_string", 256);
+    t_to_pauli_string::<4>();
+    t.start_at_width("tableau.from_pauli_string", 64);
+    t_from_pauli_string::<1>();
+    t.start_at_width("tableau.from_pauli_string", 128);
+    t_from_pauli_string::<2>();
+    t.start_at_width("tableau.from_pauli_string", 256);
+    t_from_pauli_string::<4>();
+    t.start_at_width("tableau.random", 64);
+    t_random::<1>();
+    t.start_at_width("tableau.random", 128);
+    t_random::<2>();
+    t.start_at_width("tableau.random", 256);
+    t_random::<4>();
+    t.start_at_width("tableau.specialized_operation", 64);
+    t_specialized_operation::<1>();
+    t.start_at_width("tableau.specialized_operation", 128);
+    t_specialized_operation::<2>();
+    t.start_at_width("tableau.specialized_operation", 256);
+    t_specialized_operation::<4>();
+    t.start_at_width("tableau.expand", 64);
+    t_expand::<1>();
+    t.start_at_width("tableau.expand", 128);
+    t_expand::<2>();
+    t.start_at_width("tableau.expand", 256);
+    t_expand::<4>();
+    t.start_at_width("tableau.expand_pad", 64);
+    t_expand_pad::<1>();
+    t.start_at_width("tableau.expand_pad", 128);
+    t_expand_pad::<2>();
+    t.start_at_width("tableau.expand_pad", 256);
+    t_expand_pad::<4>();
+    t.start_at_width("tableau.expand_pad_equals", 64);
+    t_expand_pad_equals::<1>();
+    t.start_at_width("tableau.expand_pad_equals", 128);
+    t_expand_pad_equals::<2>();
+    t.start_at_width("tableau.expand_pad_equals", 256);
+    t_expand_pad_equals::<4>();
+    t.start_at_width("tableau.transposed_access", 64);
+    t_transposed_access::<1>();
+    t.start_at_width("tableau.transposed_access", 128);
+    t_transposed_access::<2>();
+    t.start_at_width("tableau.transposed_access", 256);
+    t_transposed_access::<4>();
+    t.start_at_width("tableau.inverse", 64);
+    t_inverse::<1>();
+    t.start_at_width("tableau.inverse", 128);
+    t_inverse::<2>();
+    t.start_at_width("tableau.inverse", 256);
+    t_inverse::<4>();
+    t.start_at_width("tableau.prepend_pauli_product", 64);
+    t_prepend_pauli_product::<1>();
+    t.start_at_width("tableau.prepend_pauli_product", 128);
+    t_prepend_pauli_product::<2>();
+    t.start_at_width("tableau.prepend_pauli_product", 256);
+    t_prepend_pauli_product::<4>();
+    t.start_at_width("tableau.then", 64);
+    t_then::<1>();
+    t.start_at_width("tableau.then", 128);
+    t_then::<2>();
+    t.start_at_width("tableau.then", 256);
+    t_then::<4>();
+    t.start_at_width("tableau.raised_to", 64);
+    t_raised_to::<1>();
+    t.start_at_width("tableau.raised_to", 128);
+    t_raised_to::<2>();
+    t.start_at_width("tableau.raised_to", 256);
+    t_raised_to::<4>();
+    t.start_at_width("tableau.transposed_xz_input", 64);
+    t_transposed_xz_input::<1>();
+    t.start_at_width("tableau.transposed_xz_input", 128);
+    t_transposed_xz_input::<2>();
+    t.start_at_width("tableau.transposed_xz_input", 256);
+    t_transposed_xz_input::<4>();
+    t.start_at_width("tableau.direct_sum", 64);
+    t_direct_sum::<1>();
+    t.start_at_width("tableau.direct_sum", 128);
+    t_direct_sum::<2>();
+    t.start_at_width("tableau.direct_sum", 256);
+    t_direct_sum::<4>();
+    t.start_at_width("tableau.pauli_access_methods", 64);
+    t_pauli_access_methods::<1>();
+    t.start_at_width("tableau.pauli_access_methods", 128);
+    t_pauli_access_methods::<2>();
+    t.start_at_width("tableau.pauli_access_methods", 256);
+    t_pauli_access_methods::<4>();
+    t.start_at_width("tableau.inverse_pauli_string_acces_methods", 64);
+    t_inverse_pauli_string_acces_methods::<1>();
+    t.start_at_width("tableau.inverse_pauli_string_acces_methods", 128);
+    t_inverse_pauli_string_acces_methods::<2>();
+    t.start_at_width("tableau.inverse_pauli_string_acces_methods", 256);
+    t_inverse_pauli_string_acces_methods::<4>();
+    t.start_at_width("tableau.unitary_little_endian", 64);
+    t_unitary_little_endian::<1>();
+    t.start_at_width("tableau.unitary_little_endian", 128);
+    t_unitary_little_endian::<2>();
+    t.start_at_width("tableau.unitary_little_endian", 256);
+    t_unitary_little_endian::<4>();
+    t.start_at_width("tableau.unitary_big_endian", 64);
+    t_unitary_big_endian::<1>();
+    t.start_at_width("tableau.unitary_big_endian", 128);
+    t_unitary_big_endian::<2>();
+    t.start_at_width("tableau.unitary_big_endian", 256);
+    t_unitary_big_endian::<4>();
+    t.start_at_width("tableau.unitary_vs_gate_data", 64);
+    t_unitary_vs_gate_data::<1>();
+    t.start_at_width("tableau.unitary_vs_gate_data", 128);
+    t_unitary_vs_gate_data::<2>();
+    t.start_at_width("tableau.unitary_vs_gate_data", 256);
+    t_unitary_vs_gate_data::<4>();
+    t.start_at_width("tableau.inverse_not_confused_by_size_padding", 64);
+    t_inverse_not_confused_by_size_padding::<1>();
+    t.start_at_width("tableau.inverse_not_confused_by_size_padding", 128);
+    t_inverse_not_confused_by_size_padding::<2>();
+    t.start_at_width("tableau.inverse_not_confused_by_size_padding", 256);
+    t_inverse_not_confused_by_size_padding::<4>();
+    t.start_at_width("tableau_ours.with_two_rows", 64);
+    t_with_two_rows::<1>();
+    t.start_at_width("tableau_ours.with_two_rows", 128);
+    t_with_two_rows::<2>();
+    t.start_at_width("tableau_ours.with_two_rows", 256);
+    t_with_two_rows::<4>();
+}

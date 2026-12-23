@@ -1,0 +1,235 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+-- The new code's loops that do two exchanges at a time.
+
+from RattleGenerated.Prelude use ThisTarget
+mod NewPasses ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, [], bit_and, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+use Rattle.speedups.crate.needs as needs
+from Rattle.speedups.crate.proofs.Blocks use Fits, splits
+from Rattle.speedups.crate.proofs.Exchange use Splits
+from Rattle.speedups.crate.proofs.Facts use in_square
+from Rattle.speedups.crate.proofs.Quads use
+    Corners, Step, corners, first_lanes, lanes_done, own, owned, placed_all, placed_empty, placed_written, second_lanes
+from Rattle.speedups.specs use HasSquare, ShiftPair, Width, Word, high_row, low_row, pass, rounds
+from native.Bits use bit_and-two-pow-sub-one
+from native.Decide use ℕ_discrete
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The rows of a square of `64 * L` bits that the turn `n` changes: `k` and those `shift`, `2 * shift` and `3 * shift` on.
+fours : (L shift n k : ℕ) → ShiftPair shift → n < 16 * L → k ≡ n + 3 * (n - bit_and n (shift - 1))
+    → Corners shift (64 * L) n k
+fours L shift n k (inl is) below at =
+  subst (λ s. Corners s (64 * L) n k) (sym is) (subst (λ size. Corners 1 size n k) omega
+    (corners 1 (16 * L) n k (inl refl) (omega only below)
+      (at ∙ ap (λ m. n + 3 * (n - m)) (ap (λ s. bit_and n (s - 1)) is ∙ bit_and-two-pow-sub-one 0 n))))
+fours L shift n k (inr (inl is)) below at =
+  subst (λ s. Corners s (64 * L) n k) (sym is) (subst (λ size. Corners 4 size n k) omega
+    (corners 4 (4 * L) n k (inr (inl refl)) (omega only below)
+      (at ∙ ap (λ m. n + 3 * (n - m)) (ap (λ s. bit_and n (s - 1)) is ∙ bit_and-two-pow-sub-one 2 n))))
+fours L shift n k (inr (inr is)) below at =
+  subst (λ s. Corners s (64 * L) n k) (sym is) (subst (λ size. Corners 16 size n k) omega
+    (corners 16 L n k (inr (inr (inl refl))) (omega only below)
+      (at ∙ ap (λ m. n + 3 * (n - m)) (ap (λ s. bit_and n (s - 1)) is ∙ bit_and-two-pow-sub-one 4 n))))
+
+-- The last turn reaches the last row.
+last_four : (L shift n k : ℕ) → ShiftPair shift → n + 1 ≡ 16 * L → k ≡ n + 3 * (n - bit_and n (shift - 1))
+    → k + 3 * shift ≡ 64 * L - 1
+last_four L shift n k (inl is) end at =
+  let low : bit_and n (shift - 1) ≡ n % 1 = ap (λ s. bit_and n (s - 1)) is ∙ bit_and-two-pow-sub-one 0 n in
+  omega only (is, end, at, low)
+last_four L shift n k (inr (inl is)) end at =
+  let low : bit_and n (shift - 1) ≡ n % 4 = ap (λ s. bit_and n (s - 1)) is ∙ bit_and-two-pow-sub-one 2 n in
+  omega only (is, end, at, low)
+last_four L shift n k (inr (inr is)) end at =
+  let low : bit_and n (shift - 1) ≡ n % 16 = ap (λ s. bit_and n (s - 1)) is ∙ bit_and-two-pow-sub-one 4 n in
+  omega only (is, end, at, low)
+
+all_owned : (L shift r : ℕ) → ShiftPair shift → r < 64 * L → own shift r < 16 * L
+all_owned L shift r (inl is) below =
+  subst (λ s. own s r < 16 * L) (sym is) (let mine = owned 1 (16 * L) r (inl refl) (omega only below) in omega only mine)
+all_owned L shift r (inr (inl is)) below =
+  subst (λ s. own s r < 16 * L) (sym is) (let mine = owned 4 (4 * L) r (inr (inl refl)) (omega only below) in omega only mine)
+all_owned L shift r (inr (inr is)) below =
+  subst (λ s. own s r < 16 * L) (sym is) (let mine = owned 16 L r (inr (inr (inl refl))) (omega only below) in omega only mine)
+
+both_split : (L shift : ℕ) → ShiftPair shift → Splits (64 * L) shift × Splits (64 * L) (2 * shift)
+both_split L shift (inl is) =
+  (splits (64 * L) shift (0, 32 * L, is, omega), splits (64 * L) (2 * shift) (1, 16 * L, omega only is, omega))
+both_split L shift (inr (inl is)) =
+  (splits (64 * L) shift (2, 8 * L, is, omega), splits (64 * L) (2 * shift) (3, 4 * L, omega only is, omega))
+both_split L shift (inr (inr is)) =
+  (splits (64 * L) shift (4, 2 * L, is, omega), splits (64 * L) (2 * shift) (5, L, omega only is, omega))
+
+some_shift : (shift : ℕ) → ShiftPair shift → 0 < shift
+some_shift shift (inl is) = omega only is
+some_shift shift (inr (inl is)) = omega only is
+some_shift shift (inr (inr is)) = omega only is
+
+pub new-transpose_two_passes-add-i1-allowed {𝓁} : needs.new-transpose_two_passes-add-i1-allowed-goal {𝓁}
+new-transpose_two_passes-add-i1-allowed generics known failed (width, has) =
+  omega only (in_square (known.k.result + 3 * known.args.shift) width has
+    (fours generics.L known.args.shift known.loop-n.n known.k.result known.requires known.loop-n-test.is known.k.is).inside,
+    known.step.is, known.i0.is, known.ranges.data-length, failed)
+
+pub new-transpose_two_passes-add-i2-allowed {𝓁} : needs.new-transpose_two_passes-add-i2-allowed-goal {𝓁}
+new-transpose_two_passes-add-i2-allowed generics known failed (width, has) =
+  omega only (in_square (known.k.result + 3 * known.args.shift) width has
+    (fours generics.L known.args.shift known.loop-n.n known.k.result known.requires known.loop-n-test.is known.k.is).inside,
+    known.step.is, known.i0.is, known.i1.is, known.ranges.data-length, failed)
+
+pub new-transpose_two_passes-add-i3-allowed {𝓁} : needs.new-transpose_two_passes-add-i3-allowed-goal {𝓁}
+new-transpose_two_passes-add-i3-allowed generics known failed (width, has) =
+  omega only (in_square (known.k.result + 3 * known.args.shift) width has
+    (fours generics.L known.args.shift known.loop-n.n known.k.result known.requires known.loop-n-test.is known.k.is).inside,
+    known.step.is, known.i0.is, known.i1.is, known.i2.is, known.ranges.data-length, failed)
+
+pub new-transpose_two_passes-check_bound-2-allowed {𝓁} : needs.new-transpose_two_passes-check_bound-2-allowed-goal {𝓁}
+new-transpose_two_passes-check_bound-2-allowed generics known failed (width, has) =
+  omega only (in_square (known.k.result + 3 * known.args.shift) width has
+    (fours generics.L known.args.shift known.loop-n.n known.k.result known.requires known.loop-n-test.is known.k.is).inside,
+    known.step.is, known.i0.is, known.i1.is, known.loop-n.data-keeps_length, failed)
+
+pub new-transpose_two_passes-check_bound-3-allowed {𝓁} : needs.new-transpose_two_passes-check_bound-3-allowed-goal {𝓁}
+new-transpose_two_passes-check_bound-3-allowed generics known failed (width, has) =
+  omega only (in_square (known.k.result + 3 * known.args.shift) width has
+    (fours generics.L known.args.shift known.loop-n.n known.k.result known.requires known.loop-n-test.is known.k.is).inside,
+    known.step.is, known.i0.is, known.i1.is, known.i2.is, known.loop-n.data-keeps_length, failed)
+
+pub new-transpose_two_passes-check_bound-4-allowed {𝓁} : needs.new-transpose_two_passes-check_bound-4-allowed-goal {𝓁}
+new-transpose_two_passes-check_bound-4-allowed generics known failed (width, has) =
+  omega only (in_square (known.k.result + 3 * known.args.shift) width has
+    (fours generics.L known.args.shift known.loop-n.n known.k.result known.requires known.loop-n-test.is known.k.is).inside,
+    known.step.is, known.i0.is, known.i1.is, known.i2.is, known.i3.is, known.loop-n.data-keeps_length, failed)
+
+pub new-transpose_two_passes-loop-n-preserved {𝓁} : needs.new-transpose_two_passes-loop-n-preserved-goal {𝓁}
+new-transpose_two_passes-loop-n-preserved generics known =
+  ((λ end _. subst (λ r. known.args.start + r * known.args.stride < length known.args.«data».old)
+      (last_four generics.L known.args.shift known.loop-n.n known.k.result known.requires (sym next ∙ end) known.k.is)
+      (omega only (known.check_bound-4.ensures.value, known.loop-n.data-keeps_length, is_3))),
+    λ some. placed_written (low_row generics.L known.args.shift known.args.mask_1)
+      (high_row generics.L known.args.shift known.args.mask_1)
+      (low_row generics.L (2 * known.args.shift) known.args.mask_2)
+      (high_row generics.L (2 * known.args.shift) known.args.mask_2)
+      (fours generics.L known.args.shift known.loop-n.n known.k.result known.requires known.loop-n-test.is known.k.is)
+      (some_shift known.args.shift known.requires) some next known.i0.is is_1 is_2 is_3
+      known.check_bound-4.ensures.value
+      known.element-data.is known.element-data-2.is known.element-data-3.is known.element-data-4.is
+      (rw (known.exchange-w0.ensures.low, known.exchange-a.ensures.low, known.exchange-c.ensures.low, known.splat-m1.ensures.value, known.splat-s1.ensures.value, known.splat-m2.ensures.value, known.splat-s2.ensures.value) refl)
+      (rw (known.exchange-w1.ensures.low, known.exchange-a.ensures.high, known.exchange-c.ensures.high, known.splat-not_m1.ensures.value, known.splat-s1.ensures.value, known.splat-m2.ensures.value, known.splat-s2.ensures.value)
+        refl)
+      (rw (known.exchange-w0.ensures.high, known.exchange-a.ensures.low, known.exchange-c.ensures.low, known.splat-m1.ensures.value, known.splat-s1.ensures.value, known.splat-not_m2.ensures.value, known.splat-s2.ensures.value)
+        refl)
+      (rw (known.exchange-w1.ensures.high, known.exchange-a.ensures.high, known.exchange-c.ensures.high, known.splat-not_m1.ensures.value, known.splat-s1.ensures.value, known.splat-not_m2.ensures.value,
+        known.splat-s2.ensures.value) refl)
+      (known.loop-n.invariant.1 some))
+  where
+    next : (known.loop-n.n + 1) % address_space known.target ≡ known.loop-n.n + 1
+    next = mod-eq_of_lt (omega only (known.loop-n-test.is, known.mul-2.passed))
+    is_1 : known.i1.result ≡ known.args.start + (known.k.result + known.args.shift) * known.args.stride
+    is_1 = omega only (known.i1.is, known.i0.is, known.step.is)
+    is_2 : known.i2.result ≡ known.args.start + (known.k.result + 2 * known.args.shift) * known.args.stride
+    is_2 = omega only (known.i2.is, is_1, known.step.is)
+    is_3 : known.i3.result ≡ known.args.start + (known.k.result + 3 * known.args.shift) * known.args.stride
+    is_3 = omega only (known.i3.is, is_2, known.step.is)
+
+pub new-transpose_two_passes-returns-clause-reached {𝓁} : needs.new-transpose_two_passes-returns-clause-reached-goal {𝓁}
+new-transpose_two_passes-returns-clause-reached generics known width =
+  known.loop-n.invariant.0 (omega only (known.loop-n.is-between, known.loop-n-test.is)) (elim width [
+    | inl is ↦ omega only (is, known.loop-n-test.is)
+    | inr (inl is) ↦ omega only (is, known.loop-n-test.is)
+    | inr (inr is) ↦ omega only (is, known.loop-n-test.is)
+  ])
+
+pub new-transpose_two_passes-returns {𝓁} : needs.new-transpose_two_passes-returns-goal {𝓁}
+new-transpose_two_passes-returns generics known some =
+  known.end-data ∙ go (ℕ_discrete generics.L 0)
+  where
+    end : known.loop-n.n ≡ 16 * generics.L
+    end = omega only (known.loop-n.is-between, known.loop-n-test.is)
+    go : Dec (generics.L ≡ 0) → known.loop-n.«data»
+      ≡ pass generics.L known.args.start known.args.stride (2 * known.args.shift) known.args.mask_2
+        (pass generics.L known.args.start known.args.stride known.args.shift known.args.mask_1 known.args.«data».old)
+    go (yes none) =
+      placed_empty (low_row generics.L known.args.shift known.args.mask_1)
+        (high_row generics.L known.args.shift known.args.mask_1)
+        (low_row generics.L (2 * known.args.shift) known.args.mask_2)
+        (high_row generics.L (2 * known.args.shift) known.args.mask_2)
+        (omega only none) (known.loop-n.invariant.1 some)
+    go (no lanes) =
+      placed_all (low_row generics.L known.args.shift known.args.mask_1)
+        (high_row generics.L known.args.shift known.args.mask_1)
+        (low_row generics.L (2 * known.args.shift) known.args.mask_2)
+        (high_row generics.L (2 * known.args.shift) known.args.mask_2)
+        (both_split generics.L known.args.shift known.requires).0 (both_split generics.L known.args.shift known.requires).1
+        some (known.loop-n.invariant.0 end (omega only (end, lanes)))
+        (λ r below. subst (λ n. own known.args.shift r < n) (sym end)
+          (all_owned generics.L known.args.shift r known.requires below))
+        (known.loop-n.invariant.1 some)
+
+-- ---- Four lanes
+
+lane_fours : (L k : ℕ) → L ≡ 4 → k < 64 → Corners 64 (64 * L) k k
+lane_fours L k is below = subst (λ size. Corners 64 size k k) (omega only is)
+  (corners 64 1 k k (inr (inr (inr refl))) (omega only below) (omega only below))
+
+pub new-transpose_four_lanes-loop-k-preserved {𝓁} : needs.new-transpose_four_lanes-loop-k-preserved-goal {𝓁}
+new-transpose_four_lanes-loop-k-preserved generics known =
+  ((λ end. subst (λ r. known.args.start + r * known.args.stride < length known.args.«data».old)
+      (let last : known.loop-k.k + 3 * 64 ≡ 64 * generics.L - 1 = omega only (next, end, known.requires) in last)
+      (omega only (known.check_bound-4.ensures.value, known.loop-k.data-keeps_length, is_3))),
+    λ some. placed_written (first_lanes generics.L 1) (second_lanes generics.L 1) (first_lanes generics.L 2)
+      (second_lanes generics.L 2) (lane_fours generics.L known.loop-k.k known.requires known.loop-k-test.is)
+      omega some next known.i0.is is_1 is_2 is_3 known.check_bound-4.ensures.value
+      known.element-data.is known.element-data-3.is known.element-data-2.is known.element-data-4.is
+      all.0 all.1 all.2 all.3 (known.loop-k.invariant.1 some))
+  where
+    next : (known.loop-k.k + 1) % address_space known.target ≡ known.loop-k.k + 1
+    next = mod-eq_of_lt (omega only (known.loop-k-test.is, known.wide_words.address_space))
+    is_1 : known.i1.result ≡ known.args.start + (known.loop-k.k + 64) * known.args.stride
+    is_1 = omega only (known.i1.is, known.i0.is, known.step.is)
+    is_2 : known.i2.result ≡ known.args.start + (known.loop-k.k + 2 * 64) * known.args.stride
+    is_2 = omega only (known.i2.is, is_1, known.step.is)
+    is_3 : known.i3.result ≡ known.args.start + (known.loop-k.k + 3 * 64) * known.args.stride
+    is_3 = omega only (known.i3.is, is_2, known.step.is)
+    w : Word
+    w = known.element-data.value
+    x : Word
+    x = known.element-data-3.value
+    y : Word
+    y = known.element-data-2.value
+    z : Word
+    z = known.element-data-4.value
+    all : (known.interleave-w0.result.0 ≡ first_lanes generics.L 2 (first_lanes generics.L 1 w x) (first_lanes generics.L 1 y z))
+      × (known.interleave-w0.result.1 ≡ first_lanes generics.L 2 (second_lanes generics.L 1 w x) (second_lanes generics.L 1 y z))
+      × (known.interleave-w2.result.0 ≡ second_lanes generics.L 2 (first_lanes generics.L 1 w x) (first_lanes generics.L 1 y z))
+      × (known.interleave-w2.result.1 ≡ second_lanes generics.L 2 (second_lanes generics.L 1 w x) (second_lanes generics.L 1 y z))
+    all = lanes_done generics.L known.requires w x y z _ _ _ _ _ _ _ _
+      known.ranges-data.value-length known.ranges-data-3.value-length known.ranges-data-2.value-length
+      known.ranges-data-4.value-length
+      known.interleave-p.range-field-0-length known.interleave-p.range-field-1-length
+      known.interleave-r.range-field-0-length known.interleave-r.range-field-1-length
+      known.interleave-w0.range-field-0-length known.interleave-w0.range-field-1-length
+      known.interleave-w2.range-field-0-length known.interleave-w2.range-field-1-length
+      (known.interleave-p.ensures.low, known.interleave-p.ensures.high)
+      (known.interleave-r.ensures.low, known.interleave-r.ensures.high)
+      (known.interleave-w0.ensures.low, known.interleave-w0.ensures.high)
+      (known.interleave-w2.ensures.low, known.interleave-w2.ensures.high)
+
+pub new-transpose_four_lanes-returns {𝓁} : needs.new-transpose_four_lanes-returns-goal {𝓁}
+new-transpose_four_lanes-returns generics known some =
+  known.end-data
+  ∙ placed_all (first_lanes generics.L 1) (second_lanes generics.L 1) (first_lanes generics.L 2) (second_lanes generics.L 2)
+    (splits (64 * generics.L) 64 (6, 2, refl, omega only known.requires))
+    (splits (64 * generics.L) (2 * 64) (7, 1, refl, omega only known.requires))
+    some (known.loop-k.invariant.0 end)
+    (λ r below. subst (λ n. own 64 r < n) (sym end)
+      (let mine = owned 64 1 r (inr (inr (inr refl))) (omega only (below, known.requires)) in omega only mine))
+    (known.loop-k.invariant.1 some)
+  where
+    end : known.loop-k.k ≡ 64
+    end = omega only (known.loop-k.is-between, known.loop-k-test.is)

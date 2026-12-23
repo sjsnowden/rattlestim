@@ -1,0 +1,36 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/measure_record.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `measure_record.test.cc`.
+
+use crate::io::measure_record::MeasureRecord;
+use crate::io::measure_record_writer::MeasureRecordWriter;
+use crate::io::stim_data_formats::SampleFormat;
+use crate::util_bot::test_util::Runner;
+
+fn basic_usage() {
+    let mut r = MeasureRecord::new(20);
+    r.record_result(true);
+    assert!(r.lookback(1) == true);
+    r.record_result(false);
+    assert!(r.lookback(1) == false);
+    assert!(r.lookback(2) == true);
+    for _k in 0..50 {
+        r.record_result(true);
+        r.record_result(false);
+    }
+    assert!(r.storage.len() == 102);
+
+    let mut w = MeasureRecordWriter::make(SampleFormat::Format01).unwrap();
+    r.write_unwritten_results_to(&mut w);
+    assert!(w.out.len() == 102);
+    for k in 0..102 {
+        assert!(w.out[k] == b'0' + ((!k & 1) as u8));
+    }
+
+    assert!(r.storage.len() <= 40);
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("MeasureRecord.basic_usage");
+    basic_usage();
+}

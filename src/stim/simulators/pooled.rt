@@ -1,0 +1,260 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Drawing faults fast for any noise: part of rule D2 (docs/DESIGN.md). Ours; Stim has nothing like it.
+//!
+//! A **place** fires with its own probability `p`, in each shot independently. Places are **grouped** by `p` within a
+//! factor of two (the binary exponent of `p`). A group has a **highest rate** `q`, the largest of its places' rates,
+//! and its places are laid end to end, `BATCH_SHOTS` shots each, in a fixed order. Hits are drawn along that line at
+//! rate `q`, by the gaps between them, and a hit of a place of rate `p` is kept with probability `p / q`. So each
+//! (place, shot) is taken with probability `q · p / q = p`, independently of every other.
+//!
+//! Each batch of `BATCH_SHOTS` shots has a random stream of its own, made from a key and the batch's number and
+//! nothing else.
+
+/// The shots of one batch. Every batch is drawn whole, whatever is asked for, so that a shot depends on the seed and
+/// its own number only.
+pub const BATCH_SHOTS: usize = 1024;
+
+const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// SplitMix64's output function.
+#[inline]
+fn mix(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// The random stream of one batch: xoshiro256++, whose four words of state are outputs of SplitMix64, four of them
+/// for each batch and no two batches the same four.
+#[derive(Clone)]
+pub struct Stream {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+}
+
+impl Stream {
+    pub fn for_batch(key: u64, batch: u64) -> Stream {
+        // MUTANT-STREAM
+        let start = mix(key.wrapping_add(GOLDEN)).wrapping_add(batch.wrapping_mul(4).wrapping_mul(GOLDEN));
+        let word = |k: u64| mix(start.wrapping_add(GOLDEN.wrapping_mul(k)));
+        Stream { s0: word(1), s1: word(2), s2: word(3), s3: word(4) }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let result = self.s0.wrapping_add(self.s3).rotate_left(23).wrapping_add(self.s0);
+        let t = self.s1 << 17;
+        self.s2 ^= self.s0;
+        self.s3 ^= self.s1;
+        self.s1 ^= self.s2;
+        self.s0 ^= self.s3;
+        self.s2 ^= t;
+        self.s3 = self.s3.rotate_left(45);
+        result
+    }
+
+    /// Uniform on the multiples of 2^-53 in `[0, 1)`.
+    #[inline]
+    pub fn uniform(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / 9007199254740992.0)
+    }
+
+    /// One of `0..n`, each with probability `1/n` to within `n · 2^-64`.
+    #[inline]
+    pub fn below(&mut self, n: u64) -> u64 {
+        ((self.next_u64() as u128 * n as u128) >> 64) as u64
+    }
+}
+
+/// The number of binary exponents a probability can have: those of `(0, 1]`, subnormal numbers included.
+const EXPONENTS: usize = 1024;
+
+fn exponent_of(p: f64) -> usize {
+    (p.to_bits() >> 52) as usize
+}
+
+/// The groups of a set of rates.
+#[derive(Clone)]
+pub struct Groups {
+    /// From a rate's exponent to its group. `NONE` where no rate has that exponent.
+    group_of: Vec<u16>,
+    /// Each group's highest rate, and `1 / ln(1 - q)` for it.
+    highest: Vec<f64>,
+    inverse_log: Vec<f64>,
+}
+
+const NONE: u16 = u16::MAX;
+
+impl Groups {
+    /// The groups of these rates, which must all lie in `[0, 1]`. A rate of 0 is in no group. The groups are in the
+    /// order of their exponents.
+    pub fn new<I: Iterator<Item = f64>>(rates: I) -> Groups {
+        let mut largest = vec![0.0f64; EXPONENTS];
+        for p in rates {
+            assert!(p >= 0.0 && p <= 1.0, "Invalid probability.");
+            if p > 0.0 {
+                let e = exponent_of(p);
+                if p > largest[e] {
+                    largest[e] = p;
+                }
+            }
+        }
+        let mut groups = Groups { group_of: vec![NONE; EXPONENTS], highest: Vec::new(), inverse_log: Vec::new() };
+        for e in 0..EXPONENTS {
+            let q = largest[e];
+            if q > 0.0 {
+                groups.group_of[e] = groups.highest.len() as u16;
+                groups.highest.push(q);
+                // `ln(1 - q)` without the loss of `1 - q`. At `q = 1` it is minus infinity and every gap is 0.
+                groups.inverse_log.push(1.0 / (-q).ln_1p());
+            }
+        }
+        groups
+    }
+
+    pub fn len(&self) -> usize {
+        self.highest.len()
+    }
+
+    /// The group of a rate that was among those the groups were made from. `p` is not 0.
+    #[inline]
+    pub fn group_of(&self, p: f64) -> usize {
+        let g = self.group_of[exponent_of(p)] as usize;
+        assert!(g < self.highest.len() && p <= self.highest[g], "A rate no group was made for.");
+        g
+    }
+}
+
+/// Logarithms of uniform numbers, taken `AHEAD` at a time so that the processor can work on several at once.
+const AHEAD: usize = 64;
+
+#[derive(Clone)]
+struct Logs {
+    value: [f64; AHEAD],
+    next: usize,
+}
+
+impl Logs {
+    #[inline]
+    fn take(&mut self, stream: &mut Stream) -> f64 {
+        if self.next == AHEAD {
+            for v in self.value.iter_mut() {
+                *v = (((stream.next_u64() >> 11) + 1) as f64 * (1.0 / 9007199254740992.0)).ln();
+            }
+            self.next = 0;
+        }
+        let v = self.value[self.next];
+        self.next += 1;
+        v
+    }
+}
+
+/// The number of places passed over before the next hit, for hits of rate `q`: `k` with probability `(1 - q)^k q`.
+/// A gap too large for a `u64` is given as `u64::MAX`.
+#[inline]
+fn gap(logs: &mut Logs, inverse_log: f64, stream: &mut Stream) -> u64 {
+    (logs.take(stream) * inverse_log) as u64
+}
+
+/// Whether a hit drawn at rate `highest` is kept by a place of rate `p`: with probability `p / highest`.
+#[inline]
+fn keep(p: f64, highest: f64, stream: &mut Stream) -> bool {
+    // MUTANT-KEEP
+    p == highest || stream.uniform() * highest < p
+}
+
+/// Where each group's next hit is, in one batch.
+#[derive(Clone)]
+pub struct Cursor {
+    pub groups: Groups,
+    /// For each group, the positions (place and shot) still to be passed before its next hit.
+    skip: Vec<u64>,
+    pub stream: Stream,
+    logs: Logs,
+}
+
+impl Cursor {
+    pub fn new(groups: Groups) -> Cursor {
+        let n = groups.len();
+        Cursor { groups, skip: vec![0; n], stream: Stream::for_batch(0, 0), logs: Logs { value: [0.0; AHEAD], next: AHEAD } }
+    }
+
+    /// Begins batch `batch` of the key's shots.
+    pub fn start_batch(&mut self, key: u64, batch: u64) {
+        self.stream = Stream::for_batch(key, batch);
+        self.logs.next = AHEAD;
+        for g in 0..self.skip.len() {
+            self.skip[g] = gap(&mut self.logs, self.groups.inverse_log[g], &mut self.stream);
+        }
+    }
+
+    /// Draws the next `places` places of group `group`, place `i` of rate `rate(i)`, and calls `hit(i, shot, stream)`
+    /// for each shot in which place `i` fires.
+    #[inline]
+    pub fn draw_group<R: Fn(usize) -> f64, F: FnMut(usize, usize, &mut Stream)>(
+        &mut self,
+        group: usize,
+        places: usize,
+        rate: R,
+        mut hit: F,
+    ) {
+        let length = places as u64 * BATCH_SHOTS as u64;
+        let highest = self.groups.highest[group];
+        let inverse_log = self.groups.inverse_log[group];
+        let stream = &mut self.stream;
+        let mut at = self.skip[group];
+        while at < length {
+            let place = (at / BATCH_SHOTS as u64) as usize;
+            if keep(rate(place), highest, stream) {
+                hit(place, (at % BATCH_SHOTS as u64) as usize, stream);
+            }
+            at = at.saturating_add(1).saturating_add(gap(&mut self.logs, inverse_log, stream));
+        }
+        self.skip[group] = at - length;
+    }
+
+    /// Draws the next `places` places, all of rate `p`.
+    #[inline]
+    pub fn draw<F: FnMut(usize, usize, &mut Stream)>(&mut self, p: f64, places: usize, hit: F) {
+        if p > 0.0 {
+            let group = self.groups.group_of(p);
+            self.draw_group(group, places, |_| p, hit);
+        }
+    }
+}
+
+/// A fixed list of places, as an error model is one: each group's places, in the order of the list.
+pub struct PlaceList {
+    pub rates: Vec<f64>,
+    members: Vec<Vec<u32>>,
+}
+
+impl PlaceList {
+    /// The list, and a cursor over its groups.
+    pub fn new(rates: Vec<f64>) -> (PlaceList, Cursor) {
+        let groups = Groups::new(rates.iter().copied());
+        let mut members = vec![Vec::new(); groups.len()];
+        for (i, &p) in rates.iter().enumerate() {
+            if p > 0.0 {
+                members[groups.group_of(p)].push(i as u32);
+            }
+        }
+        (PlaceList { rates, members }, Cursor::new(groups))
+    }
+
+    /// Draws the whole list once: `hit(i, shot, stream)` for each shot of the batch in which place `i` of the list
+    /// fires.
+    #[inline]
+    pub fn draw_all<F: FnMut(usize, usize, &mut Stream)>(&self, cursor: &mut Cursor, mut hit: F) {
+        for (group, members) in self.members.iter().enumerate() {
+            cursor.draw_group(
+                group,
+                members.len(),
+                |k| self.rates[members[k] as usize],
+                |k, shot, stream| hit(members[k] as usize, shot, stream),
+            );
+        }
+    }
+}

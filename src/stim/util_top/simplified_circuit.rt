@@ -1,0 +1,473 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/simplified_circuit.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `simplified_circuit.{h,cc}`: the circuit with every operation written with H, S, CX, M and R. Noise and
+//! annotations are kept, and so is MPAD.
+//!
+//! Where Stim departs from what its documentation says, "an equivalent circuit", this follows the documentation:
+//! - a measurement keeps its flip probability, where Stim drops it;
+//! - a CZ whose second target is a classical bit is turned round, and one between two classical bits is dropped,
+//!   where Stim writes a CX that can't target a bit;
+//! - a measurement of `!q` other than by `M` or `MPP` is decomposed, where Stim raises on the `!` it has copied onto
+//!   an H, S, R or CX.
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_decomposition::{decompose_mpp_operation, decompose_spp_or_spp_dag_operation};
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::{GateType, GATE_IS_SINGLE_QUBIT_GATE, GATE_TARGETS_PAIRS};
+use crate::gates::gates::GateDataMap;
+
+/// The targets without the `!` of an inverted measurement.
+fn without_inversion(targets: &[GateTarget]) -> Vec<GateTarget> {
+    targets
+        .iter()
+        .map(|t| if t.is_qubit_target() { GateTarget::qubit(t.qubit_value(), false) } else { *t })
+        .collect()
+}
+
+/// Each pair the other way round. Stim builds it in the list that holds all the qubits, so that after an XCZ step
+/// its ISWAP decompositions name the qubits in this order.
+fn swapped_pairs(targets: &[GateTarget]) -> Vec<GateTarget> {
+    let mut swapped = Vec::new();
+    let mut k = 0;
+    while k < targets.len() {
+        swapped.push(targets[k + 1]);
+        swapped.push(targets[k]);
+        k += 2;
+    }
+    swapped
+}
+
+struct Simplifier<'g> {
+    data: &'g GateDataMap,
+    num_qubits: usize,
+    output: Circuit,
+    used: Vec<bool>,
+}
+
+impl<'g> Simplifier<'g> {
+    fn put(&mut self, gate: GateType, args: &[f64], targets: &[GateTarget], tag: &str) -> Result<(), String> {
+        self.output.safe_append(self.data, CircuitInstruction::new(gate, args, targets, tag))
+    }
+
+    /// The gates of a sequence, one after another, on the same targets.
+    fn put_all(&mut self, gates: &[GateType], targets: &[GateTarget], tag: &str) -> Result<(), String> {
+        for gate in gates.iter() {
+            self.put(*gate, &[], targets, tag)?;
+        }
+        Ok(())
+    }
+
+    fn do_xcz(&mut self, targets: &[GateTarget], tag: &str) -> Result<(), String> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        self.put(GateType::CX, &[], &swapped_pairs(targets), tag)
+    }
+
+    fn simplify_potentially_overlapping_1q_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.used.fill(false);
+
+        let mut start = 0;
+        for k in 0..inst.targets.len() {
+            let t = inst.targets[k];
+            if t.has_qubit_value() && self.used[t.qubit_value() as usize] {
+                self.simplify_disjoint_1q_instruction(inst, &inst.targets[start..k])?;
+                self.used.fill(false);
+                start = k;
+            }
+            if t.has_qubit_value() {
+                self.used[t.qubit_value() as usize] = true;
+            }
+        }
+        self.simplify_disjoint_1q_instruction(inst, &inst.targets[start..])
+    }
+
+    fn simplify_potentially_overlapping_2q_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        self.used.fill(false);
+
+        let mut start = 0;
+        let mut k = 0;
+        while k < inst.targets.len() {
+            let a = inst.targets[k];
+            let b = inst.targets[k + 1];
+            if (a.has_qubit_value() && self.used[a.qubit_value() as usize])
+                || (b.has_qubit_value() && self.used[b.qubit_value() as usize])
+            {
+                self.simplify_disjoint_2q_instruction(inst, &inst.targets[start..k])?;
+                self.used.fill(false);
+                start = k;
+            }
+            if a.has_qubit_value() {
+                self.used[a.qubit_value() as usize] = true;
+            }
+            if b.has_qubit_value() {
+                self.used[b.qubit_value() as usize] = true;
+            }
+            k += 2;
+        }
+        self.simplify_disjoint_2q_instruction(inst, &inst.targets[start..])
+    }
+
+    /// `marked` are the targets as written. `ts` are the same without the `!`, for the gates that can't take it.
+    fn simplify_disjoint_1q_instruction(
+        &mut self,
+        inst: &CircuitInstruction<'_>,
+        marked: &[GateTarget],
+    ) -> Result<(), String> {
+        const H: GateType = GateType::H;
+        const S: GateType = GateType::S;
+        let ts = without_inversion(marked);
+        let tag = inst.tag;
+
+        match inst.gate_type {
+            GateType::I => Ok(()),
+            GateType::X => self.put_all(&[H, S, S, H], &ts, tag),
+            GateType::Y => self.put_all(&[H, S, S, H, S, S], &ts, tag),
+            GateType::Z => self.put_all(&[S, S], &ts, tag),
+            GateType::C_XYZ => self.put_all(&[S, S, S, H], &ts, tag),
+            GateType::C_NXYZ => self.put_all(&[S, S, S, H, S, S], &ts, tag),
+            GateType::C_XNYZ => self.put_all(&[S, H], &ts, tag),
+            GateType::C_XYNZ => self.put_all(&[S, H, S, S], &ts, tag),
+            GateType::C_ZYX => self.put_all(&[H, S], &ts, tag),
+            GateType::C_ZYNX => self.put_all(&[S, S, H, S], &ts, tag),
+            GateType::C_ZNYX => self.put_all(&[H, S, S, S], &ts, tag),
+            GateType::C_NZYX => self.put_all(&[S, S, H, S, S, S], &ts, tag),
+            GateType::H => self.put_all(&[H], &ts, tag),
+            GateType::H_XY => self.put_all(&[H, S, S, H, S], &ts, tag),
+            GateType::H_YZ => self.put_all(&[H, S, H, S, S], &ts, tag),
+            GateType::H_NXY => self.put_all(&[S, H, S, S, H], &ts, tag),
+            GateType::H_NXZ => self.put_all(&[S, S, H, S, S], &ts, tag),
+            GateType::H_NYZ => self.put_all(&[S, S, H, S, H], &ts, tag),
+            GateType::S => self.put_all(&[S], &ts, tag),
+            GateType::SQRT_X => self.put_all(&[H, S, H], &ts, tag),
+            GateType::SQRT_X_DAG => self.put_all(&[H, S, S, S, H], &ts, tag),
+            GateType::SQRT_Y => self.put_all(&[S, S, H], &ts, tag),
+            GateType::SQRT_Y_DAG => self.put_all(&[H, S, S], &ts, tag),
+            GateType::S_DAG => self.put_all(&[S, S, S], &ts, tag),
+
+            GateType::MX => {
+                self.put_all(&[H], &ts, tag)?;
+                self.put(GateType::M, inst.args, marked, tag)?;
+                self.put_all(&[H], &ts, tag)
+            }
+            GateType::MY => {
+                self.put_all(&[S, S, S, H], &ts, tag)?;
+                self.put(GateType::M, inst.args, marked, tag)?;
+                self.put_all(&[H, S], &ts, tag)
+            }
+            GateType::M => self.put(GateType::M, inst.args, marked, tag),
+            GateType::MRX => {
+                self.put_all(&[H], &ts, tag)?;
+                self.put(GateType::M, inst.args, marked, tag)?;
+                self.put_all(&[GateType::R, H], &ts, tag)
+            }
+            GateType::MRY => {
+                self.put_all(&[S, S, S, H], &ts, tag)?;
+                self.put(GateType::M, inst.args, marked, tag)?;
+                self.put_all(&[GateType::R, H, S], &ts, tag)
+            }
+            GateType::MR => {
+                self.put(GateType::M, inst.args, marked, tag)?;
+                self.put_all(&[GateType::R], &ts, tag)
+            }
+            GateType::RX => self.put_all(&[GateType::R, H], &ts, tag),
+            GateType::RY => self.put_all(&[GateType::R, H, S], &ts, tag),
+            GateType::R => self.put_all(&[GateType::R], &ts, tag),
+
+            _ => Err(format!(
+                "Unhandled in Simplifier::simplify_disjoint_1q_instruction: {}",
+                inst.str(self.data)
+            )),
+        }
+    }
+
+    fn simplify_disjoint_2q_instruction(
+        &mut self,
+        inst: &CircuitInstruction<'_>,
+        marked: &[GateTarget],
+    ) -> Result<(), String> {
+        const H: GateType = GateType::H;
+        const S: GateType = GateType::S;
+        const CX: GateType = GateType::CX;
+        let tag = inst.tag;
+
+        let mut ts = without_inversion(marked);
+        // A CZ is symmetric, and its classical bit has to be the control of the CX it becomes.
+        if inst.gate_type == GateType::CZ {
+            let mut turned: Vec<GateTarget> = Vec::new();
+            let mut dropped = false;
+            let mut k = 0;
+            while k < ts.len() {
+                let (a, b) = (ts[k], ts[k + 1]);
+                if b.has_qubit_value() {
+                    turned.push(a);
+                    turned.push(b);
+                } else if a.has_qubit_value() {
+                    turned.push(b);
+                    turned.push(a);
+                } else {
+                    dropped = true;
+                }
+                k += 2;
+            }
+            if dropped && turned.is_empty() {
+                return Ok(());
+            }
+            ts = turned;
+        }
+
+        // The first and second qubits of the pairs, and all of them. `qsm` keeps the sign of each pair's product
+        // on the qubit that is measured.
+        let mut qs: Vec<GateTarget> = Vec::new();
+        let mut qs1: Vec<GateTarget> = Vec::new();
+        let mut qs2: Vec<GateTarget> = Vec::new();
+        let mut k = 0;
+        while k < ts.len() {
+            let a = ts[k];
+            let b = ts[k + 1];
+            if a.has_qubit_value() {
+                let t = GateTarget::qubit(a.qubit_value(), false);
+                qs1.push(t);
+                qs.push(t);
+            }
+            if b.has_qubit_value() {
+                let t = GateTarget::qubit(b.qubit_value(), false);
+                qs2.push(t);
+                qs.push(t);
+            }
+            k += 2;
+        }
+        let measured = |of_first: bool| -> Vec<GateTarget> {
+            let mut result = Vec::new();
+            let mut k = 0;
+            while k < marked.len() {
+                let t = marked[if of_first { k } else { k + 1 }];
+                let inverted = marked[k].is_inverted_result_target() ^ marked[k + 1].is_inverted_result_target();
+                result.push(GateTarget::qubit(t.qubit_value(), inverted));
+                k += 2;
+            }
+            result
+        };
+
+        match inst.gate_type {
+            GateType::CX => self.put(CX, &[], &ts, tag),
+            GateType::XCZ => self.do_xcz(&ts, tag),
+            GateType::XCX => {
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs1, tag)
+            }
+            GateType::XCY => {
+                self.put_all(&[S, S, S], &qs2, tag)?;
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs1, tag)?;
+                self.put_all(&[S], &qs2, tag)
+            }
+            GateType::YCX => {
+                self.put_all(&[S, S, S, H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H, S], &qs1, tag)
+            }
+            GateType::YCY => {
+                self.put_all(&[S, S, S], &qs, tag)?;
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs1, tag)?;
+                self.put_all(&[S], &qs, tag)
+            }
+            GateType::YCZ => {
+                self.put_all(&[S, S, S], &qs1, tag)?;
+                self.do_xcz(&ts, tag)?;
+                self.put_all(&[S], &qs1, tag)
+            }
+            GateType::CY => {
+                self.put_all(&[S, S, S], &qs2, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[S], &qs2, tag)
+            }
+            GateType::CZ => {
+                self.put_all(&[H], &qs2, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs2, tag)
+            }
+            GateType::SQRT_XX => {
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs2, tag)?;
+                self.put_all(&[S, H], &qs, tag)
+            }
+            GateType::SQRT_XX_DAG => {
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs2, tag)?;
+                self.put_all(&[S, S, S, H], &qs, tag)
+            }
+            GateType::SQRT_YY => {
+                self.put_all(&[S, S, S], &qs, tag)?;
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs2, tag)?;
+                self.put_all(&[S, H, S], &qs, tag)
+            }
+            GateType::SQRT_YY_DAG => {
+                self.put_all(&[S, S], &qs1, tag)?;
+                self.put_all(&[S], &qs, tag)?;
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs2, tag)?;
+                self.put_all(&[S, H, S], &qs, tag)?;
+                self.put_all(&[S, S], &qs2, tag)
+            }
+            GateType::SQRT_ZZ => {
+                self.put_all(&[H], &qs2, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs2, tag)?;
+                self.put_all(&[S], &qs, tag)
+            }
+            GateType::SQRT_ZZ_DAG => {
+                self.put_all(&[H], &qs2, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs2, tag)?;
+                self.put_all(&[S, S, S], &qs, tag)
+            }
+            GateType::SWAP => {
+                self.put(CX, &[], &ts, tag)?;
+                self.do_xcz(&ts, tag)?;
+                self.put(CX, &[], &ts, tag)
+            }
+            GateType::ISWAP => {
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.do_xcz(&ts, tag)?;
+                self.put_all(&[H], &qs2, tag)?;
+                self.put_all(&[S], &swapped_pairs(&qs), tag)
+            }
+            GateType::ISWAP_DAG => {
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.do_xcz(&ts, tag)?;
+                self.put_all(&[H], &qs2, tag)?;
+                self.put_all(&[S, S, S], &swapped_pairs(&qs), tag)
+            }
+            GateType::CXSWAP => {
+                self.do_xcz(&ts, tag)?;
+                self.put(CX, &[], &ts, tag)
+            }
+            GateType::SWAPCX => {
+                self.put(CX, &[], &ts, tag)?;
+                self.do_xcz(&ts, tag)
+            }
+            GateType::CZSWAP => {
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.do_xcz(&ts, tag)?;
+                self.put_all(&[H], &qs2, tag)
+            }
+
+            GateType::MXX => {
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(GateType::M, inst.args, &measured(true), tag)?;
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)
+            }
+            GateType::MYY => {
+                self.put_all(&[S], &qs, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[S, S], &qs2, tag)?;
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(GateType::M, inst.args, &measured(true), tag)?;
+                self.put_all(&[H], &qs1, tag)?;
+                self.put(CX, &[], &ts, tag)?;
+                self.put_all(&[S], &qs, tag)
+            }
+            GateType::MZZ => {
+                self.put(CX, &[], &ts, tag)?;
+                self.put(GateType::M, inst.args, &measured(false), tag)?;
+                self.put(CX, &[], &ts, tag)
+            }
+
+            _ => Err(format!("Unhandled in Simplifier::simplify_instruction: {}", inst.str(self.data))),
+        }
+    }
+
+    fn simplify_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        let flags = self.data.get(inst.gate_type).flags;
+        let num_qubits = self.num_qubits;
+
+        match inst.gate_type {
+            // Dropped.
+            GateType::I | GateType::II => Ok(()),
+
+            GateType::MPP => {
+                let mut result: Result<(), String> = Ok(());
+                decompose_mpp_operation(inst, num_qubits, &mut |sub| {
+                    if result.is_ok() {
+                        result = self.simplify_instruction(&sub);
+                    }
+                })?;
+                result
+            }
+            GateType::SPP | GateType::SPP_DAG => {
+                let mut result: Result<(), String> = Ok(());
+                decompose_spp_or_spp_dag_operation(inst, num_qubits, false, &mut |sub| {
+                    if result.is_ok() {
+                        result = self.simplify_instruction(&sub);
+                    }
+                })?;
+                result
+            }
+
+            // MPAD can't be easily simplified into M. Annotations can't be simplified, and noise isn't.
+            GateType::MPAD
+            | GateType::DETECTOR
+            | GateType::OBSERVABLE_INCLUDE
+            | GateType::TICK
+            | GateType::QUBIT_COORDS
+            | GateType::SHIFT_COORDS
+            | GateType::DEPOLARIZE1
+            | GateType::DEPOLARIZE2
+            | GateType::X_ERROR
+            | GateType::Y_ERROR
+            | GateType::Z_ERROR
+            | GateType::I_ERROR
+            | GateType::II_ERROR
+            | GateType::PAULI_CHANNEL_1
+            | GateType::PAULI_CHANNEL_2
+            | GateType::E
+            | GateType::ELSE_CORRELATED_ERROR
+            | GateType::HERALDED_ERASE
+            | GateType::HERALDED_PAULI_CHANNEL_1 => self.output.safe_append(self.data, *inst),
+
+            _ => {
+                if flags & GATE_IS_SINGLE_QUBIT_GATE != 0 {
+                    self.simplify_potentially_overlapping_1q_instruction(inst)
+                } else if flags & GATE_TARGETS_PAIRS != 0 {
+                    self.simplify_potentially_overlapping_2q_instruction(inst)
+                } else {
+                    Err(format!(
+                        "Unhandled in simplify_potentially_overlapping_instruction: {}",
+                        inst.str(self.data)
+                    ))
+                }
+            }
+        }
+    }
+}
+
+pub fn simplified_circuit(data: &GateDataMap, circuit: &Circuit) -> Result<Circuit, String> {
+    let n = circuit.count_qubits();
+    let mut simplifier = Simplifier { data, num_qubits: n, output: Circuit::new(), used: vec![false; n] };
+    for op in circuit.operations.iter() {
+        let inst = op.view();
+        if inst.gate_type == GateType::REPEAT {
+            let body = simplified_circuit(data, inst.repeat_block_body(circuit))?;
+            simplifier.output.append_repeat_block(inst.repeat_block_rep_count(), body, inst.tag)?;
+        } else {
+            simplifier.simplify_instruction(&inst)?;
+        }
+    }
+    Ok(simplifier.output)
+}

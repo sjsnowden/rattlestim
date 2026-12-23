@@ -1,0 +1,192 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/circuit/gate_target.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+#![dialect(Rust)]
+
+use crate::circuit::gate_target::*;
+use crate::util_bot::test_util::Runner;
+
+const MAX: u32 = u32::MAX;
+
+fn check(t: GateTarget, flags: [bool; 7], text: &str, value: i32) {
+    let got = [
+        t.is_combiner(),
+        t.is_inverted_result_target(),
+        t.is_measurement_record_target(),
+        t.is_qubit_target(),
+        t.is_x_target(),
+        t.is_y_target(),
+        t.is_z_target(),
+    ];
+    assert_eq!(got, flags, "{}", text);
+    assert_eq!(t.str(), text);
+    assert_eq!(t.value(), value);
+}
+
+fn xyz() {
+    assert!(GateTarget::try_x(MAX, false).is_err());
+    assert!(GateTarget::try_y(MAX, true).is_err());
+    assert!(GateTarget::try_z(MAX, false).is_err());
+    check(GateTarget::x(5, false), [false, false, false, false, true, false, false], "stim.target_x(5)", 5);
+    assert!(GateTarget::x(5, false).has_qubit_value());
+    assert!(!GateTarget::x(5, false).is_sweep_bit_target());
+    check(GateTarget::x(7, true), [false, true, false, false, true, false, false], "stim.target_x(7, invert=True)", 7);
+    assert!(GateTarget::x(7, true).has_qubit_value());
+    assert!(!GateTarget::x(7, true).is_sweep_bit_target());
+    check(GateTarget::y(11, false), [false, false, false, false, false, true, false], "stim.target_y(11)", 11);
+    assert!(GateTarget::y(11, false).has_qubit_value());
+    assert!(!GateTarget::y(11, false).is_sweep_bit_target());
+    check(GateTarget::y(13, true), [false, true, false, false, false, true, false], "stim.target_y(13, invert=True)", 13);
+    assert!(!GateTarget::y(13, true).is_sweep_bit_target());
+    check(GateTarget::z(17, false), [false, false, false, false, false, false, true], "stim.target_z(17)", 17);
+    assert!(GateTarget::z(17, false).has_qubit_value());
+    assert!(!GateTarget::z(17, false).is_sweep_bit_target());
+    check(GateTarget::z(19, true), [false, true, false, false, false, false, true], "stim.target_z(19, invert=True)", 19);
+    assert!(GateTarget::z(19, true).has_qubit_value());
+    assert!(!GateTarget::z(19, true).is_sweep_bit_target());
+    assert_eq!(GateTarget::z(19, true).qubit_value(), 19);
+}
+
+fn qubit() {
+    assert!(GateTarget::try_qubit(MAX, false).is_err());
+    check(GateTarget::qubit(5, false), [false, false, false, true, false, false, false], "5", 5);
+    assert!(GateTarget::qubit(5, false).has_qubit_value());
+    assert!(!GateTarget::qubit(5, false).is_sweep_bit_target());
+    assert_eq!(GateTarget::qubit(5, false).qubit_value(), 5);
+    check(GateTarget::qubit(7, true), [false, true, false, true, false, false, false], "stim.target_inv(7)", 7);
+    assert!(GateTarget::qubit(7, true).has_qubit_value());
+    assert!(!GateTarget::qubit(7, true).is_sweep_bit_target());
+}
+
+fn record() {
+    assert!(GateTarget::try_rec(1).is_err());
+    assert!(GateTarget::try_rec(0).is_err());
+    assert!(GateTarget::try_rec(-(1 << 30)).is_err());
+    check(GateTarget::rec(-5), [false, false, true, false, false, false, false], "stim.target_rec(-5)", -5);
+    assert!(!GateTarget::rec(-5).has_qubit_value());
+    assert!(!GateTarget::rec(-5).is_sweep_bit_target());
+    assert_eq!(GateTarget::rec(-5).qubit_value(), 5);
+}
+
+fn sweep() {
+    check(GateTarget::sweep_bit(5), [false, false, false, false, false, false, false], "stim.target_sweep_bit(5)", 5);
+    assert!(!GateTarget::sweep_bit(5).has_qubit_value());
+    assert!(GateTarget::sweep_bit(5).is_sweep_bit_target());
+}
+
+fn combiner() {
+    let t = GateTarget::combiner();
+    assert!(t.is_combiner());
+    assert!(!t.is_inverted_result_target() && !t.is_measurement_record_target() && !t.is_qubit_target());
+    assert!(!t.is_x_target() && !t.is_y_target() && !t.is_z_target());
+    assert_eq!(t.str(), "stim.GateTarget.combiner()");
+    assert_eq!(t.qubit_value(), 0);
+    assert!(!t.has_qubit_value() && !t.is_sweep_bit_target());
+}
+
+fn equality() {
+    let (a, b) = (GateTarget { data: 0 }, GateTarget { data: 1 });
+    assert!(a == GateTarget { data: 0 });
+    assert!(!(a == b));
+    assert!(a != b);
+    assert!(!(a != GateTarget { data: 0 }));
+    assert!(a < b);
+    assert!(!(b < a));
+    assert!(!(a < GateTarget { data: 0 }));
+}
+
+fn inverse() {
+    let not = |t: GateTarget| t.not().unwrap();
+    assert_eq!(not(GateTarget::qubit(5, false)), GateTarget::qubit(5, true));
+    assert_eq!(GateTarget::qubit(5, false), not(GateTarget::qubit(5, true)));
+    assert_eq!(not(GateTarget::x(5, false)), GateTarget::x(5, true));
+    assert_eq!(GateTarget::x(5, false), not(GateTarget::x(5, true)));
+    assert_eq!(not(GateTarget::y(5, false)), GateTarget::y(5, true));
+    assert_eq!(GateTarget::y(5, false), not(GateTarget::y(5, true)));
+    assert_eq!(not(GateTarget::z(9, false)), GateTarget::z(9, true));
+    assert_eq!(GateTarget::z(7, false), not(GateTarget::z(7, true)));
+    assert_eq!(not(not(GateTarget::z(9, false))), GateTarget::z(9, false));
+    assert!(GateTarget::combiner().not().is_err());
+    assert!(GateTarget::rec(-3).not().is_err());
+    assert!(GateTarget::sweep_bit(6).not().is_err());
+}
+
+fn pauli() {
+    assert_eq!(GateTarget::combiner().pauli_type(), 'I');
+    assert_eq!(GateTarget::sweep_bit(5).pauli_type(), 'I');
+    assert_eq!(GateTarget::rec(-5).pauli_type(), 'I');
+    assert_eq!(GateTarget::qubit(5, false).pauli_type(), 'I');
+    assert_eq!(GateTarget::qubit(6, true).pauli_type(), 'I');
+    for inverted in [false, true] {
+        assert_eq!(GateTarget::x(7, inverted).pauli_type(), 'X');
+        assert_eq!(GateTarget::y(7, inverted).pauli_type(), 'Y');
+        assert_eq!(GateTarget::z(7, inverted).pauli_type(), 'Z');
+    }
+}
+
+fn from_target_str() {
+    assert_eq!(GateTarget::from_target_str("5").unwrap(), GateTarget::qubit(5, false));
+    assert_eq!(GateTarget::from_target_str("rec[-3]").unwrap(), GateTarget::rec(-3));
+}
+
+fn samples() -> [GateTarget; 11] {
+    [
+        GateTarget::qubit(2, false),
+        GateTarget::qubit(3, true),
+        GateTarget::sweep_bit(5),
+        GateTarget::rec(-7),
+        GateTarget::x(11, false),
+        GateTarget::x(13, true),
+        GateTarget::y(17, false),
+        GateTarget::y(19, true),
+        GateTarget::z(23, false),
+        GateTarget::z(29, true),
+        GateTarget::combiner(),
+    ]
+}
+
+fn target_str_round_trip() {
+    for t in samples() {
+        assert_eq!(GateTarget::from_target_str(&t.target_str()).unwrap(), t);
+    }
+}
+
+fn is_pauli_target() {
+    let expected = [false, false, false, false, true, true, true, true, true, true, false];
+    for (t, e) in samples().iter().zip(expected) {
+        assert_eq!(t.is_pauli_target(), e);
+    }
+}
+
+fn is_classical_bit_target() {
+    let expected = [false, false, true, true, false, false, false, false, false, false, false];
+    for (t, e) in samples().iter().zip(expected) {
+        assert_eq!(t.is_classical_bit_target(), e);
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("gate_target.xyz");
+    xyz();
+    t.start("gate_target.qubit");
+    qubit();
+    t.start("gate_target.record");
+    record();
+    t.start("gate_target.sweep");
+    sweep();
+    t.start("gate_target.combiner");
+    combiner();
+    t.start("gate_target.equality");
+    equality();
+    t.start("gate_target.inverse");
+    inverse();
+    t.start("gate_target.pauli");
+    pauli();
+    t.start("gate_target.from_target_str");
+    from_target_str();
+    t.start("gate_target.target_str_round_trip");
+    target_str_round_trip();
+    t.start("gate_target.is_pauli_target");
+    is_pauli_target();
+    t.start("gate_target.is_classical_bit_target");
+    is_classical_bit_target();
+}

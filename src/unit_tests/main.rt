@@ -1,0 +1,27 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Runs the ported unit tests. A failed assertion aborts after the test's name was printed.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use stim::circuit;
+use stim::gates;
+use stim::mem;
+use stim::util_bot;
+use stim::util_bot::test_util::Runner;
+
+fn main() {
+    let mut t = Runner::new();
+    mem::bit_ref_test::run(&mut t);
+    gates::gates_test::run(&mut t);
+    circuit::gate_target_test::run(&mut t);
+    circuit::circuit_test::run(&mut t);
+    util_bot::mt19937_64_test::run(&mut t);
+    util_bot::probability_util_test::run(&mut t);
+    mem::simd_word_test::run(&mut t);
+    mem::simd_util_test::run(&mut t);
+    mem::simd_bits_test::run(&mut t);
+    mem::simd_bits_range_ref_test::run(&mut t);
+    mem::simd_bit_table_test::run(&mut t);
+    println!("{} tests passed", t.count);
+}

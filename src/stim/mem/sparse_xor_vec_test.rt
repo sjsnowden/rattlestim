@@ -1,0 +1,131 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/sparse_xor_vec.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! `sparse_xor_vec.test.cc`, without the `str` case (the type has no printer here).
+
+use crate::mem::sparse_xor_vec::{inplace_xor_sort, is_subset_of_sorted, SparseXorVec};
+use crate::util_bot::test_util::Runner;
+
+fn v(items: &[u32]) -> SparseXorVec<u32> {
+    let mut out = SparseXorVec::new();
+    for &item in items {
+        out.xor_item(item);
+    }
+    out
+}
+
+fn inplace_xor() {
+    let mut a = v(&[1, 3]);
+    let b = v(&[3, 2]);
+    assert_eq!(a.sorted_items, vec![1, 3]);
+    assert_eq!(b.sorted_items, vec![2, 3]);
+    a.xor_sorted_items(b.range());
+    assert_eq!(a.sorted_items, vec![1, 2]);
+    assert_eq!(b.sorted_items, vec![2, 3]);
+}
+
+fn grow() {
+    let mut a = v(&[1, 3, 6]);
+    a.xor_sorted_items(v(&[2, 3, 4, 5]).range());
+    assert_eq!(a.sorted_items, vec![1, 2, 4, 5, 6]);
+}
+
+fn historical_failure_case() {
+    let mut a = v(&[1, 2, 3, 6, 9]);
+    let b = v(&[2]);
+    a.xor_item(2);
+    assert_eq!(a.sorted_items, vec![1, 3, 6, 9]);
+    assert_eq!(b.sorted_items, vec![2]);
+}
+
+fn comparison() {
+    let a = v(&[1, 3]);
+    let mut b = v(&[1]);
+    assert!(a != b);
+    assert!(b < a);
+    assert!(!(a < b));
+    b.xor_item(4);
+    assert!(a != b);
+    assert!(!(b < a));
+    assert!(a < b);
+    b.xor_item(4);
+    b.xor_item(3);
+    assert!(a == b);
+    assert!(!(b < a) && !(a < b));
+}
+
+fn empty() {
+    let mut a = v(&[]);
+    assert!(a.is_empty());
+    a.xor_item(1);
+    assert!(!a.is_empty());
+    a.xor_item(3);
+    assert!(!a.is_empty());
+}
+
+fn subsets() {
+    let big: [u32; 5] = [0, 1, 5, 6, 8];
+    let none: [u32; 0] = [];
+    assert!(is_subset_of_sorted(&none, &none));
+    assert!(is_subset_of_sorted(&none, &[0u32]));
+    assert!(!is_subset_of_sorted(&[0u32], &none));
+    assert!(is_subset_of_sorted(&[0u32], &[0u32]));
+    assert!(!is_subset_of_sorted(&[1u32], &[0u32]));
+    assert!(!is_subset_of_sorted(&[0u32], &[1u32]));
+    for x in [0u32, 1, 5, 6, 8] {
+        assert!(is_subset_of_sorted(&[x], &big));
+    }
+    for x in [2u32, 7, 9] {
+        assert!(!is_subset_of_sorted(&[x], &big));
+    }
+    assert!(is_subset_of_sorted(&[0u32, 5], &big));
+    assert!(is_subset_of_sorted(&[0u32, 1, 6], &big));
+    assert!(!is_subset_of_sorted(&[0u32, 2, 6], &big));
+}
+
+fn superset_and_contains() {
+    assert!(v(&[0]).is_superset_of(&[0]));
+    assert!(v(&[0, 1]).is_superset_of(&[0]));
+    assert!(!v(&[0]).is_superset_of(&[0, 1]));
+    assert!(v(&[0]).contains(0));
+    assert!(v(&[2]).contains(2));
+    assert!(v(&[0, 2]).contains(0) && v(&[0, 2]).contains(2));
+    assert!(!v(&[0, 2]).contains(1));
+    assert!(!v(&[]).contains(0));
+    assert!(!v(&[1]).contains(0));
+}
+
+fn xor_sort() {
+    let f = |mut items: Vec<i32>| {
+        inplace_xor_sort(&mut items);
+        items
+    };
+    assert_eq!(f(vec![]), Vec::<i32>::new());
+    assert_eq!(f(vec![5]), vec![5]);
+    assert_eq!(f(vec![5, 5]), Vec::<i32>::new());
+    assert_eq!(f(vec![5, 5, 5]), vec![5]);
+    assert_eq!(f(vec![5, 5, 5, 5]), Vec::<i32>::new());
+    assert_eq!(f(vec![5, 4, 5, 5]), vec![4, 5]);
+    assert_eq!(f(vec![4, 5, 5, 5]), vec![4, 5]);
+    assert_eq!(f(vec![5, 5, 5, 4]), vec![4, 5]);
+    assert_eq!(f(vec![4, 5, 5, 4]), Vec::<i32>::new());
+    assert_eq!(f(vec![3, 5, 5, 4]), vec![3, 4]);
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("sparse_xor_table.inplace_xor");
+    inplace_xor();
+    t.start("sparse_xor_table.grow");
+    grow();
+    t.start("sparse_xor_table.historical_failure_case");
+    historical_failure_case();
+    t.start("sparse_xor_table.comparison");
+    comparison();
+    t.start("sparse_xor_table.empty");
+    empty();
+    t.start("sparse_xor_vec.is_subset_of_sorted");
+    subsets();
+    t.start("sparse_xor_vec.is_superset_of_and_contains");
+    superset_and_contains();
+    t.start("sparse_xor_vec.inplace_xor_sort");
+    xor_sort();
+}

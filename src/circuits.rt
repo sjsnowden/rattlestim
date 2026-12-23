@@ -1,0 +1,157 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! `rattlestim circuits`, a command of ours that Stim has not. Through it `check_circuits.sh` and (by `flows.rt`)
+//! `check_flows.sh` reach the library.
+//!
+//! Each line of standard input is a case: an operation and its arguments, separated by tabs. Each case gets one
+//! line of output. A newline inside an argument or an answer is written as `;`. A case that the library
+//! refuses, where Stim would raise, is answered `error`.
+
+use std::io::{Read, Write};
+
+use stim::circuit::circuit::Circuit;
+use stim::gates::gates::GateDataMap;
+use stim::simulators::graph_simulator::GraphSimulator;
+use stim::simulators::tableau_simulator::TableauSimulator;
+use stim::stabilizers::pauli_string::PauliString;
+use stim::util_bot::mt19937_64::Mt19937_64;
+use stim::util_top::circuit_inverse_unitary::circuit_inverse_unitary;
+use stim::util_top::circuit_vs_amplitudes::{circuit_to_output_state_vector, stabilizer_state_vector_to_circuit};
+use stim::util_top::circuit_vs_tableau::{circuit_to_tableau, tableau_to_circuit};
+use stim::util_top::count_determined_measurements::count_determined_measurements;
+use stim::util_top::mbqc_decomposition::mbqc_decomposition;
+use stim::util_top::simplified_circuit::simplified_circuit;
+use stim::util_top::stabilizers_to_tableau::stabilizers_to_tableau;
+use stim::util_top::stabilizers_vs_amplitudes::{tableau_to_unitary, unitary_to_tableau};
+
+use crate::width::LANES;
+
+fn stabilizer_list(text: &str) -> Result<Vec<PauliString<{ LANES }>>, String> {
+    let mut result = Vec::new();
+    if !text.is_empty() {
+        for one in text.split(',') {
+            result.push(PauliString::from_str(one)?);
+        }
+    }
+    Ok(result)
+}
+
+/// Amplitudes as `re,im re,im ...`.
+fn amplitudes(text: &str) -> Result<Vec<(f32, f32)>, String> {
+    let mut result = Vec::new();
+    for word in text.split_whitespace() {
+        let parts: Vec<&str> = word.split(',').collect();
+        if parts.len() != 2 {
+            return Err("not an amplitude".to_string());
+        }
+        let re: f32 = parts[0].parse().map_err(|_| "not a number".to_string())?;
+        let im: f32 = parts[1].parse().map_err(|_| "not a number".to_string())?;
+        result.push((re, im));
+    }
+    Ok(result)
+}
+
+fn amplitudes_text(values: &[(f32, f32)]) -> String {
+    let words: Vec<String> = values.iter().map(|v| format!("{},{}", v.0, v.1)).collect();
+    words.join(" ")
+}
+
+fn answer(data: &GateDataMap, op: &str, args: &[String]) -> Result<String, String> {
+    match op {
+        "inverse" => {
+            let circuit = Circuit::from_text(data, &args[0])?;
+            Ok(circuit_inverse_unitary(data, &circuit)?.str(data))
+        }
+        "count" => {
+            let circuit = Circuit::from_text(data, &args[1])?;
+            Ok(format!("{}", count_determined_measurements::<{ LANES }>(data, &circuit, args[0] == "1")?))
+        }
+        "graph" => {
+            let circuit = Circuit::from_text(data, &args[1])?;
+            let mut sim = GraphSimulator::new(data, circuit.count_qubits());
+            sim.do_circuit(&circuit)?;
+            Ok(sim.to_circuit(args[0] == "1")?.str(data))
+        }
+        "c2t" => {
+            let flag = |k: usize| args[0].as_bytes().get(k) == Some(&b'1');
+            let circuit = Circuit::from_text(data, &args[2])?;
+            let t = circuit_to_tableau::<{ LANES }>(data, &circuit, flag(0), flag(1), flag(2), args[1] == "1")?;
+            Ok(t.str())
+        }
+        "t2c" => Ok(tableau_to_circuit::<{ LANES }>(data, &crate::stab::tableau(&args[1])?, &args[0])?.str(data)),
+        "s2t" | "s2tinv" => {
+            let flag = |k: usize| args[0].as_bytes().get(k) == Some(&b'1');
+            Ok(stabilizers_to_tableau(data, &stabilizer_list(&args[1])?, flag(0), flag(1), op == "s2tinv")?.str())
+        }
+        "sv" => {
+            let circuit = Circuit::from_text(data, &args[1])?;
+            Ok(amplitudes_text(&circuit_to_output_state_vector(data, &circuit, args[0] == "1")?))
+        }
+        "v2c" => Ok(stabilizer_state_vector_to_circuit(data, &amplitudes(&args[1])?, args[0] == "1")?.str(data)),
+        "v2t" => {
+            let circuit = stabilizer_state_vector_to_circuit(data, &amplitudes(&args[1])?, args[0] == "1")?;
+            Ok(circuit_to_tableau::<{ LANES }>(data, &circuit, false, false, false, false)?.str())
+        }
+        "vrt" => {
+            let little = args[0] == "1";
+            let circuit = stabilizer_state_vector_to_circuit(data, &amplitudes(&args[1])?, little)?;
+            Ok(amplitudes_text(&circuit_to_output_state_vector(data, &circuit, little)?))
+        }
+        "s2v" => {
+            let flag = |k: usize| args[0].as_bytes().get(k) == Some(&b'1');
+            let t = stabilizers_to_tableau(data, &stabilizer_list(&args[2])?, flag(0), flag(1), false)?;
+            let mut sim: TableauSimulator<{ LANES }> =
+                TableauSimulator::new(data, Mt19937_64::new(0), t.num_qubits, 0);
+            sim.inv_state = t.inverse(false);
+            Ok(amplitudes_text(&sim.to_state_vector(args[1] == "1")))
+        }
+        "t2u" => {
+            let matrix = tableau_to_unitary::<{ LANES }>(data, &crate::stab::tableau(&args[1])?, args[0] == "1");
+            let rows: Vec<String> = matrix.iter().map(|row| amplitudes_text(row)).collect();
+            Ok(rows.join("/"))
+        }
+        "u2t" => {
+            let mut matrix: Vec<Vec<(f32, f32)>> = Vec::new();
+            if !args[1].is_empty() {
+                for row in args[1].split('/') {
+                    matrix.push(amplitudes(row)?);
+                }
+            }
+            Ok(unitary_to_tableau::<{ LANES }>(data, &matrix, args[0] == "1")?.str())
+        }
+        "simp" => Ok(simplified_circuit(data, &Circuit::from_text(data, &args[0])?)?.str(data)),
+        "mbqc" => {
+            let gate = data.at(&args[0]).ok_or_else(|| "unknown gate".to_string())?;
+            Ok(mbqc_decomposition(gate.id).map_or_else(|| "none".to_string(), |text| text.to_string()))
+        }
+        _ => match crate::flows::answer(data, op, args) {
+            Some(said) => said,
+            None => {
+                eprintln!("unknown case: {op}");
+                std::process::exit(2);
+            }
+        },
+    }
+}
+
+pub fn run() {
+    let mut text = String::new();
+    if std::io::stdin().read_to_string(&mut text).is_err() {
+        eprintln!("can't read standard input");
+        std::process::exit(1);
+    }
+    let data = GateDataMap::new();
+    let mut stdout = std::io::stdout();
+    for line in text.lines() {
+        let fields: Vec<String> = line.split('\t').map(|f| f.replace(";", "\n")).collect();
+        let mut said = match answer(&data, &fields[0], &fields[1..]) {
+            Ok(said) => said.replace("\n", ";"),
+            Err(_) => String::from("error"),
+        };
+        said.push('\n');
+        // Each answer is written as it comes, so that a panic shows which case it was.
+        if stdout.write_all(said.as_bytes()).is_err() || stdout.flush().is_err() {
+            eprintln!("can't write the answers");
+            std::process::exit(1);
+        }
+    }
+}

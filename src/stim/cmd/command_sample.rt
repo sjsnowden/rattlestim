@@ -1,0 +1,288 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_sample.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `command_sample.cc`: `sample`, which writes the measurements of shots of a circuit.
+//!
+//! Departures from Stim: the circuit is handed in as text when there is no `--in`, and the bytes go to `write` when
+//! there is no `--out`; errors are returned; without `--seed` the generator is seeded from the clock, where Stim asks
+//! the operating system; `--help` is answered before the command is reached. `reference_sample` is ours: it prints the reference sample.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_target::Source;
+use crate::cmd::command_io::{read_file, read_stdin, text_of, Sink};
+use crate::gates::gates::GateDataMap;
+use crate::io::stim_data_formats::{format_from_name, SampleFormat};
+use crate::util_bot::arg_parse::{
+    check_for_unknown_arguments, find_argument, find_bool_argument, find_format_argument, find_int64_argument,
+    find_path_argument,
+};
+use crate::mem::simd_bits::SimdBits;
+use crate::simulators::draw_method::{DrawMethod, DRAW_METHOD};
+use crate::simulators::frame_simulator_util::sample_batch_measurements_writing_results_to_disk;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::mem::simd_bit_table::SimdBitTable;
+use crate::simulators::measurements_to_detection_events::measurements_to_detection_events;
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::probability_util::INTENTIONAL_VERSION_SEED_INCOMPATIBILITY;
+use crate::util_top::reference_sample_tree::ReferenceSampleTree;
+
+struct Arguments {
+    seed: Option<u64>,
+    skip_reference_sample: bool,
+    skip_loop_folding: bool,
+    format: SampleFormat,
+    out: Option<String>,
+    input: Option<String>,
+    shots: u64,
+}
+
+fn parse_count(name: &str, text: &str) -> Result<u64, String> {
+    match text.parse::<i64>() {
+        Ok(v) if v >= 0 => Ok(v as u64),
+        _ => Err(format!("{name} takes a non-negative integer, not '{text}'")),
+    }
+}
+
+/// Flags are written `--name value` or `--name=value`, as Stim takes them.
+fn parse(args: &[String]) -> Result<Arguments, String> {
+    let mut result = Arguments {
+        seed: None,
+        skip_reference_sample: false,
+        skip_loop_folding: false,
+        format: SampleFormat::Format01,
+        out: None,
+        input: None,
+        shots: 1,
+    };
+    let mut shots: Option<u64> = None;
+    let mut sample: Option<u64> = None;
+    let mut deprecated_frame0 = false;
+    let mut k = 0;
+    while k < args.len() {
+        let mut flag = args[k].as_str();
+        let mut value: Option<&str> = None;
+        if let Some(at) = flag.find('=') {
+            value = Some(&flag[at + 1..]);
+            flag = &flag[..at];
+        } else if k + 1 < args.len() && !args[k + 1].starts_with("--") {
+            value = Some(args[k + 1].as_str());
+            k += 1;
+        }
+        k += 1;
+        match (flag, value) {
+            ("--seed", Some(v)) => result.seed = Some(parse_count(flag, v)?),
+            ("--skip_reference_sample", None) => result.skip_reference_sample = true,
+            ("--skip_loop_folding", None) => result.skip_loop_folding = true,
+            ("--frame0", None) => deprecated_frame0 = true,
+            ("--out_format", Some(v)) => {
+                result.format = match format_from_name(v) {
+                    Some(f) => f,
+                    None => return Err(format!("unrecognized value '{v}' for --out_format")),
+                };
+            }
+            ("--out", Some(v)) => result.out = Some(v.to_string()),
+            ("--in", Some(v)) => result.input = Some(v.to_string()),
+            ("--shots", Some(v)) => shots = Some(parse_count(flag, v)?),
+            ("--sample", Some(v)) => sample = Some(parse_count(flag, v)?),
+            ("--sample", None) => sample = Some(1),
+            _ => return Err(format!("unrecognized or incomplete argument of sample: '{flag}'")),
+        }
+    }
+    result.shots = shots.or(sample).unwrap_or(1);
+    if deprecated_frame0 {
+        eprintln!("[DEPRECATION] Use `--skip_reference_sample` instead of `--frame0`");
+        result.skip_reference_sample = true;
+    }
+    Ok(result)
+}
+
+fn read_circuit(gate_data: &GateDataMap, input: &Option<String>, stdin: &dyn Fn() -> Result<String, String>) -> Result<Circuit, String> {
+    let text = match input {
+        Some(path) => std::fs::read_to_string(path.as_str()).map_err(|_| format!("can't read {path}"))?,
+        None => stdin()?,
+    };
+    Circuit::from_text(gate_data, &text)
+}
+
+pub fn optionally_seeded_rng(seed: Option<u64>) -> Mt19937_64 {
+    match seed {
+        Some(s) => Mt19937_64::new(s ^ INTENTIONAL_VERSION_SEED_INCOMPATIBILITY),
+        None => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            Mt19937_64::new(now.map(|d| d.as_nanos() as u64).unwrap_or(0))
+        }
+    }
+}
+
+pub fn command_sample<const L: usize, F: FnMut(&[u8])>(
+    gate_data: &GateDataMap,
+    args: &[String],
+    standard_input: Option<&[u8]>,
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_for_unknown_arguments(
+        &["--seed", "--skip_reference_sample", "--skip_loop_folding", "--out_format", "--out", "--in", "--shots"],
+        &["--sample", "--frame0"],
+        "sample",
+        args,
+    )?;
+    let format = find_format_argument("--out_format", Some(SampleFormat::Format01), args)?;
+    let mut skip_reference_sample = find_bool_argument("--skip_reference_sample", args)?;
+    let skip_loop_folding = find_bool_argument("--skip_loop_folding", args)?;
+    let shots = if find_argument("--shots", args).is_some() {
+        find_int64_argument("--shots", 1, 0, i64::MAX, args)?
+    } else if find_argument("--sample", args).is_some() {
+        find_int64_argument("--sample", 1, 0, i64::MAX, args)?
+    } else {
+        1
+    } as u64;
+    if shots == 0 {
+        return Ok(());
+    }
+    let in_file = match find_path_argument("--in", args)? {
+        Some(path) => Some(read_file(path)?),
+        None => None,
+    };
+    let mut out = Sink::new(find_path_argument("--out", args)?)?;
+    let seed = match find_argument("--seed", args) {
+        None => None,
+        Some(_) => Some(find_int64_argument("--seed", 0, 0, i64::MAX, args)? as u64),
+    };
+    let mut rng = optionally_seeded_rng(seed);
+    if find_bool_argument("--frame0", args)? {
+        eprintln!("[DEPRECATION] Use `--skip_reference_sample` instead of `--frame0`");
+        skip_reference_sample = true;
+    }
+    let arguments = Arguments {
+        seed,
+        skip_reference_sample,
+        skip_loop_folding,
+        format,
+        out: None,
+        input: None,
+        shots,
+    };
+    // Rule D2 (docs/DESIGN.md) draws one shot as it draws any other.
+    if shots == 1 && !skip_reference_sample && DRAW_METHOD == DrawMethod::AsStim {
+        let mut source = match (&in_file, standard_input) {
+            (Some(bytes), _) => Source::new(bytes),
+            (None, Some(bytes)) => Source::new(bytes),
+            (None, None) => Source::stdin(),
+        };
+        let mut forward = |bytes: &[u8]| out.put(bytes, write);
+        TableauSimulator::<L>::sample_stream(gate_data, &mut source, format, false, &mut rng, &mut forward)?;
+    } else {
+        let bytes = match (in_file, standard_input) {
+            (Some(bytes), _) => bytes,
+            (None, Some(bytes)) => bytes.to_vec(),
+            (None, None) => read_stdin()?,
+        };
+        let circuit = Circuit::from_text(gate_data, &text_of(bytes)?)?;
+        let mut forward = |bytes: &[u8]| out.put(bytes, write);
+        run::<L, _>(gate_data, &arguments, &circuit, &mut rng, &mut forward)?;
+    }
+    out.done(&[], write)
+}
+
+/// `repl`: runs what is read from standard input, writing each result as soon as it is known.
+pub fn command_repl<const L: usize, F: FnMut(&[u8])>(
+    gate_data: &GateDataMap,
+    args: &[String],
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    check_for_unknown_arguments(&[], &["--repl"], "repl", args)?;
+    let mut rng = optionally_seeded_rng(None);
+    let mut source = Source::stdin();
+    TableauSimulator::<L>::sample_stream(gate_data, &mut source, SampleFormat::Format01, true, &mut rng, write)
+}
+
+fn run<const L: usize, F: FnMut(&[u8])>(
+    gate_data: &GateDataMap,
+    args: &Arguments,
+    circuit: &Circuit,
+    rng: &mut Mt19937_64,
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut reference: SimdBits<L> = SimdBits::new(0);
+    if !args.skip_reference_sample {
+        reference = reference_sample(gate_data, circuit, args.skip_loop_folding)?;
+    }
+    sample_batch_measurements_writing_results_to_disk(
+        gate_data,
+        circuit,
+        &reference,
+        args.shots,
+        args.format,
+        rng,
+        false,
+        write,
+    )
+}
+
+fn reference_sample<const L: usize>(
+    gate_data: &GateDataMap,
+    circuit: &Circuit,
+    skip_loop_folding: bool,
+) -> Result<SimdBits<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if skip_loop_folding {
+        return TableauSimulator::reference_sample_circuit(gate_data, circuit);
+    }
+    let noiseless = circuit.aliased_noiseless_circuit(gate_data);
+    let tree = ReferenceSampleTree::from_circuit_reference_sample::<L>(gate_data, &noiseless)?;
+    Ok(tree.decompress_into_bits())
+}
+
+/// `reference_sample [--in FILE] [--skip_loop_folding]`: one line, a character per measurement. Stim has no such
+/// command.
+pub fn command_reference_sample<const L: usize, F: FnMut(&[u8])>(
+    gate_data: &GateDataMap,
+    args: &[String],
+    stdin: &dyn Fn() -> Result<String, String>,
+    write: &mut F,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let args = parse(args)?;
+    let circuit = read_circuit(gate_data, &args.input, stdin)?;
+    let reference: SimdBits<L> = reference_sample(gate_data, &circuit, args.skip_loop_folding)?;
+    let n = circuit.compute_stats(gate_data).num_measurements as usize;
+    let mut line = Vec::with_capacity(n + 1);
+    for k in 0..n {
+        line.push(if reference.get(k) { b'1' } else { b'0' });
+    }
+    line.push(b'\n');
+    write(&line);
+    Ok(())
+}
+
+/// The detectors and observables of the reference sample, which are what a noiseless shot reports
+/// (`Circuit.reference_detector_and_observable_signs`). The bits of the detectors come first.
+pub fn reference_detector_and_observable_signs(data: &GateDataMap, circuit: &Circuit) -> Result<(Vec<bool>, Vec<bool>), String> {
+    let stats = circuit.compute_stats(data);
+    let reference: SimdBits<4> = TableauSimulator::reference_sample_circuit(data, circuit)?;
+    let mut measurements: SimdBitTable<4> = SimdBitTable::new(stats.num_measurements as usize, 1);
+    for k in 0..stats.num_measurements as usize {
+        measurements.set(k, 0, reference.get(k));
+    }
+    let sweeps: SimdBitTable<4> = SimdBitTable::new(0, measurements.num_minor_bits_padded());
+    let events = measurements_to_detection_events::<4>(data, &measurements, &sweeps, circuit, true, true)?;
+    let dets = stats.num_detectors as usize;
+    Ok((
+        (0..dets).map(|k| events.get(k, 0)).collect(),
+        (0..stats.num_observables as usize).map(|k| events.get(dets + k, 0)).collect(),
+    ))
+}

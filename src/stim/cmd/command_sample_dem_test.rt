@@ -1,0 +1,35 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_sample_dem.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `command_sample_dem.test.cc`.
+
+use crate::cmd::command_sample_dem::command_sample_dem;
+use crate::util_bot::test_util::{Runner, TempFile};
+
+fn run_command(words: &[&str], input: &str) -> String {
+    let mut args: Vec<String> = Vec::new();
+    for w in words.iter() {
+        args.push(w.to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let stdin = || Ok::<Vec<u8>, String>(input.as_bytes().to_vec());
+    let result = command_sample_dem::<4, _>(&args, &stdin, &mut |bytes: &[u8]| out.extend_from_slice(bytes));
+    assert!(result.is_ok());
+    String::from_utf8(out).unwrap()
+}
+
+fn sample_dem() {
+    assert!(run_command(&["sample_dem"], "") == "\n");
+
+    let obs = TempFile::new("sample_dem_obs", b"");
+    let got = run_command(
+        &["sample_dem", "--obs_out", obs.path.as_str(), "--out_format", "01", "--obs_out_format", "01", "--shots", "5", "--seed", "0"],
+        "error(0) D0\nerror(1) D1 L2\n",
+    );
+    assert!(got == "01\n01\n01\n01\n01\n");
+    assert!(obs.read() == b"001\n001\n001\n001\n001\n".to_vec());
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("main.sample_dem");
+    sample_dem();
+}

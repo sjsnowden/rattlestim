@@ -1,0 +1,56 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/io/sparse_shot.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `sparse_shot.{h,cc}`: a shot as the list of where its ones are.
+
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as bits;
+
+/// Indices of the non-zero bits. When detection events are read with observables after them, the observables go into
+/// `obs_mask` instead.
+pub struct SparseShot {
+    pub hits: Vec<u64>,
+    pub obs_mask: SimdBits<1>,
+}
+
+impl SparseShot {
+    pub fn new() -> SparseShot {
+        SparseShot { hits: Vec::new(), obs_mask: SimdBits::new(0) }
+    }
+
+    pub fn from(hits: Vec<u64>, obs_mask: SimdBits<1>) -> SparseShot {
+        SparseShot { hits, obs_mask }
+    }
+
+    /// The first 64 observable bits, 0 if there are none.
+    pub fn obs_mask_as_u64(&self) -> u64 {
+        if self.obs_mask.num_u64_padded() == 0 {
+            return 0;
+        }
+        self.obs_mask.u64_at(0)
+    }
+
+    pub fn clear(&mut self) {
+        self.hits.clear();
+        self.obs_mask.clear();
+    }
+
+    pub fn equals(&self, other: &SparseShot) -> bool {
+        self.hits == other.hits
+            && self.obs_mask.num_simd_words() == other.obs_mask.num_simd_words()
+            && self.obs_mask.equals(&other.obs_mask.words)
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::from("SparseShot{{");
+        for (k, hit) in self.hits.iter().enumerate() {
+            if k > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!("{hit}"));
+        }
+        out.push_str("}, ");
+        out.push_str(&bits::to_string(&self.obs_mask.words));
+        out.push('}');
+        out
+    }
+}

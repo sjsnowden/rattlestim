@@ -1,0 +1,794 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_help.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `command_help.cc`, with `SubCommandHelp` of its `arg_parse.cc`. The commands' texts are generated
+//! (`command_help_data.rt`); the gates' texts are in the gate table and the formats' in `io`. Stim builds every
+//! help text before it looks one up; here only the one asked for is built. The flows of a gate are written at 256
+//! bits, Stim's widest, whatever the build's width: the text does not depend on it.
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::{format_g6, CircuitInstruction};
+use crate::circuit::gate_target::GateTarget;
+use crate::cmd::command_help_data::*;
+use crate::gates::gates::{Gate, GateDataMap};
+use crate::gates::gate_type::{
+    GateType, GATE_CAN_TARGET_BITS, GATE_IS_NOISY, GATE_IS_SINGLE_QUBIT_GATE, GATE_IS_UNITARY, GATE_PRODUCES_RESULTS,
+    GATE_TARGETS_PAIRS,
+};
+use crate::io::stim_data_formats_help::{data_01, data_b8, data_dets, data_hits, data_ptb64, data_r8, FileFormatData};
+use crate::stabilizers::flow::Flow;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::gate_tableau;
+use crate::util_bot::arg_parse::find_argument;
+use crate::util_top::mbqc_decomposition::mbqc_decomposition;
+
+/// A text of a command's help, and whether Stim passes it through `clean_doc_string`.
+pub struct Text {
+    pub raw: &'static str,
+    pub cleaned: bool,
+}
+
+pub struct SubCommandHelpFlag {
+    pub flag_name: &'static str,
+    pub type_name: &'static str,
+    pub allowed_values: &'static [&'static str],
+    pub description: Text,
+}
+
+pub struct SubCommandHelp {
+    pub subcommand_name: &'static str,
+    pub description: Text,
+    pub examples: Vec<Text>,
+    pub flags: Vec<SubCommandHelpFlag>,
+}
+
+/// Takes off the leading empty lines and the first line's indentation. (Stim's also refuses long lines, which is a
+/// check on its own sources.)
+pub fn clean_doc_string(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut k = 0;
+    while k < n && bytes[k] == b'\n' {
+        k += 1;
+    }
+    let mut indent = 0;
+    while k < n && bytes[k] == b' ' {
+        indent += 1;
+        k += 1;
+    }
+    let mut result: Vec<u8> = Vec::new();
+    while k < n {
+        let mut j = 0;
+        while j < indent && k < n && bytes[k] == b' ' {
+            j += 1;
+            k += 1;
+        }
+        while k < n {
+            let c = bytes[k];
+            result.push(c);
+            k += 1;
+            if c == b'\n' {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&result).into_owned()
+}
+
+fn resolve(text: &Text) -> String {
+    if text.cleaned {
+        clean_doc_string(text.raw)
+    } else {
+        text.raw.to_string()
+    }
+}
+
+fn write_indented(s: &str, out: &mut String, indent: usize) {
+    let mut was_new_line = true;
+    for c in s.chars() {
+        if was_new_line && c != '\n' {
+            for _ in 0..indent {
+                out.push(' ');
+            }
+        }
+        out.push(c);
+        was_new_line = c == '\n';
+    }
+}
+
+fn contains(list: &[&str], item: &str) -> bool {
+    for x in list.iter() {
+        if *x == item {
+            return true;
+        }
+    }
+    false
+}
+
+impl SubCommandHelp {
+    /// The flags in the order of their names.
+    fn sorted_flags(&self) -> Vec<&SubCommandHelpFlag> {
+        let mut result: Vec<&SubCommandHelpFlag> = Vec::new();
+        for f in self.flags.iter() {
+            let mut at = 0;
+            while at < result.len() && result[at].flag_name < f.flag_name {
+                at += 1;
+            }
+            result.insert(at, f);
+        }
+        result
+    }
+
+    pub fn str_help(&self) -> String {
+        let flags = self.sorted_flags();
+        let mut out = String::new();
+        out.push_str(&format!("NAME\n    stim {}\n\n", self.subcommand_name));
+        out.push_str(&format!("SYNOPSIS\n    stim {}", self.subcommand_name));
+        for flag in flags.iter() {
+            out.push_str(" \\\n        ");
+            let allows_none = contains(flag.allowed_values, "[none]");
+            let allows_empty = contains(flag.allowed_values, "[switch]");
+            if allows_none {
+                out.push('[');
+            }
+            out.push_str(flag.flag_name);
+            if flag.type_name != "bool" {
+                out.push(' ');
+                if allows_empty {
+                    out.push('[');
+                }
+                out.push_str(flag.type_name);
+                if allows_empty {
+                    out.push(']');
+                }
+            }
+            if allows_none {
+                out.push(']');
+            }
+        }
+        out.push_str("\n\n");
+        out.push_str("DESCRIPTION\n");
+        write_indented(&resolve(&self.description), &mut out, 4);
+        out.push_str("\n\n");
+        if flags.len() > 0 {
+            out.push_str("OPTIONS\n");
+            for f in flags.iter() {
+                out.push_str(&format!("    {}\n", f.flag_name));
+                write_indented(&resolve(&f.description), &mut out, 8);
+                out.push_str("\n\n");
+            }
+        }
+        if self.examples.len() > 0 {
+            out.push_str("EXAMPLES\n");
+            for k in 0..self.examples.len() {
+                if k > 0 {
+                    out.push_str("\n\n");
+                }
+                out.push_str(&format!("    Example #{}\n", k + 1));
+                write_indented(&resolve(&self.examples[k]), &mut out, 8);
+            }
+        }
+        out
+    }
+}
+
+/// In the order of the subcommands' names.
+fn make_sub_command_help() -> Vec<SubCommandHelp> {
+    let help_help = SubCommandHelp {
+        subcommand_name: "help",
+        description: Text { raw: "Prints helpful information about using stim.", cleaned: false },
+        examples: Vec::new(),
+        flags: Vec::new(),
+    };
+    vec![
+        command_analyze_errors_help(),
+        command_convert_help(),
+        command_detect_help(),
+        command_diagram_help(),
+        command_explain_errors_help(),
+        command_gen_help(),
+        help_help,
+        command_m2d_help(),
+        command_repl_help(),
+        command_sample_help(),
+        command_sample_dem_help(),
+    ]
+}
+
+/// Text whose every new line is followed by the indentation of the time it was written at.
+struct Acc {
+    settled: String,
+    working: String,
+    indent: usize,
+}
+
+impl Acc {
+    fn new() -> Acc {
+        Acc { settled: String::new(), working: String::new(), indent: 0 }
+    }
+
+    fn flush(&mut self) {
+        for c in self.working.chars() {
+            self.settled.push(c);
+            if c == '\n' {
+                for _ in 0..self.indent {
+                    self.settled.push(' ');
+                }
+            }
+        }
+        self.working.clear();
+    }
+
+    fn change_indent(&mut self, deeper: bool) {
+        self.flush();
+        if deeper {
+            self.indent += 4;
+        } else {
+            self.indent -= 4;
+        }
+        self.working.push('\n');
+    }
+
+    fn put(&mut self, text: &str) {
+        self.working.push_str(text);
+    }
+}
+
+fn print_fixed_width_float(out: &mut Acc, f: f32, u: char) {
+    if f == 0.0 {
+        out.put("  ");
+    } else if (f - 1.0).abs() < 0.0001 {
+        out.put(&format!("+{u}"));
+    } else if (f + 1.0).abs() < 0.0001 {
+        out.put(&format!("-{u}"));
+    } else {
+        if f > 0.0 {
+            out.put("+");
+        }
+        out.put(&format_g6(f as f64));
+    }
+}
+
+fn print_example(out: &mut Acc, name: &str, gate: &Gate) {
+    out.put("\nExample:\n");
+    out.change_indent(true);
+    for k in 0..3 {
+        out.put(name);
+        if gate.flags & GATE_IS_NOISY != 0 {
+            if k == 2 || gate.flags & GATE_PRODUCES_RESULTS == 0 {
+                out.put("(0.001)");
+            }
+        }
+        if k != 1 {
+            out.put(" 5");
+            if gate.flags & GATE_TARGETS_PAIRS != 0 {
+                out.put(" 6");
+            }
+        }
+        if k != 0 {
+            out.put(" ");
+            if gate.flags & GATE_PRODUCES_RESULTS != 0 {
+                out.put("!");
+            }
+            out.put("42");
+            if gate.flags & GATE_TARGETS_PAIRS != 0 {
+                out.put(" 43");
+            }
+        }
+        out.put("\n");
+    }
+    if gate.flags & GATE_CAN_TARGET_BITS != 0 {
+        let bytes = gate.name.as_bytes();
+        if bytes[0] == b'C' || bytes[0] == b'Z' {
+            out.put(&format!("{} rec[-1] 111\n", gate.name));
+        }
+        if bytes[bytes.len() - 1] == b'Z' {
+            out.put(&format!("{} 111 rec[-1]\n", gate.name));
+        }
+    }
+    out.change_indent(false);
+}
+
+pub fn gate_decomposition_help_targets_for_gate_type(data: &GateDataMap, g: GateType) -> Vec<GateTarget> {
+    let c = GateTarget::combiner();
+    match g {
+        GateType::MPP => vec![
+            GateTarget::x(0, false),
+            c,
+            GateTarget::y(1, false),
+            c,
+            GateTarget::z(2, false),
+            GateTarget::x(3, false),
+            c,
+            GateTarget::x(4, false),
+        ],
+        GateType::SPP | GateType::SPP_DAG => {
+            vec![GateTarget::x(0, false), c, GateTarget::y(1, false), c, GateTarget::z(2, false)]
+        }
+        GateType::DETECTOR | GateType::OBSERVABLE_INCLUDE => vec![GateTarget::rec(-1)],
+        GateType::TICK | GateType::SHIFT_COORDS => Vec::new(),
+        GateType::E | GateType::ELSE_CORRELATED_ERROR => vec![GateTarget::x(0, false)],
+        _ => {
+            if data.get(g).flags & GATE_TARGETS_PAIRS != 0 {
+                vec![GateTarget::qubit(0, false), GateTarget::qubit(1, false)]
+            } else {
+                vec![GateTarget::qubit(0, false)]
+            }
+        }
+    }
+}
+
+fn instruction_text(data: &GateDataMap, gate: &Gate) -> String {
+    let targets = gate_decomposition_help_targets_for_gate_type(data, gate.id);
+    CircuitInstruction { gate_type: gate.id, args: &[], targets: &targets, tag: "" }.str(data)
+}
+
+/// What both decompositions print after their heading.
+fn print_equivalent(data: &GateDataMap, out: &mut Acc, undecomposed: &str, decomposition: &str) {
+    let c = Circuit::from_text(data, decomposition);
+    let u = Circuit::from_text(data, undecomposed);
+    if let (Ok(c), Ok(u)) = (c, u) {
+        if c.equals(&u) {
+            out.put("\n# (The decomposition is trivial because this gate is in the target gate set.)\n");
+        } else if c.operations.len() == 0 {
+            out.put("\n# (The decomposition is empty because this gate has no effect.)\n");
+        }
+    }
+}
+
+fn print_decomposition(data: &GateDataMap, out: &mut Acc, gate: &Gate) {
+    if let Some(decomposition) = gate.h_s_cx_m_r_decomposition {
+        let undecomposed = instruction_text(data, gate);
+        out.put("Decomposition (into H, S, CX, M, R):\n");
+        out.change_indent(true);
+        out.put("# The following circuit is equivalent (up to global phase) to `");
+        out.put(&undecomposed);
+        out.put("`");
+        out.put(decomposition);
+        print_equivalent(data, out, &undecomposed, decomposition);
+        out.change_indent(false);
+    }
+}
+
+fn print_mbqc_decomposition(data: &GateDataMap, out: &mut Acc, gate: &Gate) {
+    if let Some(decomposition) = mbqc_decomposition(gate.id) {
+        let undecomposed = instruction_text(data, gate);
+        out.put("MBQC Decomposition (into MX, MY, MZ, MXX, MZZ, and Pauli feedback):\n");
+        out.change_indent(true);
+        out.put("# The following circuit performs `");
+        out.put(&undecomposed);
+        out.put("` (but affects the measurement record and an ancilla qubit)");
+        out.put(decomposition);
+        print_equivalent(data, out, &undecomposed, decomposition);
+        out.change_indent(false);
+    }
+}
+
+/// Stim's `Gate::flows`.
+pub fn gate_flows(gate: &Gate) -> Result<Vec<Flow<4>>, String> {
+    gate.flows::<4>()
+}
+
+fn print_stabilizer_generators(data: &GateDataMap, out: &mut Acc, gate: &Gate) {
+    let flows = match gate_flows(gate) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    if flows.len() == 0 {
+        return;
+    }
+    if gate_decomposition_help_targets_for_gate_type(data, gate.id).len() > 2 {
+        out.put("Stabilizer Generators (for `");
+        out.put(&instruction_text(data, gate));
+        out.put("`):\n");
+    } else {
+        out.put("Stabilizer Generators:\n");
+    }
+    out.change_indent(true);
+    for flow in flows.iter() {
+        for c in flow.str().chars() {
+            if c != '+' {
+                out.working.push(c);
+            }
+        }
+        out.put("\n");
+    }
+    out.change_indent(false);
+}
+
+fn degrees(radians: f32) -> i64 {
+    ((radians * 180.0) as f64 / 3.14159265359).round() as i64
+}
+
+fn print_bloch_vector(out: &mut Acc, gate: &Gate) {
+    if gate.flags & GATE_IS_UNITARY == 0 || gate.flags & GATE_IS_SINGLE_QUBIT_GATE == 0 {
+        return;
+    }
+    let axis_angle = match gate.to_axis_angle() {
+        Some(a) => a,
+        None => return,
+    };
+    out.put("Bloch Rotation (axis angle):\n");
+    out.change_indent(true);
+    let rx = axis_angle[0];
+    let ry = axis_angle[1];
+    let rz = axis_angle[2];
+    let mut angle = degrees(axis_angle[3]);
+    if angle > 180 {
+        angle -= 360;
+    }
+    out.put("Axis: ");
+    if rx != 0.0 {
+        out.put(if rx < 0.0 { "-X" } else { "+X" });
+    }
+    if ry != 0.0 {
+        out.put(if ry < 0.0 { "-Y" } else { "+Y" });
+    }
+    if rz != 0.0 {
+        out.put(if rz < 0.0 { "-Z" } else { "+Z" });
+    }
+    out.put("\n");
+    out.put(&format!("Angle: {angle}°\n"));
+    out.change_indent(false);
+
+    let euler_angles = match gate.to_euler_angles() {
+        Some(a) => a,
+        None => return,
+    };
+    out.put("Bloch Rotation (Euler angles):\n");
+    out.change_indent(true);
+    let theta = degrees(euler_angles[0]) % 360;
+    let phi = degrees(euler_angles[1]) % 360;
+    let lambda = degrees(euler_angles[2]) % 360;
+    out.put(&format!("  theta = {theta}°\n"));
+    out.put(&format!("    phi = {phi}°\n"));
+    out.put(&format!(" lambda = {lambda}°\n"));
+    out.put("unitary = RotZ(phi) * RotY(theta) * RotZ(lambda)\n");
+    out.put(&format!("unitary = RotZ({phi}°) * RotY({theta}°) * RotZ({lambda}°)\n"));
+    out.put("unitary = ");
+    let y_rots: [&str; 4] = ["I", "SQRT_Y", "Y", "SQRT_Y_DAG"];
+    let z_rots: [&str; 4] = ["I", "S", "Z", "S_DAG"];
+    out.put(z_rots[((phi / 90) & 3) as usize]);
+    out.put(" * ");
+    out.put(y_rots[((theta / 90) & 3) as usize]);
+    out.put(" * ");
+    out.put(z_rots[((lambda / 90) & 3) as usize]);
+    out.change_indent(false);
+    out.put("\n");
+}
+
+fn print_unitary_matrix(out: &mut Acc, gate: &Gate) {
+    if !gate.has_known_unitary_matrix() {
+        return;
+    }
+    let matrix = gate.unitary_data;
+    out.put("Unitary Matrix");
+    if gate.flags & GATE_TARGETS_PAIRS != 0 {
+        out.put(" (little endian)");
+    }
+    out.put(":\n");
+    out.change_indent(true);
+    let mut all_halves = true;
+    let mut all_sqrt_halves = true;
+    let s = 0.5f64.sqrt();
+    for row in matrix.iter() {
+        for cell in row.iter() {
+            let (re, im) = *cell;
+            all_halves = all_halves && (re == 0.5 || re == 0.0 || re == -0.5);
+            all_halves = all_halves && (im == 0.5 || im == 0.0 || im == -0.5);
+            all_sqrt_halves = all_sqrt_halves && ((((re as f64).abs() - s).abs() < 0.001) || re == 0.0);
+            all_sqrt_halves = all_sqrt_halves && ((((im as f64).abs() - s).abs() < 0.001) || im == 0.0);
+        }
+    }
+    let factor = if all_halves { 2.0 } else if all_sqrt_halves { 1.0 / s } else { 1.0 };
+    let mut first_row = true;
+    for row in matrix.iter() {
+        if first_row {
+            first_row = false;
+        } else {
+            out.put("\n");
+        }
+        out.put("[");
+        let mut first = true;
+        for cell in row.iter() {
+            if first {
+                first = false;
+            } else {
+                out.put(", ");
+            }
+            let (re, im) = *cell;
+            print_fixed_width_float(out, (re as f64 * factor) as f32, '1');
+            print_fixed_width_float(out, (im as f64 * factor) as f32, 'i');
+        }
+        out.put("]");
+    }
+    if all_halves {
+        out.put(" / 2");
+    }
+    if all_sqrt_halves {
+        out.put(" / sqrt(2)");
+    }
+    out.put("\n");
+    out.change_indent(false);
+}
+
+fn has_text(haystack: &str, needle: &str) -> bool {
+    haystack.contains(needle)
+}
+
+fn generate_per_gate_help_markdown(data: &GateDataMap, gate: &Gate, anchor: bool) -> String {
+    let mut out = Acc::new();
+    if anchor {
+        out.put(&format!("<a name=\"{}\"></a>\n", gate.name));
+    }
+    if gate.flags & GATE_IS_UNITARY != 0 {
+        out.put(&format!("### The '{}' Gate\n", gate.name));
+    } else {
+        out.put(&format!("### The '{}' Instruction\n", gate.name));
+    }
+    for entry in data.hashed_name_to_gate_type_table.iter() {
+        if entry.expected_name.len() > 0 && entry.id == gate.id && entry.expected_name != gate.name {
+            out.put("\nAlternate name: ");
+            if anchor {
+                out.put(&format!("<a name=\"{}\"></a>", entry.expected_name));
+            }
+            out.put(&format!("`{}`\n", entry.expected_name));
+        }
+    }
+    out.put(gate.help);
+    if !has_text(gate.help, "xample:\n") && !has_text(gate.help, "xamples:\n") {
+        print_example(&mut out, gate.name, gate);
+    }
+    print_stabilizer_generators(data, &mut out, gate);
+    print_bloch_vector(&mut out, gate);
+    print_unitary_matrix(&mut out, gate);
+    print_decomposition(data, &mut out, gate);
+    print_mbqc_decomposition(data, &mut out, gate);
+    out.flush();
+    out.settled
+}
+
+fn generate_subcommand_markdown(help: &SubCommandHelp) -> String {
+    format!(
+        "<a name=\"{}\"></a>\n### stim {}\n\n```\n{}```\n",
+        help.subcommand_name,
+        help.subcommand_name,
+        help.str_help()
+    )
+}
+
+fn generate_per_format_markdown(format_data: &FileFormatData, anchor: bool) -> String {
+    let mut out = String::new();
+    if anchor {
+        out.push_str(&format!("<a name=\"{}\"></a>", format_data.name));
+    }
+    out.push_str(&format!("The `{}` Format\n", format_data.name));
+    out.push_str(format_data.help);
+    out.push('\n');
+    out.push_str(&format!("*Example {} parsing code (python)*:\n", format_data.name));
+    out.push_str(&format!("```python{}```\n", format_data.help_python_parse));
+    out.push_str(&format!("*Example {} saving code (python):*\n", format_data.name));
+    out.push_str(&format!("```python{}```\n", format_data.help_python_save));
+    out
+}
+
+/// The formats in the order of Stim's map of their names.
+fn formats() -> Vec<FileFormatData> {
+    vec![data_01(), data_b8(), data_dets(), data_hits(), data_ptb64(), data_r8()]
+}
+
+const FORMATS_INTRODUCTION: &str = r#"# Introduction
+
+A *result format* is a way of representing bits from shots sampled from a circuit.
+It is some way of converting between a list-of-list-of-bits (a list-of-shots) and
+a flat string of bytes or characters.
+
+Generally, the result data formats supported by Stim are extremely minimalist.
+They do not contain metadata about which circuit was run,
+how many shots were taken,
+how many bits are in each shot,
+or even self-identifying information like a header with magic bytes.
+They produce *raw* data.
+Even details about which bits are measurements, which are detection events,
+and which are observable frame changes must be determined from context.
+
+The major driver for having multiple formats is context-dependent preferences for
+binary-vs-human-readable and dense-vs-sparse.
+For example, '`01`' is a dense text format and '`r8`' is a sparse binary format.
+Sometimes you want to be able to eyeball your data, so you want a text format.
+Other times you want maximum efficiency, so you want a binary format.
+Sometimes your data is high entropy, with as many 1s as 0s, so you use a dense format.
+Other times the data is highly biased, with 1s being much rarer and more interesting
+than 0s, so you use a sparse format.
+
+# Index
+"#;
+
+const TOPICS: &str = r#"
+Use `stim help [topic]` for help on specific topics. Available topics include:
+
+    stim help commands  # List all tasks performed by stim.
+    stim help gates     # List all circuit instructions supported by stim.
+    stim help formats   # List all result formats supported by stim.
+    stim help [command] # Print information about a command, e.g. "sample".
+    stim help [gate]    # Print information about a gate, e.g. "CNOT".
+    stim help [format]  # Print information about a result format, e.g. "01".
+"#;
+
+fn commands_list() -> String {
+    let mut out = String::from("Available stim commands:\n\n");
+    for subcommand in make_sub_command_help().iter() {
+        out.push_str(&format!("    stim {}", subcommand.subcommand_name));
+        for _ in subcommand.subcommand_name.len()..20 {
+            out.push(' ');
+        }
+        let summary = resolve(&subcommand.description);
+        let first = match summary.find('\n') {
+            Some(n) => &summary[..n],
+            None => &summary[..],
+        };
+        out.push_str(&format!("# {first}\n"));
+    }
+    out
+}
+
+fn insert_sorted(list: &mut Vec<&'static str>, item: &'static str) {
+    let mut at = 0;
+    while at < list.len() && list[at] < item {
+        at += 1;
+    }
+    if at == list.len() || list[at] != item {
+        list.insert(at, item);
+    }
+}
+
+/// The category names, sorted, without the two characters that order them, and each one's gate names, sorted.
+fn categories(data: &GateDataMap) -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for e in data.hashed_name_to_gate_type_table.iter() {
+        if e.expected_name.len() > 0 {
+            insert_sorted(&mut names, data.get(e.id).category);
+        }
+    }
+    let mut result = Vec::new();
+    for category in names.iter() {
+        let mut gates = Vec::new();
+        for e in data.hashed_name_to_gate_type_table.iter() {
+            if e.expected_name.len() > 0 && data.get(e.id).category == *category {
+                insert_sorted(&mut gates, e.expected_name);
+            }
+        }
+        result.push((&category[2..], gates));
+    }
+    result
+}
+
+fn gate_help(data: &GateDataMap, key: &str) -> Option<String> {
+    for e in data.hashed_name_to_gate_type_table.iter() {
+        if e.expected_name == key && key.len() > 0 {
+            return Some(generate_per_gate_help_markdown(data, data.get(e.id), false));
+        }
+    }
+    if key == "GATES" {
+        let mut all = String::from("Gates supported by Stim\n=======================\n");
+        for (category, gates) in categories(data).iter() {
+            all.push_str(&format!("{category}:\n"));
+            for name in gates.iter() {
+                all.push_str(&format!("    {name}\n"));
+            }
+        }
+        return Some(all);
+    }
+    if key == "GATES_MARKDOWN" {
+        let mut all = String::from("# Gates supported by Stim\n\n");
+        let categories = categories(data);
+        for (category, gates) in categories.iter() {
+            all.push_str(&format!("- {category}\n"));
+            for name in gates.iter() {
+                all.push_str(&format!("    - [{name}](#{name})\n"));
+            }
+        }
+        all.push('\n');
+        for (category, gates) in categories.iter() {
+            all.push_str(&format!("## {category}\n\n"));
+            for name in gates.iter() {
+                if let Some(gate) = data.at(name) {
+                    if gate.name == *name {
+                        all.push_str(&generate_per_gate_help_markdown(data, gate, true));
+                        all.push('\n');
+                    }
+                }
+            }
+        }
+        return Some(all);
+    }
+    None
+}
+
+fn format_help(key: &str) -> Option<String> {
+    if key == "FORMATS" {
+        let mut all = String::from("Result data formats supported by Stim\n\n# Index\n");
+        for f in formats().iter() {
+            all.push_str(&format!("{}\n", f.name));
+        }
+        return Some(all);
+    }
+    if key == "FORMATS_MARKDOWN" {
+        let mut all = String::from(FORMATS_INTRODUCTION);
+        for f in formats().iter() {
+            all.push_str(&format!("- [The **{}** Format](#{})\n", f.name, f.name));
+        }
+        all.push_str("\n\n");
+        for f in formats().iter() {
+            all.push_str(&format!("# {}\n", generate_per_format_markdown(f, true)));
+        }
+        return Some(all);
+    }
+    for f in formats().iter() {
+        if f.name.to_ascii_uppercase() == key {
+            return Some(generate_per_format_markdown(f, false));
+        }
+    }
+    None
+}
+
+fn command_topic_help(key: &str) -> Option<String> {
+    if key == "" {
+        return Some(commands_list() + TOPICS);
+    }
+    if key == "COMMANDS" {
+        return Some(commands_list());
+    }
+    let commands = make_sub_command_help();
+    if key == "COMMANDS_MARKDOWN" {
+        let mut markdown = String::from("# Stim command line reference\n\n## Index\n\n");
+        for c in commands.iter() {
+            markdown.push_str(&format!("- [stim {}](#{})\n", c.subcommand_name, c.subcommand_name));
+        }
+        markdown.push_str("## Commands\n\n");
+        for c in commands.iter() {
+            markdown.push_str(&generate_subcommand_markdown(c));
+            markdown.push('\n');
+        }
+        return Some(markdown);
+    }
+    for c in commands.iter() {
+        if c.subcommand_name.to_ascii_uppercase() == key {
+            return Some(c.str_help());
+        }
+    }
+    None
+}
+
+/// The help for a topic, whatever its letter case. `None` where Stim has none.
+pub fn help_for(data: &GateDataMap, help_key: &str) -> Option<String> {
+    let key = help_key.to_ascii_uppercase();
+    match gate_help(data, &key) {
+        Some(text) => Some(text),
+        None => match format_help(&key) {
+            Some(text) => Some(text),
+            None => command_topic_help(&key),
+        },
+    }
+}
+
+/// `args[0]` is the first argument after the program's name.
+pub fn command_help<F: FnMut(&[u8])>(data: &GateDataMap, args: &[String], write: &mut F) -> Result<(), String> {
+    let mut help = match find_argument("--help", args) {
+        Some(h) => h,
+        None => "",
+    };
+    if help == "" && args.len() == 2 {
+        help = args[1].as_str();
+        // As in `stim sample --help`.
+        if help == "help" || help == "--help" {
+            help = args[0].as_str();
+        }
+    }
+    match help_for(data, help) {
+        Some(text) => {
+            write(text.as_bytes());
+            Ok(())
+        }
+        None => Err(format!("\x00Unrecognized help topic '{help}'.\n")),
+    }
+}

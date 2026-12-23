@@ -1,0 +1,245 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+-- What a loop over the rows `k` and `k + far` leaves in each row.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, inl, inr, length, refl, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.speedups.crate.proofs.Facts use skipped, taken
+from Rattle.speedups.specs use both_rows, exchange_rows, steps
+from native.Decide use ℕ_discrete
+from native.List use get_or, get_or-set-ne, get_or-set_same, length-set, set
+from native.Nat use eq_of_mul-eq-mul_right, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `far` is a bit of the row numbers below `size`.
+pub record Splits (size far : ℕ) : Type 0 where
+  pub closed : (k : ℕ) → k < size → bit_and k far ≡ 0 → k + far < size
+  pub which : (r : ℕ) → (bit_and r far ≡ 0) ⊎ ((k : ℕ) × (r ≡ k + far) × (bit_and k far ≡ 0))
+  pub apart : (k : ℕ) → bit_and k far ≡ 0 → bit_and (k + far) far ≢ 0
+
+abbrev pub Outside : (size start stride p : ℕ) → Type 0
+Outside size start stride p = (r : ℕ) → r < size → p ≢ start + r * stride
+
+pub same_row : (start stride r s : ℕ) → 0 < stride → start + r * stride ≡ start + s * stride → r ≡ s
+same_row start stride r s some same = eq_of_mul-eq-mul_right stride some r s (omega only same)
+
+pub record After {A : Type 0} (none : A) (f g : A → A → A) (size start stride far n : ℕ) (before now : List A)
+    : Type 0 where
+  pub sizes : length now ≡ length before
+  pub done_low : (k : ℕ) → k < size → bit_and k far ≡ 0 → k < n
+      → get_or now (start + k * stride) none
+        ≡ f (get_or before (start + k * stride) none) (get_or before (start + (k + far) * stride) none)
+  pub done_high : (k : ℕ) → k < size → bit_and k far ≡ 0 → k < n
+      → get_or now (start + (k + far) * stride) none
+        ≡ g (get_or before (start + k * stride) none) (get_or before (start + (k + far) * stride) none)
+  pub todo_low : (k : ℕ) → k < size → bit_and k far ≡ 0 → n ≤ k
+      → get_or now (start + k * stride) none ≡ get_or before (start + k * stride) none
+  pub todo_high : (k : ℕ) → k < size → bit_and k far ≡ 0 → n ≤ k
+      → get_or now (start + (k + far) * stride) none ≡ get_or before (start + (k + far) * stride) none
+  pub frame : (p : ℕ) → Outside size start stride p → get_or now p none ≡ get_or before p none
+
+pub after : {A : Type 0} (none : A) (f g : A → A → A) (size start stride far n : ℕ) (before : List A)
+    → Splits size far → 0 < stride → start + (size - 1) * stride < length before → n ≤ size
+    → After none f g size start stride far n before (steps (exchange_rows none f g start stride far) n before)
+after none f g size start stride far zero before splits some fits most = record {
+  sizes = refl;
+  done_low = λ _ _ _ none_yet. absurd (omega only none_yet);
+  done_high = λ _ _ _ none_yet. absurd (omega only none_yet);
+  todo_low = λ _ _ _ _. refl;
+  todo_high = λ _ _ _ _. refl;
+  frame = λ _ _. refl;
+}
+after {A} none f g size start stride far (suc n) before splits some fits most =
+  go (ℕ_discrete (bit_and n far) 0) (after none f g size start stride far n before splits some fits (omega only most))
+  where
+    now : List A
+    now = steps (exchange_rows none f g start stride far) n before
+    at : ℕ → ℕ
+    at r = start + r * stride
+    inside : (r : ℕ) → r < size → at r < length before
+    inside r below = let most : r * stride ≤ (size - 1) * stride = mul-le-mul_right stride (omega only below) in
+      omega only (most, fits)
+    Goal : List A → Type 0
+    Goal = After none f g size start stride far (suc n) before
+    last : (k : ℕ) → k < suc n → (k < n) ⊎ (k ≡ n)
+    last k below = omega only below
+    go : Dec (bit_and n far ≡ 0) → After none f g size start stride far n before now
+        → Goal (exchange_rows none f g start stride far n now)
+    go (no not_clear) was = subst Goal (sym (skipped (bit_and n far) _ now not_clear)) (record {
+      sizes = was.sizes;
+      done_low = λ k below clear earlier. was.done_low k below clear (before_n k clear earlier);
+      done_high = λ k below clear earlier. was.done_high k below clear (before_n k clear earlier);
+      todo_low = λ k below clear later. was.todo_low k below clear (omega only later);
+      todo_high = λ k below clear later. was.todo_high k below clear (omega only later);
+      frame = was.frame;
+    })
+      where
+        before_n : (k : ℕ) → bit_and k far ≡ 0 → k < suc n → k < n
+        before_n k clear earlier = elim (last k earlier) [
+          | inl less ↦ less
+          | inr same ↦ absurd (not_clear (ap (λ k. bit_and k far) (sym same) ∙ clear))
+        ]
+    go (yes clear_n) was = subst Goal (sym (taken (bit_and n far) _ now clear_n)) (record {
+      sizes = length-set _ j G ∙ length-set now i F ∙ was.sizes;
+      done_low = λ k below clear earlier. elim (last k earlier) [
+        | inl less ↦ low_kept k below clear (λ same. omega only (same, less)) ∙ was.done_low k below clear less
+        | inr same ↦ subst Low_done (sym same) low_new
+      ];
+      done_high = λ k below clear earlier. elim (last k earlier) [
+        | inl less ↦ high_kept k below clear (λ same. omega only (same, less)) ∙ was.done_high k below clear less
+        | inr same ↦ subst High_done (sym same) high_new
+      ];
+      todo_low = λ k below clear later.
+        low_kept k below clear (λ same. omega only (same, later)) ∙ was.todo_low k below clear (omega only later);
+      todo_high = λ k below clear later.
+        high_kept k below clear (λ same. omega only (same, later)) ∙ was.todo_high k below clear (omega only later);
+      frame = λ p out. kept p (out n most) (out (n + far) (splits.closed n most clear_n)) ∙ was.frame p out;
+    })
+      where
+        i : ℕ
+        i = at n
+        j : ℕ
+        j = at (n + far)
+        F : A
+        F = f (get_or now i none) (get_or now j none)
+        G : A
+        G = g (get_or now i none) (get_or now j none)
+        x_is : get_or now i none ≡ get_or before i none
+        x_is = was.todo_low n most clear_n omega
+        y_is : get_or now j none ≡ get_or before j none
+        y_is = was.todo_high n most clear_n omega
+        there : (r : ℕ) → r < size → at r < length now
+        there r below = subst (λ size. at r < size) (sym was.sizes) (inside r below)
+        distinct : (r s : ℕ) → r ≢ s → at r ≢ at s
+        distinct r s apart same = apart (same_row start stride r s some same)
+        not_both : (k : ℕ) → bit_and k far ≡ 0 → (m : ℕ) → bit_and m far ≡ 0 → k ≢ m + far
+        not_both k clear m clear_m same =
+          splits.apart m clear_m (ap (λ k. bit_and k far) (sym same) ∙ clear)
+        kept : (p : ℕ) → p ≢ i → p ≢ j → get_or (set (set now i F) j G) p none ≡ get_or now p none
+        kept p not_i not_j =
+          get_or-set-ne (set now i F) j p G none (λ same. not_j (sym same))
+          ∙ get_or-set-ne now i p F none (λ same. not_i (sym same))
+        low_kept : (k : ℕ) → k < size → bit_and k far ≡ 0 → k ≢ n
+            → get_or (set (set now i F) j G) (at k) none ≡ get_or now (at k) none
+        low_kept k _ clear apart =
+          kept (at k) (distinct k n apart) (distinct k (n + far) (not_both k clear n clear_n))
+        high_kept : (k : ℕ) → k < size → bit_and k far ≡ 0 → k ≢ n
+            → get_or (set (set now i F) j G) (at (k + far)) none ≡ get_or now (at (k + far)) none
+        high_kept k _ clear apart =
+          kept (at (k + far)) (distinct (k + far) n (λ same. not_both n clear_n k clear (sym same)))
+            (distinct (k + far) (n + far) (λ same. apart (omega only same)))
+        Low_done : ℕ → Type 0
+        Low_done k = get_or (set (set now i F) j G) (at k) none
+          ≡ f (get_or before (at k) none) (get_or before (at (k + far)) none)
+        High_done : ℕ → Type 0
+        High_done k = get_or (set (set now i F) j G) (at (k + far)) none
+          ≡ g (get_or before (at k) none) (get_or before (at (k + far)) none)
+        low_new : Low_done n
+        low_new =
+          get_or-set-ne (set now i F) j i G none (λ same. not_both n clear_n n clear_n (same_row start stride n (n + far) some (sym same)))
+          ∙ get_or-set_same now i F none (there n most)
+          ∙ λ t. f (x_is t) (y_is t)
+        high_new : High_done n
+        high_new =
+          get_or-set_same (set now i F) j G none
+            (subst (λ size. j < size) (sym (length-set now i F)) (there (n + far) (splits.closed n most clear_n)))
+          ∙ λ t. g (x_is t) (y_is t)
+
+-- What row `r` becomes, as a function of the rows before.
+abbrev pub exchange_at : {A : Type 0} → (f g : A → A → A) → (far : ℕ) → (rows : ℕ → A) → (r : ℕ) → A
+exchange_at f g far rows r = cond (eqb (bit_and r far) 0) (f (rows r) (rows (r + far))) (g (rows (r - far)) (rows r))
+
+pub at_low : {A : Type 0} (f g : A → A → A) (far : ℕ) (rows : ℕ → A) (r : ℕ)
+    → bit_and r far ≡ 0 → exchange_at f g far rows r ≡ f (rows r) (rows (r + far))
+at_low f g far rows r clear = ap (λ n. cond (eqb n 0) (f (rows r) (rows (r + far))) (g (rows (r - far)) (rows r))) clear
+
+pub at_high : {A : Type 0} (f g : A → A → A) (far : ℕ) (rows : ℕ → A) (r : ℕ)
+    → bit_and r far ≢ 0 → exchange_at f g far rows r ≡ g (rows (r - far)) (rows r)
+at_high f g far rows r set_ = go (eqb (bit_and r far) 0) refl
+  where
+    go : (b : Bool) → eqb (bit_and r far) 0 ≡ b
+        → cond (eqb (bit_and r far) 0) (f (rows r) (rows (r + far))) (g (rows (r - far)) (rows r))
+          ≡ g (rows (r - far)) (rows r)
+    go true is = absurd (set_ (grind only is))
+    go false is = ap (λ b. cond b (f (rows r) (rows (r + far))) (g (rows (r - far)) (rows r))) is
+
+pub record Exchanged {A : Type 0} (none : A) (f g : A → A → A) (size start stride far : ℕ) (before now : List A)
+    : Type 0 where
+  pub sizes : length now ≡ length before
+  pub rows : (r : ℕ) → r < size
+      → get_or now (start + r * stride) none
+        ≡ exchange_at f g far (λ r. get_or before (start + r * stride) none) r
+  pub frame : (p : ℕ) → Outside size start stride p → get_or now p none ≡ get_or before p none
+
+pub exchanged_all : {A : Type 0} (none : A) (f g : A → A → A) (size start stride far : ℕ) (before : List A)
+    → Splits size far → 0 < stride → start + (size - 1) * stride < length before
+    → Exchanged none f g size start stride far before (steps (exchange_rows none f g start stride far) size before)
+exchanged_all {A} none f g size start stride far before splits some fits = record {
+  sizes = all.sizes;
+  rows = λ r below. one r below (splits.which r);
+  frame = all.frame;
+}
+  where
+    now : List A
+    now = steps (exchange_rows none f g start stride far) size before
+    all : After none f g size start stride far size before now
+    all = after none f g size start stride far size before splits some fits omega
+    old : ℕ → A
+    old r = get_or before (start + r * stride) none
+    one : (r : ℕ) → r < size → (bit_and r far ≡ 0) ⊎ ((k : ℕ) × (r ≡ k + far) × (bit_and k far ≡ 0))
+        → get_or now (start + r * stride) none ≡ exchange_at f g far old r
+    one r below (inl clear) = all.done_low r below clear below ∙ sym (at_low f g far old r clear)
+    one r below (inr (k, is, clear)) =
+      ap (λ r. get_or now (start + r * stride) none) is
+      ∙ all.done_high k (omega only (is, below)) clear (omega only (is, below))
+      ∙ sym (λ t. g (old (back t)) (old (is t)))
+      ∙ sym (at_high f g far old r (λ low. splits.apart k clear (ap (λ r. bit_and r far) (sym is) ∙ low)))
+      where
+        back : r - far ≡ k
+        back = omega only is
+
+-- What holds of every row before holds of every row after, if `f` and `g` keep it.
+abbrev pub Every : {A : Type 0} → (none : A) → (P : A → Type 0) → List A → Type 0
+Every none P rows = (i : ℕ) → i < length rows → P (get_or rows i none)
+
+pub every_set : {A : Type 0} (none : A) (P : A → Type 0) (rows : List A) (i : ℕ) (x : A)
+    → Every none P rows → P x → Every none P (set rows i x)
+every_set none P rows i x all one m below = go (ℕ_discrete i m)
+  where
+    inside : m < length rows
+    inside = subst (λ size. m < size) (length-set rows i x) below
+    go : Dec (i ≡ m) → P (get_or (set rows i x) m none)
+    go (yes same) = subst (λ m. P (get_or (set rows i x) m none)) same
+      (subst P (sym (get_or-set_same rows i x none (subst (λ m. m < length rows) (sym same) inside))) one)
+    go (no apart) = subst P (sym (get_or-set-ne rows i m x none apart)) (all m inside)
+
+pub every_exchanged : {A : Type 0} (none : A) (P : A → Type 0) (f g : A → A → A) (size start stride far n : ℕ)
+    (before : List A)
+    → Splits size far → start + (size - 1) * stride < length before → n ≤ size
+    → ((x y : A) → P x → P y → P (f x y)) → ((x y : A) → P x → P y → P (g x y))
+    → Every none P before
+    → Every none P (steps (exchange_rows none f g start stride far) n before)
+      × (length (steps (exchange_rows none f g start stride far) n before) ≡ length before)
+every_exchanged none P f g size start stride far zero before splits fits most keeps_f keeps_g all = (all, refl)
+every_exchanged {A} none P f g size start stride far (suc n) before splits fits most keeps_f keeps_g all =
+  go (ℕ_discrete (bit_and n far) 0)
+    (every_exchanged none P f g size start stride far n before splits fits (omega only most) keeps_f keeps_g all)
+  where
+    now : List A
+    now = steps (exchange_rows none f g start stride far) n before
+    Goal : List A → Type 0
+    Goal rows = Every none P rows × (length rows ≡ length before)
+    inside : (r : ℕ) → r < size → length now ≡ length before → start + r * stride < length now
+    inside r below sizes = let most : r * stride ≤ (size - 1) * stride = mul-le-mul_right stride (omega only below) in
+      omega only (most, fits, sizes)
+    go : Dec (bit_and n far ≡ 0) → Goal now → Goal (exchange_rows none f g start stride far n now)
+    go (no high) was = subst Goal (sym (skipped (bit_and n far) _ now high)) was
+    go (yes low) (every, sizes) = subst Goal (sym (taken (bit_and n far) _ now low))
+      (every_set none P _ _ _ (every_set none P _ _ _ every (keeps_f _ _ x y)) (keeps_g _ _ x y),
+        length-set _ _ _ ∙ length-set _ _ _ ∙ sizes)
+      where
+        x : P (get_or now (start + n * stride) none)
+        x = every _ (inside n most sizes)
+        y : P (get_or now (start + (n + far) * stride) none)
+        y = every _ (inside (n + far) (splits.closed n most low) sizes)

@@ -1,0 +1,39 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/mem/simd_util.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+pub fn tile64_helper(val: u64, shift: u32) -> u64 {
+    if shift >= 64 { val } else { tile64_helper(val | (val << shift), shift << 1) }
+}
+
+pub fn interleave_mask(step: u32) -> u64 {
+    tile64_helper((1u64 << step) - 1, step << 1)
+}
+
+pub fn spread_bytes_32_to_64(v: u32) -> u64 {
+    let r = (((v as u64) << 16) | v as u64) & 0xFFFF0000FFFF;
+    ((r << 8) | r) & 0xFF00FF00FF00FF
+}
+
+fn inplace_transpose_64x64_pass(data: &mut [u64], stride: usize, mask: u64, shift: usize) {
+    for k in 0..64 {
+        if k & shift != 0 {
+            continue;
+        }
+        let x = data[stride * k];
+        let y = data[stride * (k + shift)];
+        let a = x & mask;
+        let b = x & !mask;
+        let c = y & mask;
+        let d = y & !mask;
+        data[stride * k] = a | (c << shift);
+        data[stride * (k + shift)] = (b >> shift) | d;
+    }
+}
+
+pub fn inplace_transpose_64x64(data: &mut [u64], stride: usize) {
+    inplace_transpose_64x64_pass(data, stride, 0x5555555555555555, 1);
+    inplace_transpose_64x64_pass(data, stride, 0x3333333333333333, 2);
+    inplace_transpose_64x64_pass(data, stride, 0x0F0F0F0F0F0F0F0F, 4);
+    inplace_transpose_64x64_pass(data, stride, 0x00FF00FF00FF00FF, 8);
+    inplace_transpose_64x64_pass(data, stride, 0x0000FFFF0000FFFF, 16);
+    inplace_transpose_64x64_pass(data, stride, 0x00000000FFFFFFFF, 32);
+}

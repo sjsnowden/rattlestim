@@ -1,0 +1,152 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/gen/circuit_gen_params.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `circuit_gen_params.{h,cc}`. `Err` where Stim throws. The gate data is passed in, where Stim has a global.
+
+use std::collections::BTreeMap;
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gates::GateDataMap;
+
+#[derive(Clone, Debug)]
+pub struct CircuitGenParameters {
+    pub rounds: u64,
+    pub distance: u32,
+    pub task: String,
+    pub after_clifford_depolarization: f64,
+    pub before_round_data_depolarization: f64,
+    pub before_measure_flip_probability: f64,
+    pub after_reset_flip_probability: f64,
+}
+
+fn append_anti_basis_error(
+    data: &GateDataMap,
+    circuit: &mut Circuit,
+    targets: &[u32],
+    p: f64,
+    basis: char,
+) -> Result<(), String> {
+    if p > 0.0 {
+        let name = if basis == 'X' { "Z_ERROR" } else { "X_ERROR" };
+        circuit.safe_append_u(data, name, targets, &[p])?;
+    }
+    Ok(())
+}
+
+fn check_probability(p: f64, name: &str) -> Result<(), String> {
+    if p < 0.0 || p > 1.0 {
+        return Err(format!("not 0 <= {name} <= 1"));
+    }
+    Ok(())
+}
+
+impl CircuitGenParameters {
+    pub fn new(rounds: u64, distance: u32, task: &str) -> CircuitGenParameters {
+        CircuitGenParameters {
+            rounds,
+            distance,
+            task: task.to_string(),
+            after_clifford_depolarization: 0.0,
+            before_round_data_depolarization: 0.0,
+            before_measure_flip_probability: 0.0,
+            after_reset_flip_probability: 0.0,
+        }
+    }
+
+    pub fn validate_params(&self) -> Result<(), String> {
+        check_probability(self.before_measure_flip_probability, "before_measure_flip_probability")?;
+        check_probability(self.before_round_data_depolarization, "before_round_data_depolarization")?;
+        check_probability(self.after_clifford_depolarization, "after_clifford_depolarization")?;
+        check_probability(self.after_reset_flip_probability, "after_reset_flip_probability")
+    }
+
+    pub fn append_begin_round_tick(&self, data: &GateDataMap, circuit: &mut Circuit, data_qubits: &[u32]) -> Result<(), String> {
+        circuit.safe_append_u(data, "TICK", &[], &[])?;
+        if self.before_round_data_depolarization > 0.0 {
+            circuit.safe_append_u(data, "DEPOLARIZE1", data_qubits, &[self.before_round_data_depolarization])?;
+        }
+        Ok(())
+    }
+
+    pub fn append_unitary_1(&self, data: &GateDataMap, circuit: &mut Circuit, name: &str, targets: &[u32]) -> Result<(), String> {
+        circuit.safe_append_u(data, name, targets, &[])?;
+        if self.after_clifford_depolarization > 0.0 {
+            circuit.safe_append_u(data, "DEPOLARIZE1", targets, &[self.after_clifford_depolarization])?;
+        }
+        Ok(())
+    }
+
+    pub fn append_unitary_2(&self, data: &GateDataMap, circuit: &mut Circuit, name: &str, targets: &[u32]) -> Result<(), String> {
+        circuit.safe_append_u(data, name, targets, &[])?;
+        if self.after_clifford_depolarization > 0.0 {
+            circuit.safe_append_u(data, "DEPOLARIZE2", targets, &[self.after_clifford_depolarization])?;
+        }
+        Ok(())
+    }
+
+    pub fn append_reset(&self, data: &GateDataMap, circuit: &mut Circuit, targets: &[u32], basis: char) -> Result<(), String> {
+        let gate = format!("R{basis}");
+        circuit.safe_append_u(data, &gate, targets, &[])?;
+        append_anti_basis_error(data, circuit, targets, self.after_reset_flip_probability, basis)
+    }
+
+    pub fn append_measure(&self, data: &GateDataMap, circuit: &mut Circuit, targets: &[u32], basis: char) -> Result<(), String> {
+        let gate = format!("M{basis}");
+        append_anti_basis_error(data, circuit, targets, self.before_measure_flip_probability, basis)?;
+        circuit.safe_append_u(data, &gate, targets, &[])
+    }
+
+    pub fn append_measure_reset(
+        &self,
+        data: &GateDataMap,
+        circuit: &mut Circuit,
+        targets: &[u32],
+        basis: char,
+    ) -> Result<(), String> {
+        let gate = format!("MR{basis}");
+        append_anti_basis_error(data, circuit, targets, self.before_measure_flip_probability, basis)?;
+        circuit.safe_append_u(data, &gate, targets, &[])?;
+        append_anti_basis_error(data, circuit, targets, self.after_reset_flip_probability, basis)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GeneratedCircuit {
+    pub circuit: Circuit,
+    /// From `(x, y)` to the kind of qubit and its index.
+    pub layout: BTreeMap<(u32, u32), (char, u32)>,
+    pub hint_str: String,
+}
+
+impl GeneratedCircuit {
+    pub fn layout_str(&self) -> String {
+        let mut lines: Vec<Vec<String>> = Vec::new();
+        for (&(x, y), &(kind, q)) in self.layout.iter() {
+            while lines.len() <= y as usize {
+                lines.push(Vec::new());
+            }
+            while lines[y as usize].len() <= x as usize {
+                lines[y as usize].push(String::new());
+            }
+            lines[y as usize][x as usize] = format!("{kind}{q}");
+        }
+        let mut max_len = 0;
+        for line in lines.iter() {
+            for entry in line.iter() {
+                max_len = max_len.max(entry.len());
+            }
+        }
+        let mut out = String::new();
+        for line in lines.iter().rev() {
+            out.push('#');
+            for entry in line.iter() {
+                out.push(' ');
+                out.push_str(entry);
+                for _k in entry.len()..max_len {
+                    out.push(' ');
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+}

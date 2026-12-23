@@ -1,0 +1,181 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/pauli_string_ref.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `pauli_string_ref.test.cc`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::GATE_TARGETS_PAIRS;
+use crate::gates::gates::{Gate, GateDataMap};
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::{gate_tableau, Tableau};
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+
+fn ps<const L: usize>(text: &str) -> PauliString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    PauliString::from_str(text).unwrap()
+}
+
+// suite pauli_string
+fn t_intersects<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let meets = |a: &str, b: &str| {
+        let pa = ps::<L>(a);
+        let pb = ps::<L>(b);
+        pa.view().intersects(pb.view())
+    };
+    let letters = ["_", "X", "Y", "Z"];
+    for a in 0..4 {
+        for b in 0..4 {
+            assert_eq!(meets(letters[a], letters[b]), a != 0 && b != 0);
+        }
+    }
+    assert!(meets("_Z", "ZZ"));
+    assert!(meets("Z_", "ZZ"));
+    assert!(meets("ZZ", "ZZ"));
+    assert!(!meets("ZZ", "__"));
+    assert!(!meets("__", "XZ"));
+    assert!(!meets("________________________________________________", "________________________________________________"));
+    assert!(meets("_______________________________________X________", "_______________________________________X________"));
+}
+
+fn t_weight<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for (text, want) in [("+", 0), ("+I", 0), ("+X", 1), ("+Y", 1), ("+Z", 1), ("+IX", 1), ("+XZ", 2), ("+YY", 2), ("+XI", 1)] {
+        assert_eq!(ps::<L>(text).view().weight(), want);
+    }
+    let mut p = PauliString::<L>::new(1000);
+    assert_eq!(p.view().weight(), 0);
+    for k in 0..1000 {
+        p.xs.set(k, k % 3 == 1);
+        p.zs.set(k, k % 5 == 1);
+    }
+    assert_eq!(p.view().weight(), 333 + 199 - 66);
+    p.sign = true;
+    assert_eq!(p.view().weight(), 333 + 199 - 66);
+}
+
+fn t_has_no_pauli_terms<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    for (text, want) in [("+", true), ("+I", true), ("+X", false), ("+Y", false), ("+Z", false), ("+II", true), ("+IX", false), ("+XZ", false), ("+YY", false), ("+XI", false)] {
+        assert_eq!(ps::<L>(text).view().has_no_pauli_terms(), want);
+    }
+    let mut p = PauliString::<L>::new(1000);
+    assert!(p.view().has_no_pauli_terms());
+    p.xs.set(700, true);
+    assert!(!p.view().has_no_pauli_terms());
+    p.zs.set(700, true);
+    assert!(!p.view().has_no_pauli_terms());
+    p.xs.set(700, false);
+    assert!(!p.view().has_no_pauli_terms());
+}
+
+fn t_for_each_active_pauli<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut v = PauliString::<L>::new(500);
+    v.zs.set(0, true);
+    v.xs.set(20, true);
+    v.xs.set(50, true);
+    v.zs.set(50, true);
+    v.xs.set(63, true);
+    v.zs.set(63, true);
+    v.zs.set(100, true);
+    v.xs.set(200, true);
+    v.xs.set(301, true);
+    v.zs.set(301, true);
+    let mut indices: Vec<usize> = Vec::new();
+    v.view().for_each_active_pauli(&mut |index: usize| indices.push(index));
+    assert_eq!(indices, vec![0, 20, 50, 63, 100, 200, 301]);
+}
+
+// Stim holds the tableau in a tableau simulator, and uses nothing else of it.
+fn check_do_instruction_agrees<const L: usize>(data: &GateDataMap, gate: &Gate, inv_state: &mut Tableau<L>)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let targets = [GateTarget::qubit(3, false), GateTarget::qubit(5, false), GateTarget::qubit(8, false), GateTarget::qubit(5, false)];
+    let inst = CircuitInstruction::new(gate.id, &[], &targets, "");
+
+    let mut before: Vec<PauliString<L>> = Vec::new();
+    for k in 0..16 {
+        inv_state.zs.signs.set(k, false);
+        before.push(inv_state.zs.row(k).to_owned_string());
+    }
+    let tableau: Tableau<L> = gate_tableau(gate).unwrap();
+    if gate.flags & GATE_TARGETS_PAIRS != 0 {
+        inv_state.inplace_scatter_append(&tableau, &[3, 5]);
+        inv_state.inplace_scatter_append(&tableau, &[8, 5]);
+    } else {
+        inv_state.inplace_scatter_append(&tableau, &[3]);
+        inv_state.inplace_scatter_append(&tableau, &[5]);
+        inv_state.inplace_scatter_append(&tableau, &[8]);
+        inv_state.inplace_scatter_append(&tableau, &[5]);
+    }
+
+    for k in 0..before.len() {
+        let mut v = before[k].clone();
+        v.ref_mut().do_instruction(data, &inst).unwrap();
+        assert!(v.equals(&inv_state.zs.row(k).to_owned_string()), "do_{}", gate.name);
+        v.ref_mut().undo_instruction(data, &inst).unwrap();
+        assert!(v.equals(&before[k]), "undo_{}", gate.name);
+    }
+}
+
+fn t_do_instruction_agrees_with_tableau_sim<const L: usize>()
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let data = GateDataMap::new();
+    let mut rng = independent_test_rng();
+    let mut inv_state = Tableau::<L>::random(16, &mut rng);
+
+    for gate in data.items.iter() {
+        if gate.has_known_unitary_matrix() {
+            check_do_instruction_agrees(&data, gate, &mut inv_state);
+        }
+    }
+}
+
+pub fn run(t: &mut Runner) {
+    t.start_at_width("pauli_string.intersects", 64);
+    t_intersects::<1>();
+    t.start_at_width("pauli_string.intersects", 128);
+    t_intersects::<2>();
+    t.start_at_width("pauli_string.intersects", 256);
+    t_intersects::<4>();
+    t.start_at_width("pauli_string.weight", 64);
+    t_weight::<1>();
+    t.start_at_width("pauli_string.weight", 128);
+    t_weight::<2>();
+    t.start_at_width("pauli_string.weight", 256);
+    t_weight::<4>();
+    t.start_at_width("pauli_string.has_no_pauli_terms", 64);
+    t_has_no_pauli_terms::<1>();
+    t.start_at_width("pauli_string.has_no_pauli_terms", 128);
+    t_has_no_pauli_terms::<2>();
+    t.start_at_width("pauli_string.has_no_pauli_terms", 256);
+    t_has_no_pauli_terms::<4>();
+    t.start_at_width("pauli_string.for_each_active_pauli", 64);
+    t_for_each_active_pauli::<1>();
+    t.start_at_width("pauli_string.for_each_active_pauli", 128);
+    t_for_each_active_pauli::<2>();
+    t.start_at_width("pauli_string.for_each_active_pauli", 256);
+    t_for_each_active_pauli::<4>();
+    t.start_at_width("pauli_string.do_instruction_agrees_with_tableau_sim", 64);
+    t_do_instruction_agrees_with_tableau_sim::<1>();
+    t.start_at_width("pauli_string.do_instruction_agrees_with_tableau_sim", 128);
+    t_do_instruction_agrees_with_tableau_sim::<2>();
+    t.start_at_width("pauli_string.do_instruction_agrees_with_tableau_sim", 256);
+    t_do_instruction_agrees_with_tableau_sim::<4>();
+}

@@ -1,0 +1,126 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_analyze_errors.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `command_analyze_errors.test.cc`.
+
+use crate::main_namespaced_test::run_captured_on;
+use crate::util_bot::test_util::Runner;
+
+fn detector_hypergraph_deprecated() {
+    assert_eq!(
+        run_captured_on("hyper", &["--detector_hypergraph"], r#"
+            "#).trim(),
+        "[stderr=[DEPRECATION] Use `stim analyze_errors` instead of `--detector_hypergraph`\n]".trim()
+    );
+}
+
+fn analyze_errors() {
+    assert_eq!(run_captured_on("analyze_empty", &["--analyze_errors"], ""), "\n");
+
+    assert_eq!(
+        run_captured_on("analyze", &["--analyze_errors"], r#"
+X_ERROR(0.25) 0
+M 0
+DETECTOR rec[-1]
+            "#).trim(),
+        "error(0.25) D0".trim()
+    );
+
+    assert_eq!(
+        run_captured_on("analyze_word", &["analyze_errors"], r#"
+X_ERROR(0.25) 0
+M 0
+DETECTOR rec[-1]
+            "#).trim(),
+        "error(0.25) D0".trim()
+    );
+}
+
+fn analyze_errors_fold_loops() {
+    assert_eq!(
+        run_captured_on("fold", &["--analyze_errors", "--fold_loops"], r#"
+REPEAT 1000 {
+    R 0
+    X_ERROR(0.25) 0
+    M 0
+    DETECTOR rec[-1]
+}
+            "#).trim(),
+        r#"
+repeat 1000 {
+    error(0.25) D0
+    shift_detectors 1
+}
+            "#.trim()
+    );
+}
+
+fn analyze_errors_allow_gauge_detectors() {
+    assert_eq!(
+        run_captured_on("gauge", &["--analyze_errors", "--allow_gauge_detectors"], r#"
+R 0
+H 0
+CNOT 0 1
+M 0 1
+DETECTOR rec[-1]
+DETECTOR rec[-2]
+            "#).trim(),
+        "error(0.5) D0 D1".trim()
+    );
+
+    assert_eq!(
+        run_captured_on("gauge_refused", &["--analyze_errors"], r#"
+R 0
+H 0
+CNOT 0 1
+M 0 1
+DETECTOR rec[-1]
+DETECTOR rec[-2]
+            "#).trim(),
+        "\n[stderr=\x1b[31mThe circuit contains non-deterministic detectors.\n\nTo make an SVG picture of the problem, you can use the python API like this:\n    your_circuit.diagram('detslice-with-ops-svg', tick=range(0, 5), filter_coords=['D0', 'D1', ])\nor the command line API like this:\n    stim diagram --in your_circuit_file.stim --type detslice-with-ops-svg --tick 0:5 --filter_coords D0:D1 > output_image.svg\n\nThis was discovered while analyzing a Z-basis reset (R) on:\n    qubit 0\n\nThe collapse anti-commuted with these detectors/observables:\n    D0\n    D1\n\nThe backward-propagating error sensitivity for D0 was:\n    X0\n    Z1\n\nThe backward-propagating error sensitivity for D1 was:\n    X0\n\nCircuit stack trace:\n    at instruction #1 [which is R 0]\n\x1b[0m]\n".trim()
+    );
+}
+
+fn analyze_errors_all_approximate_disjoint_errors() {
+    assert_eq!(
+        run_captured_on("disjoint", &["--analyze_errors", "--approximate_disjoint_errors"], r#"
+R 0
+PAULI_CHANNEL_1(0.125, 0.25, 0.375) 0
+M 0
+DETECTOR rec[-1]
+            "#).trim(),
+        "error(0.375) D0".trim()
+    );
+
+    assert_eq!(
+        run_captured_on("disjoint_off", &["--analyze_errors"], r#"
+R 0
+PAULI_CHANNEL_1(0.125, 0.25, 0.375) 0
+M 0
+DETECTOR rec[-1]
+            "#).trim(),
+        "\n[stderr=\x1b[31mEncountered the operation PAULI_CHANNEL_1 during error analysis, but this operation requires the `approximate_disjoint_errors` option to be enabled.\nIf you're calling from python, using stim.Circuit.detector_error_model, you need to add the argument approximate_disjoint_errors=True.\n\nIf you're calling from the command line, you need to specify --approximate_disjoint_errors.\n\nCircuit stack trace:\n    at instruction #2 [which is PAULI_CHANNEL_1(0.125, 0.25, 0.375) 0]\n\x1b[0m]\n".trim()
+    );
+
+    assert_eq!(
+        run_captured_on("disjoint_over", &["--analyze_errors", "--approximate_disjoint_errors", "0.3"], r#"
+R 0
+PAULI_CHANNEL_1(0.0, 0.25, 0.375) 0
+M 0
+DETECTOR rec[-1]
+            "#).trim(),
+        "\n[stderr=\x1b[31mPAULI_CHANNEL_1 has a probability argument (0.375) larger than the `approximate_disjoint_errors` threshold (0.3).\n\nCircuit stack trace:\n    at instruction #2 [which is PAULI_CHANNEL_1(0, 0.25, 0.375) 0]\n\x1b[0m]\n".trim()
+    );
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("command_analyze_errors.detector_hypergraph_deprecated");
+    detector_hypergraph_deprecated();
+    t.start("command_analyze_errors.analyze_errors");
+    analyze_errors();
+    t.start("command_analyze_errors.analyze_errors_fold_loops");
+    analyze_errors_fold_loops();
+    t.start("command_analyze_errors.analyze_errors_allow_gauge_detectors");
+    analyze_errors_allow_gauge_detectors();
+    t.start("command_analyze_errors.analyze_errors_all_approximate_disjoint_errors");
+    analyze_errors_all_approximate_disjoint_errors();
+}

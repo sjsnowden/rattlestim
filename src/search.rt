@@ -1,0 +1,101 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! `rattlestim search`, a command of ours that Stim has not. Through it `check_search.sh` reaches the library.
+//!
+//! Each line of standard input is a case: an operation and its arguments, separated by tabs, with a newline
+//! written as `;`. Each case gets one line of output, `error` where Stim would raise. The operations are listed in
+//! `check/search_rows.py`.
+
+use std::io::{Read, Write};
+
+use stim::circuit::circuit::Circuit;
+use stim::dem::detector_error_model::DetectorErrorModel;
+use stim::search::graphlike::algo::shortest_graphlike_undetectable_logical_error;
+use stim::search::hyper::algo::find_undetectable_logical_error;
+use stim::search::sat::wcnf::{likeliest_error_sat_problem, shortest_error_sat_problem};
+use stim::gates::gates::GateDataMap;
+use stim::util_top::circuit_to_dem::{circuit_to_dem, DemOptions};
+
+fn number(text: &str) -> Result<usize, String> {
+    text.parse().map_err(|_| "not a number".to_string())
+}
+
+/// The model Stim's circuit-level searches are run on: loops folded, gauge detectors refused, every disjoint
+/// probability taken as independent.
+fn circuit_model(data: &GateDataMap, text: &str, decompose_errors: bool) -> Result<DetectorErrorModel, String> {
+    let mut options = DemOptions::default_options();
+    options.decompose_errors = decompose_errors;
+    options.flatten_loops = false;
+    options.approximate_disjoint_errors_threshold = 1.0;
+    circuit_to_dem(data, &Circuit::from_text(data, text)?, options)
+}
+
+fn hyper(model: &DetectorErrorModel, args: &[String]) -> Result<String, String> {
+    Ok(find_undetectable_logical_error(model, number(&args[0])?, number(&args[1])?, args[2] == "1")?.text())
+}
+
+fn answer(data: &GateDataMap, op: &str, args: &[String]) -> Result<String, String> {
+    match op {
+        "dem" => {
+            let flag = |k: usize| args[0].as_bytes().get(k) == Some(&b'1');
+            let mut options = DemOptions::default_options();
+            options.decompose_errors = flag(0);
+            options.flatten_loops = !flag(1);
+            options.ignore_decomposition_failures = flag(2);
+            options.block_decomposition_from_introducing_remnant_edges = flag(3);
+            options.allow_gauge_detectors = flag(4);
+            options.approximate_disjoint_errors_threshold =
+                args[1].parse().map_err(|_| "not a number".to_string())?;
+            let circuit = Circuit::from_text(data, &args[2])?;
+            Ok(circuit_to_dem(data, &circuit, options)?.text())
+        }
+        "shortg" => {
+            let model = DetectorErrorModel::from_text(&args[1])?;
+            Ok(shortest_graphlike_undetectable_logical_error(&model, args[0] == "1")?.text())
+        }
+        "cshortg" => {
+            let ignore = args[0] == "1";
+            let model = circuit_model(data, &args[1], !ignore)?;
+            Ok(shortest_graphlike_undetectable_logical_error(&model, ignore)?.text())
+        }
+        "shorth" => hyper(&DetectorErrorModel::from_text(&args[3])?, args),
+        "chyper" => hyper(&circuit_model(data, &args[3], false)?, args),
+        "sats" => shortest_error_sat_problem(&DetectorErrorModel::from_text(&args[0])?, "WDIMACS"),
+        "csats" => shortest_error_sat_problem(&circuit_model(data, &args[0], false)?, "WDIMACS"),
+        "satl" | "csatl" => {
+            let quantization: i32 = args[0].parse().map_err(|_| "not a number".to_string())?;
+            let model = if op == "satl" {
+                DetectorErrorModel::from_text(&args[1])?
+            } else {
+                circuit_model(data, &args[1], false)?
+            };
+            likeliest_error_sat_problem(&model, quantization, "WDIMACS")
+        }
+        _ => {
+            eprintln!("unknown case: {op}");
+            std::process::exit(2);
+        }
+    }
+}
+
+pub fn run() {
+    let mut text = String::new();
+    if std::io::stdin().read_to_string(&mut text).is_err() {
+        eprintln!("can't read standard input");
+        std::process::exit(1);
+    }
+    let data = GateDataMap::new();
+    let mut stdout = std::io::stdout();
+    for line in text.lines() {
+        let fields: Vec<String> = line.split('\t').map(|f| f.replace(";", "\n")).collect();
+        let mut said = match answer(&data, &fields[0], &fields[1..]) {
+            Ok(said) => said.replace("\n", ";"),
+            Err(_) => String::from("error"),
+        };
+        said.push('\n');
+        // Each answer is written as it comes, so that a panic shows which case it was.
+        if stdout.write_all(said.as_bytes()).is_err() || stdout.flush().is_err() {
+            eprintln!("can't write the answers");
+            std::process::exit(1);
+        }
+    }
+}

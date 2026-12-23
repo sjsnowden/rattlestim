@@ -1,0 +1,84 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/circuit/circuit.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `Circuit::inverse` (`circuit.cc`).
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::gates::gate_type::*;
+use crate::gates::gates::GateDataMap;
+
+/// The circuit that undoes this one. With `allow_weak_inverse`, noise, resets and measurements are inverted as far
+/// as they can be and detectors and observables are dropped; without it they are refused.
+pub fn circuit_inverse(data: &GateDataMap, circuit: &Circuit, allow_weak_inverse: bool) -> Result<Circuit, String> {
+    let mut result = Circuit::new();
+    let mut skip_reversing = 0;
+    for k in 0..circuit.operations.len() {
+        let op = circuit.operations[k].view();
+        if op.gate_type == GateType::REPEAT {
+            let block = op.repeat_block_body(circuit);
+            let inverted = circuit_inverse(data, block, allow_weak_inverse)?;
+            result.append_repeat_block(op.repeat_block_rep_count(), inverted, op.tag)?;
+            continue;
+        }
+
+        let gate = data.get(op.gate_type);
+        let flags = gate.flags;
+        let mut negated = Vec::new();
+        let mut args = op.args;
+        if flags & GATE_IS_UNITARY != 0 {
+            // Unitary gates always have an inverse.
+        } else if op.gate_type == GateType::TICK {
+            // Ticks are self-inverse.
+        } else if flags & GATE_IS_NOISY != 0 {
+            // Noise isn't invertible, but it is weakly invertible.
+            if !allow_weak_inverse || op.gate_type == GateType::ELSE_CORRELATED_ERROR {
+                return Err(format!(
+                    "The circuit has no well-defined inverse because it contains noise.\nFor example it contains a \
+                     '{}' instruction.",
+                    op.str(data)
+                ));
+            }
+        } else if flags & (GATE_IS_RESET | GATE_PRODUCES_RESULTS) != 0 {
+            // Dissipative operations aren't invertible, but they are weakly invertible.
+            if !allow_weak_inverse {
+                return Err(format!(
+                    "The circuit has no well-defined inverse because it contains resets or measurements.\nFor example \
+                     it contains a '{}' instruction.",
+                    op.str(data)
+                ));
+            }
+        } else if op.gate_type == GateType::QUBIT_COORDS {
+            // Qubit coordinate headers are kept at the beginning.
+            if k > skip_reversing {
+                return Err("Inverting QUBIT_COORDS is not implemented except at the start of the circuit.".to_string());
+            }
+            skip_reversing += 1;
+        } else if op.gate_type == GateType::SHIFT_COORDS {
+            // Coordinate shifts reverse.
+            for &a in op.args.iter() {
+                negated.push(-a);
+            }
+            args = &negated;
+        } else if (op.gate_type == GateType::DETECTOR || op.gate_type == GateType::OBSERVABLE_INCLUDE)
+            && allow_weak_inverse
+        {
+            continue;
+        } else {
+            return Err(format!("Inverse not implemented: {}", op.str(data)));
+        }
+
+        // Add the inverse operation to the inverse circuit.
+        result.safe_append_reversed_targets(
+            data,
+            CircuitInstruction::new(gate.best_candidate_inverse_id, args, op.targets, op.tag),
+            flags & GATE_TARGETS_PAIRS != 0,
+        )?;
+    }
+
+    // Put the qubit coordinates in the original order.
+    if skip_reversing < result.operations.len() {
+        result.operations[skip_reversing..].reverse();
+    }
+
+    Ok(result)
+}

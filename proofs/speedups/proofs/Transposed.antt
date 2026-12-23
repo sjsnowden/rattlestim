@@ -1,0 +1,113 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+from RattleGenerated.Prelude use ThisTarget
+mod Transposed ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Some, [], inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+use Rattle.speedups.crate.needs as needs
+from Rattle.speedups.crate.proofs.Blocks use Wide
+from Rattle.speedups.crate.proofs.Copying use Copied, column_copied, copied_one, from_place, nothing_copied, row_copied
+from Rattle.speedups.crate.proofs.Facts use got
+from Rattle.speedups.crate.proofs.Turning use all_there, row_whole, table_done, turned_table
+from Rattle.speedups.specs use Width, Word, cell, exchanged_rows
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-set, set
+from native.Nat use mod-eq_of_lt, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub each_wide : {L : ℕ} (words : List Word) {R : Word → Type 0}
+    → ((i : ℕ) (word : Word) → get_elem? words i ≡ Some word → (length word ≡ L) × R word) → Wide L words
+each_wide words each i below = (each i _ (get_elem?-eq-get_or words [] below)).0
+
+in_table : (L majors n h c r size : ℕ) → h < majors → c < n → r < 64 * L → majors * (64 * L) * n ≤ size
+    → (h * 64 * L + r) * n + c < size
+in_table L majors n h c r size in_h in_c in_r whole =
+  let outer : (h + 1) * (64 * L) ≤ majors * (64 * L) = mul-le-mul_right (64 * L) (omega only in_h) in
+  let inner : (h * (64 * L) + r + 1) * n ≤ majors * (64 * L) * n = mul-le-mul_right n (omega only (outer, in_r)) in
+  omega only (inner, in_c, whole)
+
+pub memory-impl-SimdBitTable-L-transpose_into-check_bound-2-allowed {𝓁} :
+    needs.memory-impl-SimdBitTable-L-transpose_into-check_bound-2-allowed-goal {𝓁}
+memory-impl-SimdBitTable-L-transpose_into-check_bound-2-allowed generics known failed (width, _, whole, rows, columns) =
+  omega only (failed, known.get_index_of_bitword-dst.ensures.value,
+    in_table generics.L known.args.out.old.num_simd_words_major known.args.out.old.num_simd_words_minor
+      known.loop-min_high.min_high known.loop-maj_high.maj_high known.loop-maj_low.maj_low
+      (length known.args.out.old.«data».words)
+      (omega only (rows, known.loop-min_high-test.is)) (omega only (columns, known.loop-maj_high-test.is))
+      known.loop-maj_low-test.is whole,
+    known.loop-maj_low.invariant.0, ap length known.deref_mut.ensures.before)
+
+pub memory-impl-SimdBitTable-L-transpose_into-loop-maj_low-preserved {𝓁} :
+    needs.memory-impl-SimdBitTable-L-transpose_into-loop-maj_low-preserved-goal {𝓁}
+memory-impl-SimdBitTable-L-transpose_into-loop-maj_low-preserved generics known =
+  (ap length (sym written) ∙ length-set known.loop-maj_low.out-data-words _ _ ∙ known.loop-maj_low.invariant.0,
+    subst (Copied generics.L known.args.self.now.num_simd_words_major known.args.self.now.num_simd_words_minor
+        known.args.self.now.«data».words known.loop-maj_high.maj_high known.loop-min_high.min_high
+        ((known.loop-maj_low.maj_low + 1) % address_space known.target))
+      written
+      (copied_one generics.L known.args.self.now.num_simd_words_major known.args.self.now.num_simd_words_minor
+        known.loop-maj_high.maj_high known.loop-min_high.min_high known.loop-maj_low.maj_low
+        known.get_index_of_bitword-src.result known.get_index_of_bitword-dst.result _
+        known.args.self.now.«data».words known.loop-maj_low.out-data-words known.element-value.value
+        known.loop-maj_high-test.is known.loop-min_high-test.is known.loop-maj_low-test.is
+        (mod-eq_of_lt (omega only (known.loop-maj_low-test.is, known.mul.passed)))
+        known.get_index_of_bitword-src.ensures.value 
+        (known.get_index_of_bitword-dst.ensures.value
+          ∙ ap (λ n. (known.loop-min_high.min_high * 64 * generics.L + known.loop-maj_low.maj_low) * n
+              + known.loop-maj_high.maj_high) known.assert!if-num_simd_words_minor-num_simd_words_major.is)
+        (omega only (known.check_bound.ensures.value, ap length known.deref.ensures.value))
+        (got known.args.self.now.«data».words _ []
+          (subst (λ l. get_elem? l known.get_index_of_bitword-src.result ≡ Some known.element-value.value)
+            known.deref.ensures.value known.element-value.is))
+        (omega only (known.check_bound-2.ensures.value, ap length known.deref_mut.ensures.before))
+        known.loop-maj_low.invariant.1))
+  where
+    written : set known.loop-maj_low.out-data-words known.get_index_of_bitword-dst.result known.element-value.value
+        ≡ known.borrow-deref_mut.new
+    written = grind only (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value)
+
+pub memory-impl-SimdBitTable-L-transpose_into-returns-clause-reached {𝓁} :
+    needs.memory-impl-SimdBitTable-L-transpose_into-returns-clause-reached-goal {𝓁}
+memory-impl-SimdBitTable-L-transpose_into-returns-clause-reached generics known width =
+  all_there generics.L known.args.self.now.num_simd_words_major known.args.self.now.num_simd_words_minor width
+    known.args.self.now.«data».words known.loop-maj_high.out-data-words
+    (subst (λ high. Copied generics.L known.args.self.now.num_simd_words_major known.args.self.now.num_simd_words_minor
+        known.args.self.now.«data».words high 0 0 known.loop-maj_high.out-data-words)
+      (omega only (known.loop-maj_high-test.is, known.loop-maj_high.is-between)) known.loop-maj_high.invariant.1)
+
+pub memory-impl-SimdBitTable-L-transpose_into-returns-clause-shape {𝓁} :
+    needs.memory-impl-SimdBitTable-L-transpose_into-returns-clause-shape-goal {𝓁}
+memory-impl-SimdBitTable-L-transpose_into-returns-clause-shape generics known width =
+  let done = known.new_exchange_low_indices.ensures.value in
+  let all = table_done generics.L known.args.out.old.num_simd_words_minor width known.args.out.old.num_simd_words_major
+    known.args.out.old.num_simd_words_major known.loop-maj_high.out-data-words omega
+    (known.new_exchange_low_indices.ensures.reached width)
+    (each_wide _ known.ranges-loop-maj_high.out-data-words-facts.1) in
+  (ap (λ table. table.num_simd_words_major) done
+      ∙ known.assert!if-num_simd_words_major-num_simd_words_minor-then-num_simd_words_minor-num_simd_words_major.is,
+    ap (λ table. table.num_simd_words_minor) done ∙ known.assert!if-num_simd_words_minor-num_simd_words_major.is,
+    ap (λ table. length table.«data».words) done ∙ all.sizes ∙ known.loop-maj_high.invariant.0)
+
+pub memory-impl-SimdBitTable-L-transpose_into-returns {𝓁} :
+    needs.memory-impl-SimdBitTable-L-transpose_into-returns-goal {𝓁}
+memory-impl-SimdBitTable-L-transpose_into-returns generics known width r u in_r in_u =
+  ap (λ table. cell generics.L majors table.«data».words r u) known.new_exchange_low_indices.ensures.value
+  ∙ (λ t. cell generics.L majors
+      (exchanged_rows generics.L (columns t) (rows t) known.loop-maj_high.out-data-words) r u)
+  ∙ turned_table generics.L majors n width known.args.self.now.«data».words known.loop-maj_high.out-data-words
+    (subst (λ high. Copied generics.L majors n known.args.self.now.«data».words high 0 0
+        known.loop-maj_high.out-data-words)
+      (omega only (known.loop-maj_high-test.is, known.loop-maj_high.is-between)) known.loop-maj_high.invariant.1)
+    (subst (λ (both : ℕ × ℕ). both.0 * (64 * generics.L) * both.1 ≤ length known.loop-maj_high.out-data-words)
+      (λ t. (rows t, columns t)) (known.new_exchange_low_indices.ensures.reached width))
+    (each_wide _ known.ranges-loop-maj_high.out-data-words-facts.1) r u in_r in_u
+  where
+    majors : ℕ
+    majors = known.args.self.now.num_simd_words_major
+    n : ℕ
+    n = known.args.self.now.num_simd_words_minor
+    columns : known.args.out.old.num_simd_words_minor ≡ majors
+    columns = known.assert!if-num_simd_words_minor-num_simd_words_major.is
+    rows : known.args.out.old.num_simd_words_major ≡ n
+    rows = known.assert!if-num_simd_words_major-num_simd_words_minor-then-num_simd_words_minor-num_simd_words_major.is

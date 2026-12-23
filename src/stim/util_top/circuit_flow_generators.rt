@@ -1,0 +1,666 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_flow_generators.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `util_top/circuit_flow_generators.{h,inl}`: a basis of the flows of a circuit, and the measurements that
+//! complete a given flow.
+//!
+//! Where it departs from Stim, which is wrong here: an `MR`, `MRX` or `MRY` takes its targets one at a time, from
+//! the last. Stim checks, resets and records all of them at once, so a qubit named twice gives false flows. For
+//! qubits named once the two are the same. An `MPAD` takes its targets from the last too: Stim takes them from the
+//! first while counting results down, so `MPAD 1 0` gets the false flows `1 -> rec[0]` and `1 -> -rec[1]`.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::{CircuitInstruction, CircuitStats};
+use crate::circuit::gate_decomposition::decompose_mpp_operation;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::stabilizers::flow::Flow;
+use crate::stabilizers::pauli_string::PauliString;
+
+/// `items ^= more`, for sorted lists without repeats.
+fn xor_merge(items: &[i32], more: &[i32]) -> Vec<i32> {
+    let mut out = Vec::with_capacity(items.len() + more.len());
+    let mut a = 0;
+    let mut b = 0;
+    while a < items.len() && b < more.len() {
+        if items[a] < more[b] {
+            out.push(items[a]);
+            a += 1;
+        } else if more[b] < items[a] {
+            out.push(more[b]);
+            b += 1;
+        } else {
+            a += 1;
+            b += 1;
+        }
+    }
+    out.extend_from_slice(&items[a..]);
+    out.extend_from_slice(&more[b..]);
+    out
+}
+
+fn has_no_pauli_terms<const L: usize>(p: &PauliString<L>) -> bool
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    p.view().has_no_pauli_terms()
+}
+
+pub struct CircuitFlowGeneratorSolver<'g, const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    data: &'g GateDataMap,
+    pub table: Vec<Flow<L>>,
+    imag_bits: Vec<bool>,
+    num_qubits: usize,
+    num_measurements: u64,
+    num_measurements_in_past: u64,
+    measurements_only_table: Vec<Flow<L>>,
+}
+
+impl<'g, const L: usize> CircuitFlowGeneratorSolver<'g, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    fn new(data: &'g GateDataMap, stats: CircuitStats) -> Result<CircuitFlowGeneratorSolver<'g, L>, String> {
+        if stats.num_measurements > i32::MAX as u64 {
+            return Err(format!("Circuit is too large. Max flow measurement index is {}", i32::MAX));
+        }
+        Ok(CircuitFlowGeneratorSolver {
+            data,
+            table: Vec::new(),
+            imag_bits: Vec::new(),
+            num_qubits: stats.num_qubits as usize,
+            num_measurements: stats.num_measurements,
+            num_measurements_in_past: stats.num_measurements,
+            measurements_only_table: Vec::new(),
+        })
+    }
+
+    fn add_row(&mut self) -> &mut Flow<L> {
+        self.table.push(Flow {
+            input: PauliString::new(self.num_qubits),
+            output: PauliString::new(self.num_qubits),
+            measurements: Vec::new(),
+            observables: Vec::new(),
+        });
+        let n = self.table.len();
+        &mut self.table[n - 1]
+    }
+
+    fn take_measurement(&mut self) -> Result<i32, String> {
+        if self.num_measurements_in_past == 0 {
+            return Err("More measurements than the circuit has.".to_string());
+        }
+        self.num_measurements_in_past -= 1;
+        Ok(self.num_measurements_in_past as i32)
+    }
+
+    fn qubit_of(&self, t: GateTarget, inst: &CircuitInstruction<'_>) -> Result<usize, String> {
+        if !t.is_qubit_target() {
+            return Err(format!("Bad target in {}", inst.str(self.data)));
+        }
+        Ok(t.qubit_value() as usize)
+    }
+
+    fn add_1q_measure_terms(&mut self, inst: &CircuitInstruction<'_>, x: bool, z: bool) -> Result<(), String> {
+        for k in (0..inst.targets.len()).rev() {
+            let m = self.take_measurement()?;
+            let t = inst.targets[k];
+            let q = self.qubit_of(t, inst)?;
+            let row = self.add_row();
+            row.measurements.push(m);
+            row.input.xs.set(q, x);
+            row.input.zs.set(q, z);
+            row.input.sign ^= t.is_inverted_result_target();
+        }
+        Ok(())
+    }
+
+    fn add_2q_measure_terms(&mut self, inst: &CircuitInstruction<'_>, x: bool, z: bool) -> Result<(), String> {
+        let mut k = inst.targets.len();
+        while k > 0 {
+            k -= 2;
+            let m = self.take_measurement()?;
+            let t1 = inst.targets[k];
+            let t2 = inst.targets[k + 1];
+            let q1 = self.qubit_of(t1, inst)?;
+            let q2 = self.qubit_of(t2, inst)?;
+            let row = self.add_row();
+            row.measurements.push(m);
+            row.input.xs.set(q1, x);
+            row.input.zs.set(q1, z);
+            row.input.xs.set(q2, x);
+            row.input.zs.set(q2, z);
+            row.input.sign ^= t1.is_inverted_result_target();
+            row.input.sign ^= t2.is_inverted_result_target();
+        }
+        Ok(())
+    }
+
+    fn remove_single_qubit_reset_terms(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        for &t in inst.targets.iter() {
+            let q = self.qubit_of(t, inst)?;
+            for row in self.table.iter_mut() {
+                row.input.xs.set(q, false);
+                row.input.zs.set(q, false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sacrifices the first anticommuting row to save the others.
+    fn handle_anticommutations(&mut self, set: &[usize]) {
+        if set.is_empty() {
+            return;
+        }
+        for k in 1..set.len() {
+            self.mult_row_into(set[0], set[k]);
+        }
+        self.table.remove(set[0]);
+    }
+
+    fn rows_anticommuting_with(&self, q: usize, x: bool, z: bool) -> Vec<usize> {
+        let mut rows = Vec::new();
+        for r in 0..self.table.len() {
+            let flow = &self.table[r];
+            if (flow.input.xs.get(q) & z) ^ (flow.input.zs.get(q) & x) {
+                rows.push(r);
+            }
+        }
+        rows
+    }
+
+    fn check_for_1q_anticommutations(&mut self, inst: &CircuitInstruction<'_>, x: bool, z: bool) -> Result<(), String> {
+        for &t in inst.targets.iter() {
+            let q = self.qubit_of(t, inst)?;
+            let rows = self.rows_anticommuting_with(q, x, z);
+            self.handle_anticommutations(&rows);
+        }
+        Ok(())
+    }
+
+    fn check_for_2q_anticommutations(&mut self, inst: &CircuitInstruction<'_>, x: bool, z: bool) -> Result<(), String> {
+        let mut k = inst.targets.len();
+        while k > 0 {
+            k -= 2;
+            let q1 = self.qubit_of(inst.targets[k], inst)?;
+            let q2 = self.qubit_of(inst.targets[k + 1], inst)?;
+            let mut rows = Vec::new();
+            for r in 0..self.table.len() {
+                let flow = &self.table[r];
+                let anticommutes = (flow.input.xs.get(q1) & z)
+                    ^ (flow.input.zs.get(q1) & x)
+                    ^ (flow.input.xs.get(q2) & z)
+                    ^ (flow.input.zs.get(q2) & x);
+                if anticommutes {
+                    rows.push(r);
+                }
+            }
+            self.handle_anticommutations(&rows);
+        }
+        Ok(())
+    }
+
+    fn mult_row_into(&mut self, src_row: usize, dst_row: usize) {
+        let src_input = self.table[src_row].input.clone();
+        let src_output = self.table[src_row].output.clone();
+        let src_measurements = self.table[src_row].measurements.clone();
+        let dst = &mut self.table[dst_row];
+
+        // Combine the Pauli strings.
+        let mut log_i: u8 = 0;
+        log_i = log_i.wrapping_add(dst.input.ref_mut().inplace_right_mul_returning_log_i_scalar(src_input.view()));
+        log_i = log_i.wrapping_sub(dst.output.ref_mut().inplace_right_mul_returning_log_i_scalar(src_output.view()));
+        if log_i & 2 != 0 {
+            dst.input.sign ^= true;
+        }
+
+        // Xor the sorted measurement indices.
+        dst.measurements = xor_merge(&dst.measurements, &src_measurements);
+
+        if log_i & 1 != 0 {
+            while self.imag_bits.len() <= dst_row {
+                self.imag_bits.push(false);
+            }
+            self.imag_bits[dst_row] = !self.imag_bits[dst_row];
+        }
+    }
+
+    fn undo_2q_m(&mut self, inst: &CircuitInstruction<'_>, x: bool, z: bool) -> Result<(), String> {
+        self.check_for_2q_anticommutations(inst, x, z)?;
+        self.add_2q_measure_terms(inst, x, z)
+    }
+
+    fn undo_mrb(&mut self, inst: &CircuitInstruction<'_>, x: bool, z: bool) -> Result<(), String> {
+        for k in (0..inst.targets.len()).rev() {
+            let one = CircuitInstruction::new(inst.gate_type, inst.args, &inst.targets[k..k + 1], inst.tag);
+            self.check_for_1q_anticommutations(&one, x, z)?;
+            self.remove_single_qubit_reset_terms(&one)?;
+            self.add_1q_measure_terms(&one, x, z)?;
+        }
+        Ok(())
+    }
+
+    fn undo_mb(&mut self, inst: &CircuitInstruction<'_>, x: bool, z: bool) -> Result<(), String> {
+        self.check_for_1q_anticommutations(inst, x, z)?;
+        self.add_1q_measure_terms(inst, x, z)
+    }
+
+    fn undo_rb(&mut self, inst: &CircuitInstruction<'_>, x: bool, z: bool) -> Result<(), String> {
+        self.check_for_1q_anticommutations(inst, x, z)?;
+        self.remove_single_qubit_reset_terms(inst)
+    }
+
+    fn undo_feedback_capable_instruction(
+        &mut self,
+        inst: &CircuitInstruction<'_>,
+        x: bool,
+        z: bool,
+    ) -> Result<(), String> {
+        let mut k = inst.targets.len();
+        while k > 0 {
+            k -= 2;
+            let t1 = inst.targets[k];
+            let t2 = inst.targets[k + 1];
+            let m1 = t1.is_measurement_record_target();
+            let m2 = t2.is_measurement_record_target();
+            let f1 = t1.is_qubit_target();
+            let f2 = t2.is_qubit_target();
+            if (m1 && f2) || (m2 && f1) {
+                let q = if f1 { t1.qubit_value() } else { t2.qubit_value() } as usize;
+                let t = (if m1 { t1.value() } else { t2.value() }) as i64 + self.num_measurements_in_past as i64;
+                if t < 0 {
+                    return Err(format!("Referred to measurement before start of time in {}", inst.str(self.data)));
+                }
+                for r in self.rows_anticommuting_with(q, x, z) {
+                    self.table[r].measurements = xor_merge(&self.table[r].measurements, &[t as i32]);
+                }
+            } else if f1 && f2 {
+                let pair =
+                    CircuitInstruction::new(inst.gate_type, &[], &inst.targets[k..k + 2], inst.tag);
+                for row in self.table.iter_mut() {
+                    row.input.ref_mut().undo_instruction(self.data, &pair)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn undo_instruction(&mut self, inst: &CircuitInstruction<'_>) -> Result<(), String> {
+        if self.table.len() > self.num_qubits * 3 {
+            self.canonicalize_over_qubits(self.table.len());
+        }
+
+        match inst.gate_type {
+            GateType::MRX => self.undo_mrb(inst, true, false),
+            GateType::MRY => self.undo_mrb(inst, true, true),
+            GateType::MR => self.undo_mrb(inst, false, true),
+
+            GateType::MX => self.undo_mb(inst, true, false),
+            GateType::MY => self.undo_mb(inst, true, true),
+            GateType::M => self.undo_mb(inst, false, true),
+
+            GateType::RX => self.undo_rb(inst, true, false),
+            GateType::RY => self.undo_rb(inst, true, true),
+            GateType::R => self.undo_rb(inst, false, true),
+
+            GateType::MXX => self.undo_2q_m(inst, true, false),
+            GateType::MYY => self.undo_2q_m(inst, true, true),
+            GateType::MZZ => self.undo_2q_m(inst, false, true),
+
+            GateType::DETECTOR
+            | GateType::OBSERVABLE_INCLUDE
+            | GateType::TICK
+            | GateType::QUBIT_COORDS
+            | GateType::SHIFT_COORDS
+            | GateType::DEPOLARIZE1
+            | GateType::DEPOLARIZE2
+            | GateType::X_ERROR
+            | GateType::Y_ERROR
+            | GateType::Z_ERROR
+            | GateType::PAULI_CHANNEL_1
+            | GateType::PAULI_CHANNEL_2
+            | GateType::E
+            | GateType::ELSE_CORRELATED_ERROR => Ok(()),
+
+            // Heralds.
+            GateType::HERALDED_ERASE | GateType::HERALDED_PAULI_CHANNEL_1 => {
+                for &t in inst.targets.iter() {
+                    let m = self.take_measurement()?;
+                    self.qubit_of(t, inst)?;
+                    self.add_row().measurements.push(m);
+                }
+                Ok(())
+            }
+
+            // Pads.
+            GateType::MPAD => {
+                for k in (0..inst.targets.len()).rev() {
+                    let t = inst.targets[k];
+                    let m = self.take_measurement()?;
+                    let value = self.qubit_of(t, inst)?;
+                    let row = self.add_row();
+                    row.measurements.push(m);
+                    if value != 0 {
+                        row.output.sign = true;
+                    }
+                }
+                Ok(())
+            }
+
+            GateType::CX | GateType::XCZ => self.undo_feedback_capable_instruction(inst, true, false),
+            GateType::YCZ | GateType::CY => self.undo_feedback_capable_instruction(inst, true, true),
+            GateType::CZ => self.undo_feedback_capable_instruction(inst, false, true),
+
+            GateType::XCX
+            | GateType::XCY
+            | GateType::YCX
+            | GateType::YCY
+            | GateType::H
+            | GateType::H_XY
+            | GateType::H_YZ
+            | GateType::H_NXY
+            | GateType::H_NXZ
+            | GateType::H_NYZ
+            | GateType::I
+            | GateType::II
+            | GateType::I_ERROR
+            | GateType::II_ERROR
+            | GateType::X
+            | GateType::Y
+            | GateType::Z
+            | GateType::C_XYZ
+            | GateType::C_NXYZ
+            | GateType::C_XNYZ
+            | GateType::C_XYNZ
+            | GateType::C_ZYX
+            | GateType::C_NZYX
+            | GateType::C_ZNYX
+            | GateType::C_ZYNX
+            | GateType::SQRT_X
+            | GateType::SQRT_X_DAG
+            | GateType::SQRT_Y
+            | GateType::SQRT_Y_DAG
+            | GateType::S
+            | GateType::S_DAG
+            | GateType::SQRT_XX
+            | GateType::SQRT_XX_DAG
+            | GateType::SQRT_YY
+            | GateType::SQRT_YY_DAG
+            | GateType::SQRT_ZZ
+            | GateType::SQRT_ZZ_DAG
+            | GateType::SPP
+            | GateType::SPP_DAG
+            | GateType::SWAP
+            | GateType::ISWAP
+            | GateType::CXSWAP
+            | GateType::SWAPCX
+            | GateType::CZSWAP
+            | GateType::ISWAP_DAG => {
+                for row in self.table.iter_mut() {
+                    row.input.ref_mut().undo_instruction(self.data, inst)?;
+                }
+                Ok(())
+            }
+
+            GateType::MPP => {
+                let mut reversed: Vec<GateTarget> = inst.targets.to_vec();
+                reversed.reverse();
+                let whole = CircuitInstruction::new(inst.gate_type, &[], &reversed, inst.tag);
+                let num_qubits = self.num_qubits;
+                let mut failure: Result<(), String> = Ok(());
+                decompose_mpp_operation(&whole, num_qubits, &mut |sub: CircuitInstruction<'_>| {
+                    if failure.is_err() {
+                        return;
+                    }
+                    let mut targets: Vec<GateTarget> = sub.targets.to_vec();
+                    if sub.gate_type == GateType::M {
+                        targets.reverse();
+                    }
+                    failure = self.undo_instruction(&CircuitInstruction::new(sub.gate_type, sub.args, &targets, sub.tag));
+                })?;
+                failure
+            }
+
+            _ => Err(format!("Not handled by circuit flow generators method: {}", inst.str(self.data))),
+        }
+    }
+
+    /// The first row of the set at or after `num_eliminated` is multiplied into the others and moved up.
+    fn elimination_step(&mut self, set: &[usize], num_eliminated: &mut usize, num_available_rows: usize) {
+        let mut pivot = None;
+        for &p in set.iter() {
+            if p >= *num_eliminated && p < num_available_rows {
+                pivot = Some(p);
+                break;
+            }
+        }
+        let pivot = match pivot {
+            Some(p) => p,
+            None => return,
+        };
+        for &p in set.iter() {
+            if p != pivot {
+                self.mult_row_into(pivot, p);
+            }
+        }
+        self.table.swap(pivot, *num_eliminated);
+        *num_eliminated += 1;
+    }
+
+    /// The rows with an X (`output` chooses the end, `z` the basis) on qubit `q`.
+    fn rows_with_term(&self, q: usize, output: bool, z: bool) -> Vec<usize> {
+        let mut rows = Vec::new();
+        for r in 0..self.table.len() {
+            let p = if output { &self.table[r].output } else { &self.table[r].input };
+            if if z { p.zs.get(q) } else { p.xs.get(q) } {
+                rows.push(r);
+            }
+        }
+        rows
+    }
+
+    fn eliminate_term(&mut self, q: usize, output: bool, z: bool, num_eliminated: &mut usize, available: usize) {
+        let set = self.rows_with_term(q, output, z);
+        self.elimination_step(&set, num_eliminated, available);
+    }
+
+    fn canonicalize_over_qubits(&mut self, num_available_rows: usize) {
+        let mut num_eliminated = 0;
+        for q in 0..self.num_qubits {
+            self.eliminate_term(q, false, false, &mut num_eliminated, num_available_rows);
+            self.eliminate_term(q, false, true, &mut num_eliminated, num_available_rows);
+            self.eliminate_term(q, true, false, &mut num_eliminated, num_available_rows);
+            self.eliminate_term(q, true, true, &mut num_eliminated, num_available_rows);
+        }
+
+        let mut r = 0;
+        while r < self.table.len() {
+            if has_no_pauli_terms(&self.table[r].input) && has_no_pauli_terms(&self.table[r].output) {
+                let row = self.table.swap_remove(r);
+                self.measurements_only_table.push(row);
+            } else {
+                r += 1;
+            }
+        }
+    }
+
+    fn eliminate_input_xz_terms(&mut self, num_eliminated: &mut usize, num_available_rows: usize) {
+        for q in 0..self.num_qubits {
+            self.eliminate_term(q, false, false, num_eliminated, num_available_rows);
+            self.eliminate_term(q, false, true, num_eliminated, num_available_rows);
+        }
+    }
+
+    fn eliminate_output_xz_terms(&mut self, num_eliminated: &mut usize, num_available_rows: usize) {
+        for q in 0..self.num_qubits {
+            self.eliminate_term(q, true, false, num_eliminated, num_available_rows);
+            self.eliminate_term(q, true, true, num_eliminated, num_available_rows);
+        }
+    }
+
+    fn eliminate_measurement_terms(&mut self, num_eliminated: &mut usize, num_available_rows: usize) {
+        for m in 0..self.num_measurements {
+            let m = m as i32;
+            let mut set = Vec::new();
+            for r in 0..self.table.len() {
+                if self.table[r].measurements.contains(&m) {
+                    set.push(r);
+                }
+            }
+            self.elimination_step(&set, num_eliminated, num_available_rows);
+        }
+    }
+
+    fn final_canonicalize_into_table(&mut self) {
+        let mut rest = core::mem::replace(&mut self.measurements_only_table, Vec::new());
+        self.table.append(&mut rest);
+
+        let mut num_eliminated = 0;
+        let available = self.table.len();
+        self.eliminate_input_xz_terms(&mut num_eliminated, available);
+        self.eliminate_output_xz_terms(&mut num_eliminated, available);
+        self.eliminate_measurement_terms(&mut num_eliminated, available);
+        for row in self.table.iter_mut() {
+            row.output.sign ^= row.input.sign;
+            row.input.sign = false;
+            if has_no_pauli_terms(&row.input) {
+                row.input = PauliString::new(0);
+            }
+            if has_no_pauli_terms(&row.output) {
+                let sign = row.output.sign;
+                row.output = PauliString::new(0);
+                row.output.sign = sign;
+            }
+        }
+
+        self.table.sort_by(|a, b| {
+            if a.less_than(b) {
+                core::cmp::Ordering::Less
+            } else if b.less_than(a) {
+                core::cmp::Ordering::Greater
+            } else {
+                core::cmp::Ordering::Equal
+            }
+        });
+    }
+
+    pub fn solver_with_circuit_generators(
+        data: &'g GateDataMap,
+        circuit: &Circuit,
+        min_num_qubits: usize,
+    ) -> Result<CircuitFlowGeneratorSolver<'g, L>, String> {
+        let mut stats = circuit.compute_stats(data);
+        if min_num_qubits >= (1 << 24) {
+            return Err("Too many qubits.".to_string());
+        }
+        stats.num_qubits = stats.num_qubits.max(min_num_qubits as u32);
+        let mut solver: CircuitFlowGeneratorSolver<'g, L> = CircuitFlowGeneratorSolver::new(data, stats)?;
+        for q in 0..solver.num_qubits {
+            let x = solver.add_row();
+            x.output.xs.set(q, true);
+            x.input.xs.set(q, true);
+            let z = solver.add_row();
+            z.output.zs.set(q, true);
+            z.input.zs.set(q, true);
+        }
+        let mut failure: Result<(), String> = Ok(());
+        circuit.for_each_operation_reverse(&mut |inst: CircuitInstruction<'_>| {
+            if failure.is_ok() {
+                failure = solver.undo_instruction(&inst);
+            }
+        });
+        failure?;
+        Ok(solver)
+    }
+}
+
+/// A basis of the flows of the circuit.
+pub fn circuit_flow_generators<const L: usize>(data: &GateDataMap, circuit: &Circuit) -> Result<Vec<Flow<L>>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut solver: CircuitFlowGeneratorSolver<'_, L> =
+        CircuitFlowGeneratorSolver::solver_with_circuit_generators(data, circuit, 0)?;
+    if solver.imag_bits.contains(&true) {
+        return Err("Unexpected anticommutation while solving for flow generators.".to_string());
+    }
+    solver.final_canonicalize_into_table();
+    Ok(solver.table)
+}
+
+/// For each flow, the measurements that complete it, or `None` where the circuit has no such flow. Signs are ignored.
+pub fn solve_for_flow_measurements<const L: usize>(
+    data: &GateDataMap,
+    circuit: &Circuit,
+    flows: &[Flow<L>],
+) -> Result<Vec<Option<Vec<i32>>>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut num_flow_qubits = 0;
+    for flow in flows.iter() {
+        num_flow_qubits = num_flow_qubits.max(flow.input.num_qubits).max(flow.output.num_qubits);
+        if has_no_pauli_terms(&flow.input) && has_no_pauli_terms(&flow.output) {
+            return Err("Given a 1 -> 1 flow (empty input, empty output). Only solving non-empty flows is supported by \
+                        this method."
+                .to_string());
+        }
+    }
+
+    let mut solver: CircuitFlowGeneratorSolver<'_, L> =
+        CircuitFlowGeneratorSolver::solver_with_circuit_generators(data, circuit, num_flow_qubits)?;
+
+    // Copy the Pauli terms of the flows into the table.
+    let num_circuit_flows = solver.table.len();
+    for flow in flows.iter() {
+        let dst = solver.add_row();
+        for q in 0..flow.input.num_qubits {
+            dst.input.xs.set(q, flow.input.xs.get(q));
+            dst.input.zs.set(q, flow.input.zs.get(q));
+        }
+        for q in 0..flow.output.num_qubits {
+            dst.output.xs.set(q, flow.output.xs.get(q));
+            dst.output.zs.set(q, flow.output.zs.get(q));
+        }
+    }
+
+    // Eliminate the Pauli terms.
+    let mut num_eliminated = 0;
+    solver.eliminate_input_xz_terms(&mut num_eliminated, num_circuit_flows);
+    solver.eliminate_output_xz_terms(&mut num_eliminated, num_circuit_flows);
+
+    // Greedily try to use fewer measurements, so that a stability experiment's global set stays out of local flows.
+    for k in num_eliminated..num_circuit_flows {
+        if has_no_pauli_terms(&solver.table[k].input) && has_no_pauli_terms(&solver.table[k].output) {
+            let src = solver.table[k].measurements.clone();
+            for k2 in num_circuit_flows..solver.table.len() {
+                if solver.table[k2].measurements.len() >= src.len() * 2 {
+                    continue;
+                }
+                let merged = xor_merge(&solver.table[k2].measurements, &src);
+                if merged.len() < solver.table[k2].measurements.len() {
+                    solver.table[k2].measurements = merged;
+                }
+            }
+        }
+    }
+
+    // Collect the measurements, checking that the Pauli terms were cleared.
+    let mut result = Vec::new();
+    for k in 0..flows.len() {
+        let row = k + num_circuit_flows;
+        let imaginary = row < solver.imag_bits.len() && solver.imag_bits[row];
+        let solved = &solver.table[row];
+        if imaginary || !has_no_pauli_terms(&solved.input) || !has_no_pauli_terms(&solved.output) {
+            result.push(None);
+        } else {
+            result.push(Some(solved.measurements.clone()));
+        }
+    }
+    Ok(result)
+}

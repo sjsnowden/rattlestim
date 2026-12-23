@@ -1,0 +1,589 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/simulators/error_analyzer.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! The tests of `error_analyzer.test.cc` about splitting that build their circuit or model in code, ported by hand
+//! into a script (Stim's circuits, models and messages copied from the file).
+
+use crate::circuit::circuit::Circuit;
+use crate::dem::dem_instruction::DemTarget;
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::error_analyzer::{
+    brute_force_decomposition_into_known_graphlike_errors, is_graphlike, ErrorAnalyzer, ErrorAnalyzerOptions,
+    KnownSymptoms,
+};
+use crate::util_bot::test_util::Runner;
+
+fn analyse(circuit: &str, how: [bool; 5], threshold: f64) -> Result<DetectorErrorModel, String> {
+    let gate_data = GateDataMap::new();
+    let parsed = Circuit::from_text(&gate_data, circuit).unwrap();
+    let options = ErrorAnalyzerOptions {
+        decompose_errors: how[0],
+        fold_loops: how[1],
+        allow_gauge_detectors: how[2],
+        ignore_decomposition_failures: how[3],
+        block_decomposition_from_introducing_remnant_edges: how[4],
+        approximate_disjoint_errors_threshold: threshold,
+        ..ErrorAnalyzerOptions::default()
+    };
+    ErrorAnalyzer::circuit_to_detector_error_model(&gate_data, &parsed, options)
+}
+
+fn refused(circuit: &str) -> bool {
+    let gate_data = GateDataMap::new();
+    Circuit::from_text(&gate_data, circuit).is_err() || analyse(circuit, [true, true, false, false, false], 1.0).is_err()
+}
+
+fn equal(got: Result<DetectorErrorModel, String>, want: &str) {
+    assert_eq!(got.unwrap().text(), DetectorErrorModel::from_text(want).unwrap().text());
+}
+
+fn close(got: Result<DetectorErrorModel, String>, want: &str, atol: f64) {
+    let got = got.unwrap();
+    assert!(got.approx_equals(&DetectorErrorModel::from_text(want).unwrap(), atol), "{}", got.text());
+}
+
+fn d(k: u64) -> DemTarget {
+    DemTarget::relative_detector_id(k)
+}
+
+fn l(k: u64) -> DemTarget {
+    DemTarget::observable_id(k)
+}
+
+fn sep() -> DemTarget {
+    DemTarget::separator()
+}
+
+fn add(known: &mut KnownSymptoms, symptoms: &[DemTarget], obs: bool) {
+    let mut value = symptoms.to_vec();
+    if obs {
+        value.push(l(5));
+    }
+    known.insert(symptoms.to_vec(), value);
+}
+
+fn loop_folding_rep_code_circuit(t: &mut Runner) {
+    t.start("ErrorAnalyzer.loop_folding_rep_code_circuit");
+    close(analyse(r#"
+R 0 1 2 3 4 5 6
+TICK
+CX 0 1 2 3 4 5
+DEPOLARIZE2(0.001) 0 1 2 3 4 5
+TICK
+CX 2 1 4 3 6 5
+DEPOLARIZE2(0.001) 2 1 4 3 6 5
+TICK
+MR 1 3 5
+DETECTOR(1, 0) rec[-3]
+DETECTOR(3, 0) rec[-2]
+DETECTOR(5, 0) rec[-1]
+REPEAT 99999 {
+    TICK
+    CX 0 1 2 3 4 5
+    DEPOLARIZE2(0.001) 0 1 2 3 4 5
+    TICK
+    CX 2 1 4 3 6 5
+    DEPOLARIZE2(0.001) 2 1 4 3 6 5
+    TICK
+    MR 1 3 5
+    SHIFT_COORDS(0, 1)
+    DETECTOR(1, 0) rec[-3] rec[-6]
+    DETECTOR(3, 0) rec[-2] rec[-5]
+    DETECTOR(5, 0) rec[-1] rec[-4]
+}
+M 0 2 4 6
+DETECTOR(1, 1) rec[-3] rec[-4] rec[-7]
+DETECTOR(3, 1) rec[-2] rec[-3] rec[-6]
+DETECTOR(5, 1) rec[-1] rec[-2] rec[-5]
+OBSERVABLE_INCLUDE(0) rec[-1]
+"#, [true, true, false, false, true], 0.0), r#"
+        error(0.000267) D0
+        error(0.000267) D0 D1
+        error(0.000267) D0 D3
+        error(0.000533) D0 D4
+        error(0.000267) D1 D2
+        error(0.000533) D1 D4
+        error(0.000533) D1 D5
+        error(0.000267) D2 D5
+        error(0.000267) D2 L0
+        error(0.000267) D3
+        error(0.000267) D3 D4
+        error(0.000267) D3 ^ D0
+        error(0.000267) D4 D5
+        error(0.000267) D5 L0
+        error(0.000267) D5 L0 ^ D2 L0
+        detector(1, 0) D0
+        detector(3, 0) D1
+        detector(5, 0) D2
+        repeat 99998 {
+            error(0.000267) D3
+            error(0.000267) D3 D4
+            error(0.000267) D3 D6
+            error(0.000533) D3 D7
+            error(0.000267) D4 D5
+            error(0.000533) D4 D7
+            error(0.000533) D4 D8
+            error(0.000267) D5 D8
+            error(0.000267) D5 L0
+            error(0.000267) D6
+            error(0.000267) D6 D7
+            error(0.000267) D6 ^ D3
+            error(0.000267) D7 D8
+            error(0.000267) D8 L0
+            error(0.000267) D8 L0 ^ D5 L0
+            shift_detectors(0, 1) 0
+            detector(1, 0) D3
+            detector(3, 0) D4
+            detector(5, 0) D5
+            shift_detectors 3
+        }
+        error(0.000267) D3
+        error(0.000267) D3 D4
+        error(0.000267) D3 D6
+        error(0.000533) D3 D7
+        error(0.000267) D4 D5
+        error(0.000533) D4 D7
+        error(0.000533) D4 D8
+        error(0.000267) D5 D8
+        error(0.000267) D5 L0
+        error(0.000267) D6
+        error(0.000267) D6 D7
+        error(0.000267) D6 ^ D3
+        error(0.000267) D7 D8
+        error(0.000267) D8 L0
+        error(0.000267) D8 L0 ^ D5 L0
+        shift_detectors(0, 1) 0
+        detector(1, 0) D3
+        detector(3, 0) D4
+        detector(5, 0) D5
+        detector(1, 1) D6
+        detector(3, 1) D7
+        detector(5, 1) D8
+    "#, 0.00001);
+}
+
+fn too_many_symptoms(t: &mut Runner) {
+    t.start("ErrorAnalyzer.too_many_symptoms");
+    assert_eq!(analyse(r#"
+        DEPOLARIZE1(0.001) 0
+        M 0
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+    "#, [true, false, false, false, true], 0.0).unwrap_err(), r#"An error case in a composite error exceeded the max supported number of symptoms (<=15).
+The 2 basis error cases (e.g. X, Z) used to form the combined error cases (e.g. Y = X*Z) are:
+0:
+1: D0, D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D14, D15, D16, D17, D18, D19
+
+
+Circuit stack trace:
+    at instruction #1 [which is DEPOLARIZE1(0.001) 0]"#);
+    equal(analyse(r#"
+        DEPOLARIZE1(0.001) 0
+        M 0
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+    "#, [false, false, false, false, true], 0.0), r#"
+            error(0.0006666666666666692465) D0 D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13 D14 D15 D16 D17 D18 D19
+        "#);
+}
+
+fn decompose_error_failures(t: &mut Runner) {
+    t.start("ErrorAnalyzer.decompose_error_failures");
+    assert_eq!(analyse(r#"
+                DEPOLARIZE1(0.001) 0
+                M 0
+                DETECTOR rec[-1]
+                DETECTOR rec[-1]
+                DETECTOR rec[-1]
+            "#, [true, false, false, false, true], 0.0).unwrap_err(), r#"Failed to decompose errors into graphlike components with at most two symptoms.
+The error component that failed to decompose is 'D0, D1, D2'.
+
+In Python, you can ignore this error by passing `ignore_decomposition_failures=True` to `stim.Circuit.detector_error_model(...)`.
+From the command line, you can ignore this error by passing the flag `--ignore_decomposition_failures` to `stim analyze_errors`.
+
+Note: `block_decomposition_from_introducing_remnant_edges` is ON.
+Turning it off may prevent this error."#);
+    assert_eq!(analyse(r#"
+                X_ERROR(0.001) 0
+                M 0
+                DETECTOR rec[-1]
+                DETECTOR rec[-1]
+                DETECTOR rec[-1]
+            "#, [true, false, false, false, true], 0.0).unwrap_err(), r#"Failed to decompose errors into graphlike components with at most two symptoms.
+The error component that failed to decompose is 'D0, D1, D2'.
+
+In Python, you can ignore this error by passing `ignore_decomposition_failures=True` to `stim.Circuit.detector_error_model(...)`.
+From the command line, you can ignore this error by passing the flag `--ignore_decomposition_failures` to `stim analyze_errors`.
+
+Note: `block_decomposition_from_introducing_remnant_edges` is ON.
+Turning it off may prevent this error."#);
+    assert_eq!(analyse(r#"
+                X_ERROR(0.001) 0
+                M 0
+                DETECTOR rec[-1]
+                DETECTOR rec[-1]
+                DETECTOR rec[-1]
+                OBSERVABLE_INCLUDE(5) rec[-1]
+            "#, [true, false, false, false, true], 0.0).unwrap_err(), r#"Failed to decompose errors into graphlike components with at most two symptoms.
+The error component that failed to decompose is 'D0, D1, D2, L5'.
+
+In Python, you can ignore this error by passing `ignore_decomposition_failures=True` to `stim.Circuit.detector_error_model(...)`.
+From the command line, you can ignore this error by passing the flag `--ignore_decomposition_failures` to `stim analyze_errors`.
+
+Note: `block_decomposition_from_introducing_remnant_edges` is ON.
+Turning it off may prevent this error."#);
+}
+
+fn honeycomb_code_decomposes(t: &mut Runner) {
+    t.start("ErrorAnalyzer.honeycomb_code_decomposes");
+    assert!(analyse(r#"
+            R 3 5 7 9 11 13 18 20 22 24 26 28
+            X_ERROR(0.001) 3 5 7 9 11 13 18 20 22 24 26 28
+            DEPOLARIZE1(0.001) 0 1 2 4 6 8 10 12 14 15 16 17 19 21 23 25 27 29
+            XCX 24 1 7 6 11 12 3 15 20 21 28 27
+            R 0 8 14 17 23 29
+            DEPOLARIZE2(0.001) 24 1 7 6 11 12 3 15 20 21 28 27
+            X_ERROR(0.001) 0 8 14 17 23 29
+            YCX 20 0 7 8 3 14 11 17 24 23 28 29
+            XCX 9 1 5 6 13 12 18 15 22 21 26 27
+            R 2 4 10 16 19 25
+            DEPOLARIZE2(0.001) 20 0 7 8 3 14 11 17 24 23 28 29 9 1 5 6 13 12 18 15 22 21 26 27
+            X_ERROR(0.001) 2 4 10 16 19 25
+            X_ERROR(0.001) 1 6 12 15 21 27
+            CX 28 2 3 4 11 10 7 16 20 19 24 25
+            YCX 5 0 9 8 13 14 26 17 22 23 18 29
+            MR 1 6 12 15 21 27
+            OBSERVABLE_INCLUDE(0) rec[-5] rec[-4]
+            DEPOLARIZE2(0.001) 28 2 3 4 11 10 7 16 20 19 24 25 5 0 9 8 13 14 26 17 22 23 18 29
+            X_ERROR(0.001) 1 6 12 15 21 27
+            X_ERROR(0.001) 0 8 14 17 23 29
+            XCX 24 1 7 6 11 12 3 15 20 21 28 27
+            CX 13 2 5 4 9 10 22 16 18 19 26 25
+            MR 0 8 14 17 23 29
+            OBSERVABLE_INCLUDE(0) rec[-5] rec[-4]
+            DETECTOR rec[-12] rec[-11] rec[-8] rec[-6] rec[-5] rec[-2]
+            DETECTOR rec[-10] rec[-9] rec[-7] rec[-4] rec[-3] rec[-1]
+            DEPOLARIZE2(0.001) 24 1 7 6 11 12 3 15 20 21 28 27 13 2 5 4 9 10 22 16 18 19 26 25
+            X_ERROR(0.001) 0 8 14 17 23 29
+            X_ERROR(0.001) 2 4 10 16 19 25
+            YCX 20 0 7 8 3 14 11 17 24 23 28 29
+            XCX 9 1 5 6 13 12 18 15 22 21 26 27
+            MR 2 4 10 16 19 25
+            OBSERVABLE_INCLUDE(0) rec[-5] rec[-4]
+            DEPOLARIZE2(0.001) 20 0 7 8 3 14 11 17 24 23 28 29 9 1 5 6 13 12 18 15 22 21 26 27
+            X_ERROR(0.001) 2 4 10 16 19 25
+            X_ERROR(0.001) 1 6 12 15 21 27
+            YCX 5 0 9 8 13 14 26 17 22 23 18 29
+            MR 1 6 12 15 21 27
+            OBSERVABLE_INCLUDE(0) rec[-5] rec[-4]
+            DETECTOR rec[-24] rec[-22] rec[-19] rec[-12] rec[-10] rec[-7] rec[-6] rec[-4] rec[-1]
+            DETECTOR rec[-23] rec[-21] rec[-20] rec[-11] rec[-9] rec[-8] rec[-5] rec[-3] rec[-2]
+            DEPOLARIZE2(0.001) 5 0 9 8 13 14 26 17 22 23 18 29
+            X_ERROR(0.001) 1 6 12 15 21 27
+            X_ERROR(0.001) 0 8 14 17 23 29
+            MR 0 8 14 17 23 29
+            OBSERVABLE_INCLUDE(0) rec[-5] rec[-4]
+            DETECTOR rec[-30] rec[-29] rec[-26] rec[-24] rec[-23] rec[-20] rec[-12] rec[-11] rec[-8] rec[-6] rec[-5] rec[-2]
+            DETECTOR rec[-28] rec[-27] rec[-25] rec[-22] rec[-21] rec[-19] rec[-10] rec[-9] rec[-7] rec[-4] rec[-3] rec[-1]
+            X_ERROR(0.001) 0 8 14 17 23 29
+            X_ERROR(0.001) 3 5 7 9 11 13 18 20 22 24 26 28
+            M 3 5 7 9 11 13 18 20 22 24 26 28
+            DETECTOR rec[-36] rec[-34] rec[-31] rec[-30] rec[-29] rec[-26] rec[-18] rec[-16] rec[-13] rec[-12] rec[-11] rec[-7] rec[-6] rec[-5] rec[-1]
+            DETECTOR rec[-35] rec[-33] rec[-32] rec[-28] rec[-27] rec[-25] rec[-17] rec[-15] rec[-14] rec[-10] rec[-9] rec[-8] rec[-4] rec[-3] rec[-2]
+            DETECTOR rec[-24] rec[-23] rec[-20] rec[-18] rec[-17] rec[-14] rec[-11] rec[-10] rec[-9] rec[-5] rec[-4] rec[-3]
+            DETECTOR rec[-22] rec[-21] rec[-19] rec[-16] rec[-15] rec[-13] rec[-12] rec[-8] rec[-7] rec[-6] rec[-2] rec[-1]
+            OBSERVABLE_INCLUDE(0) rec[-12] rec[-10] rec[-9] rec[-7]
+        "#, [true, false, false, false, false], 0.0).is_ok());
+}
+
+fn ignore_failures(t: &mut Runner) {
+    t.start("ErrorAnalyzer.ignore_failures");
+    assert!(analyse(r#"
+        X_ERROR(0.25) 0
+        MR 0
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+
+        X_ERROR(0.125) 0 1 2
+        CORRELATED_ERROR(0.25) X0 X1 X2
+        M 0 1 2
+        DETECTOR rec[-1]
+        DETECTOR rec[-2]
+        DETECTOR rec[-3]
+    "#, [true, false, false, false, false], 0.0).is_err());
+    equal(analyse(r#"
+        X_ERROR(0.25) 0
+        MR 0
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+
+        X_ERROR(0.125) 0 1 2
+        CORRELATED_ERROR(0.25) X0 X1 X2
+        M 0 1 2
+        DETECTOR rec[-1]
+        DETECTOR rec[-2]
+        DETECTOR rec[-3]
+    "#, [true, false, false, true, false], 0.0), r#"
+            error(0.25) D0 D1 D2
+            error(0.125) D3
+            error(0.25) D3 ^ D4 ^ D5
+            error(0.125) D4
+            error(0.125) D5
+        "#);
+}
+
+fn block_remnant_edge(t: &mut Runner) {
+    t.start("ErrorAnalyzer.block_remnant_edge");
+    assert!(analyse(r#"
+        X_ERROR(0.125) 0
+        CORRELATED_ERROR(0.25) X0 X1
+        M 0 1
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-2]
+        DETECTOR rec[-2]
+    "#, [true, false, false, false, true], 0.0).is_err());
+    equal(analyse(r#"
+        X_ERROR(0.125) 0
+        CORRELATED_ERROR(0.25) X0 X1
+        M 0 1
+        DETECTOR rec[-1]
+        DETECTOR rec[-1]
+        DETECTOR rec[-2]
+        DETECTOR rec[-2]
+    "#, [true, false, false, false, false], 0.0), r#"
+            error(0.125) D2 D3
+            error(0.25) D2 D3 ^ D0 D1
+        "#);
+}
+
+fn dont_fold_when_observable_dependencies_cross_iterations(t: &mut Runner) {
+    t.start("ErrorAnalyzer.dont_fold_when_observable_dependencies_cross_iterations");
+    assert!(analyse(r#"
+        RX 0 2
+        REPEAT 100 {
+            R 1
+            CX 0 1 2 1
+            MRZ 1
+            MRX 2
+        }
+        MX 0
+        # Doesn't include all elements from the loop.
+        OBSERVABLE_INCLUDE(0) rec[-1] rec[-2] rec[-4]
+    "#, [true, true, false, false, false], 1.0).is_err());
+}
+
+fn else_correlated_error_block(t: &mut Runner) {
+    t.start("ErrorAnalyzer.else_correlated_error_block");
+    equal(analyse(r#"
+        CORRELATED_ERROR(0.25) X0
+        ELSE_CORRELATED_ERROR(0.25) X1
+        ELSE_CORRELATED_ERROR(0.25) X2
+        M 0 1 2
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+    "#, [true, true, false, false, false], 1.0), r#"
+            error(0.25) D0
+            error(0.1875) D1
+            error(0.140625) D2
+        "#);
+    equal(analyse(r#"
+        CORRELATED_ERROR(0.25) X0
+        ELSE_CORRELATED_ERROR(0.25) X1
+        ELSE_CORRELATED_ERROR(0.25) X2
+        M 0 1 2
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+    "#, [true, true, false, false, false], 0.25), r#"
+            error(0.25) D0
+            error(0.1875) D1
+            error(0.140625) D2
+        "#);
+    assert!(analyse(r#"
+        CORRELATED_ERROR(0.25) X0
+        ELSE_CORRELATED_ERROR(0.25) X1
+        ELSE_CORRELATED_ERROR(0.25) X2
+        M 0 1 2
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+    "#, [true, true, false, false, false], 0.0).is_err());
+    assert!(analyse(r#"
+        CORRELATED_ERROR(0.25) X0
+        ELSE_CORRELATED_ERROR(0.25) X1
+        ELSE_CORRELATED_ERROR(0.25) X2
+        M 0 1 2
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+    "#, [true, true, false, false, false], 0.1).is_err());
+    assert!(analyse(r#"
+        CORRELATED_ERROR(0.25) X0
+        ELSE_CORRELATED_ERROR(0.25) X1
+        ELSE_CORRELATED_ERROR(0.25) X2
+        M 0 1 2
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+    "#, [true, true, false, false, false], 0.24).is_err());
+    equal(analyse(r#"
+        CORRELATED_ERROR(0.25) X0
+        ELSE_CORRELATED_ERROR(0.25) X1
+        ELSE_CORRELATED_ERROR(0.25) X2
+        CORRELATED_ERROR(0.25) X3
+        ELSE_CORRELATED_ERROR(0.25) X4
+        ELSE_CORRELATED_ERROR(0.25) X5
+        M 0 1 2 3 4 5
+        DETECTOR rec[-6]
+        DETECTOR rec[-5]
+        DETECTOR rec[-4]
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+    "#, [true, true, false, false, false], 1.0), r#"
+            error(0.25) D0
+            error(0.1875) D1
+            error(0.140625) D2
+            error(0.25) D3
+            error(0.1875) D4
+            error(0.140625) D5
+        "#);
+    assert!(refused(r#"
+        CORRELATED_ERROR(0.25) X0
+        ELSE_CORRELATED_ERROR(0.25) Z1
+        H 1
+        ELSE_CORRELATED_ERROR(0.25) X2
+    "#));
+    assert!(refused(r#"
+        CORRELATED_ERROR(0.25) X0
+        REPEAT 1 {
+            ELSE_CORRELATED_ERROR(0.25) Z1
+        }
+    "#));
+    assert!(refused(r#"
+        ELSE_CORRELATED_ERROR(0.25) Z1
+    "#));
+}
+
+fn is_graph_like(t: &mut Runner) {
+    t.start("ErrorAnalyzer.is_graph_like");
+    assert!(is_graphlike(&[]));
+    assert!(is_graphlike(&[sep()]));
+    assert!(is_graphlike(&[l(0), l(1), l(2), sep(), l(1)]));
+    assert!(is_graphlike(&[l(0), d(1), l(2), sep(), l(1)]));
+    assert!(is_graphlike(&[l(0), d(1), d(2), sep(), l(1)]));
+    assert!(!is_graphlike(&[d(0), d(1), d(2), sep(), l(1)]));
+    assert!(!is_graphlike(&[d(0), d(1), d(2)]));
+    assert!(!is_graphlike(&[sep(), sep(), d(0), d(1), d(2), sep(), sep()]));
+    assert!(is_graphlike(&[sep(), d(0), sep(), d(1), d(2), sep(), sep()]));
+}
+
+fn brute_force_decomp_simple(t: &mut Runner) {
+    t.start("ErrorAnalyzer.brute_force_decomp_simple");
+    let problem: &[DemTarget] = &[d(0), d(1), d(2)];
+    let mut known = KnownSymptoms::new();
+    let mut out: Vec<DemTarget> = Vec::new();
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(false));
+    assert!(out.as_slice() == &[]);
+    add(&mut known, &[d(0), d(2)], false);
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(false));
+    assert!(out.as_slice() == &[]);
+    add(&mut known, &[d(1)], false);
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(true));
+    assert!(out.as_slice() == &[d(0), d(2), sep(), d(1), sep()]);
+}
+
+fn brute_force_decomp_introducing_obs_pair(t: &mut Runner) {
+    t.start("ErrorAnalyzer.brute_force_decomp_introducing_obs_pair");
+    let problem: &[DemTarget] = &[d(0), d(1), d(2)];
+    let mut known = KnownSymptoms::new();
+    let mut out: Vec<DemTarget> = Vec::new();
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(false));
+    assert!(out.as_slice() == &[]);
+    add(&mut known, &[d(0), d(2)], true);
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(false));
+    assert!(out.as_slice() == &[]);
+    add(&mut known, &[d(1)], false);
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(false));
+    assert!(out.as_slice() == &[]);
+    add(&mut known, &[d(1)], true);
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(true));
+    assert!(out.as_slice() == &[d(0), d(2), l(5), sep(), d(1), l(5), sep()]);
+}
+
+fn brute_force_decomp_with_obs(t: &mut Runner) {
+    t.start("ErrorAnalyzer.brute_force_decomp_with_obs");
+    let problem: &[DemTarget] = &[d(0), d(1), d(2), l(5)];
+    let mut known = KnownSymptoms::new();
+    let mut out: Vec<DemTarget> = Vec::new();
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(false));
+    assert!(out.as_slice() == &[]);
+    add(&mut known, &[d(0), d(2)], true);
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(false));
+    assert!(out.as_slice() == &[]);
+    add(&mut known, &[d(1)], false);
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(true));
+    assert!(out.as_slice() == &[d(0), d(2), l(5), sep(), d(1), sep()]);
+    out.clear();
+    add(&mut known, &[d(0), d(2)], false);
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(false));
+    assert!(out.as_slice() == &[]);
+    add(&mut known, &[d(1)], true);
+    assert!(brute_force_decomposition_into_known_graphlike_errors(problem, &known, &mut out) == Ok(true));
+    assert!(out.as_slice() == &[d(0), d(2), sep(), d(1), l(5), sep()]);
+}
+
+pub fn run(t: &mut Runner) {
+    loop_folding_rep_code_circuit(t);
+    too_many_symptoms(t);
+    decompose_error_failures(t);
+    honeycomb_code_decomposes(t);
+    ignore_failures(t);
+    block_remnant_edge(t);
+    dont_fold_when_observable_dependencies_cross_iterations(t);
+    else_correlated_error_block(t);
+    is_graph_like(t);
+    brute_force_decomp_simple(t);
+    brute_force_decomp_introducing_obs_pair(t);
+    brute_force_decomp_with_obs(t);
+}

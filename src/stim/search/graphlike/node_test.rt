@@ -1,0 +1,41 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/graphlike/node.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/graphlike/node.test.cc`.
+
+use crate::util_bot::test_util::Runner;
+use crate::search::graphlike::{edge::Edge, graph::Graph, node::Node, node::NO_NODE_INDEX};
+use crate::search::graphlike::edge::ObsMask;
+
+fn om(v: u64) -> ObsMask {
+    let mut m = ObsMask::new(64);
+    for k in 0..64 {
+        if (v >> k) & 1 == 1 {
+            m.set(k, true);
+        }
+    }
+    m
+}
+
+fn e(n: u64, v: u64) -> Edge {
+    Edge { opposite_node_index: n, crossing_observable_mask: om(v) }
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("search_graphlike.Node");
+    node();
+}
+
+fn node() {
+    let n1 = Node { edges: Vec::new() };
+    let n2 = Node { edges: vec![e(NO_NODE_INDEX, 0)] };
+    let n3 = Node { edges: vec![e(1, 5), e(NO_NODE_INDEX, 8)] };
+    assert!(n1.str() == "");
+    assert!(n2.str() == "    [boundary]\n");
+    assert!(n3.str() == "    D1 L0 L2\n    [boundary] L3\n");
+    assert!(n1.equals(&n1));
+    assert!(!n1.equals(&n2));
+    assert!(n1.equals(&Node { edges: Vec::new() }));
+    assert!(n2.equals(&n2));
+    assert!(n3.equals(&n3));
+    assert!(!n1.equals(&n3));
+}

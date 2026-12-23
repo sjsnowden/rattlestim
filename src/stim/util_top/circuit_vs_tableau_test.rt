@@ -1,0 +1,267 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_vs_tableau.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `circuit_vs_tableau.test.cc`.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::stabilizers::tableau::{gate_tableau, Tableau};
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+use crate::util_top::circuit_vs_tableau::{circuit_to_tableau, tableau_to_circuit, tableau_to_circuit_mpp_method};
+
+const UNITARY: &str = "\
+I 0\n\
+X 0\n\
+Y 0\n\
+Z 0\n\
+C_XYZ 0\n\
+C_ZYX 0\n\
+H 0\n\
+H_XY 0\n\
+H_XZ 0\n\
+H_YZ 0\n\
+S 0\n\
+SQRT_X 0\n\
+SQRT_X_DAG 0\n\
+SQRT_Y 0\n\
+SQRT_Y_DAG 0\n\
+SQRT_Z 0\n\
+SQRT_Z_DAG 0\n\
+S_DAG 0\n\
+CNOT 0 1\n\
+CX 0 1\n\
+CY 0 1\n\
+CZ 0 1\n\
+ISWAP 0 1\n\
+ISWAP_DAG 0 1\n\
+SQRT_XX 0 1\n\
+SQRT_XX_DAG 0 1\n\
+SQRT_YY 0 1\n\
+SQRT_YY_DAG 0 1\n\
+SQRT_ZZ 0 1\n\
+SQRT_ZZ_DAG 0 1\n\
+SWAP 0 1\n\
+XCX 0 1\n\
+XCY 0 1\n\
+XCZ 0 1\n\
+YCX 0 1\n\
+YCY 0 1\n\
+YCZ 0 1\n\
+ZCX 0 1\n\
+ZCY 0 1\n\
+ZCZ 0 1";
+
+const NOISE: &str = "\
+CORRELATED_ERROR(0.1) X0\n\
+DEPOLARIZE1(0.1) 0\n\
+DEPOLARIZE2(0.1) 0 1\n\
+E(0.1) X0\n\
+ELSE_CORRELATED_ERROR(0.1) Y1\n\
+PAULI_CHANNEL_1(0.1,0.2,0.3) 0\n\
+PAULI_CHANNEL_2(0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01) 0 1\n\
+X_ERROR(0.1) 0\n\
+Y_ERROR(0.1) 0\n\
+Z_ERROR(0.1) 0";
+
+const MEASURE: &str = "\
+M 0\n\
+MPP X0\n\
+MX 0\n\
+MY 0\n\
+MZ 0";
+
+const RESET: &str = "\
+R 0\n\
+RX 0\n\
+RY 0\n\
+RZ 0";
+
+const MEASURE_RESET: &str = "\
+MR 0\n\
+MRX 0\n\
+MRY 0\n\
+MRZ 0";
+
+const ANNOTATIONS: &str = "\
+REPEAT 10 {\n\
+    I 0\n\
+}\n\
+DETECTOR(1, 2)\n\
+OBSERVABLE_INCLUDE(1)\n\
+QUBIT_COORDS(0,1,2) 0\n\
+SHIFT_COORDS(2, 3, 4)\n\
+TICK";
+
+fn parse(data: &GateDataMap, text: &str) -> Circuit {
+    Circuit::from_text(data, text).unwrap()
+}
+
+fn tableau_of<const L: usize>(data: &GateDataMap, gate: &str) -> Tableau<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    gate_tableau::<L>(data.at(gate).unwrap()).unwrap()
+}
+
+fn circuit_to_tableau_ignoring_gates<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let f = |text: &str, noise: bool, measurement: bool, reset: bool| {
+        circuit_to_tableau::<L>(data, &parse(data, text), noise, measurement, reset, false)
+    };
+
+    assert!(f(UNITARY, false, false, false).unwrap().num_qubits == 2);
+
+    assert!(f(NOISE, false, false, false).is_err());
+    assert!(f(NOISE, false, true, true).is_err());
+    assert!(f(NOISE, true, false, false).unwrap().equals(&Tableau::new(2)));
+
+    assert!(f(MEASURE, false, false, false).is_err());
+    assert!(f(MEASURE, true, false, true).is_err());
+    assert!(f(MEASURE, false, true, false).unwrap().equals(&Tableau::new(1)));
+
+    assert!(f(RESET, false, false, false).is_err());
+    assert!(f(RESET, true, true, false).is_err());
+    assert!(f(RESET, false, false, true).unwrap().equals(&Tableau::new(1)));
+
+    assert!(f(MEASURE_RESET, false, false, false).is_err());
+    assert!(f(MEASURE_RESET, true, false, true).is_err());
+    assert!(f(MEASURE_RESET, true, true, false).is_err());
+    assert!(f(MEASURE_RESET, false, true, true).unwrap().equals(&Tableau::new(1)));
+
+    assert!(f(ANNOTATIONS, false, false, false).unwrap().equals(&Tableau::new(1)));
+
+    let all = format!("{ANNOTATIONS}\n{MEASURE_RESET}\n{MEASURE}\n{RESET}\n{UNITARY}\n{NOISE}");
+    assert!(f(&all, true, true, true).unwrap().num_qubits == 2);
+}
+
+fn circuit_to_tableau_cases<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let f = |text: &str, ignore: bool| {
+        circuit_to_tableau::<L>(data, &parse(data, text), ignore, ignore, ignore, false).unwrap()
+    };
+
+    assert!(f("", false).equals(&Tableau::new(0)));
+    assert!(f("REPEAT 10 {\nX 0\nTICK\n}", false).equals(&Tableau::new(1)));
+    assert!(f("REPEAT 11 {\nX 0\nTICK\n}", false).equals(&tableau_of::<L>(data, "X")));
+    assert!(f("S 0", false).equals(&tableau_of::<L>(data, "S")));
+    assert!(f("SQRT_Y_DAG 1\nCZ 0 1\nSQRT_Y 1", false).equals(&tableau_of::<L>(data, "CX")));
+    assert!(f("R 0\nX_ERROR(0.1) 0\nSQRT_Y_DAG 1\nCZ 0 1\nSQRT_Y 1\nM 0", true).equals(&tableau_of::<L>(data, "CX")));
+}
+
+fn fuzz_vs_circuit_to_tableau<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    for n in 0..10 {
+        let desired: Tableau<L> = Tableau::random(n, &mut rng);
+        let circuit = tableau_to_circuit::<L>(data, &desired, "elimination").unwrap();
+        let actual = circuit_to_tableau::<L>(data, &circuit, false, false, false, false).unwrap();
+        assert!(actual.equals(&desired));
+
+        for op in circuit.operations.iter() {
+            assert!(op.gate_type == GateType::S || op.gate_type == GateType::H || op.gate_type == GateType::CX);
+        }
+    }
+}
+
+fn tableau_to_circuit_cases<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let f = |gate: &str| tableau_to_circuit::<L>(data, &tableau_of::<L>(data, gate), "elimination").unwrap();
+
+    assert!(f("I").equals(&parse(data, "H 0\nH 0")));
+    assert!(f("X").equals(&parse(data, "H 0\nS 0\nS 0\nH 0")));
+    assert!(f("S").equals(&parse(data, "S 0")));
+    assert!(f("ISWAP").equals(&parse(data, "CX 1 0 0 1 1 0\nS 0\nH 1\nCX 0 1\nH 1\nS 1")));
+}
+
+/// The stabilizers of the state an MPP circuit leaves, against the tableau's, with or without the signs.
+fn mpp_circuit_state<const L: usize>(data: &GateDataMap, skip_sign: bool)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut rng = independent_test_rng();
+    let tableau: Tableau<L> = Tableau::random(10, &mut rng);
+    let circuit = tableau_to_circuit_mpp_method::<L>(data, &tableau, skip_sign).unwrap();
+    let mut sim: TableauSimulator<L> = TableauSimulator::new(data, rng, 10, 0);
+    sim.safe_do_circuit(&circuit, 1).unwrap();
+    let mut expected: Vec<PauliString<L>> = tableau.stabilizers(true);
+    let mut actual = sim.canonical_stabilizers();
+    if skip_sign {
+        for e in expected.iter_mut() {
+            e.sign = false;
+        }
+        for e in actual.iter_mut() {
+            e.sign = false;
+        }
+    }
+    assert!(actual.len() == expected.len());
+    for k in 0..actual.len() {
+        assert!(actual[k].equals(&expected[k]));
+    }
+}
+
+fn perfect_code_mpp_circuit<const L: usize>(data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut tableau: Tableau<L> = Tableau::new(5);
+    for (k, text) in ["XZZX_", "_XZZX", "X_XZZ", "ZX_XZ", "ZZZZZ"].iter().enumerate() {
+        tableau.zs.set_row(k, &PauliString::<L>::from_str(text).unwrap());
+    }
+    for (k, text) in ["Z_Z__", "ZZZZ_", "ZZ_ZZ", "_Z__Z", "XXXXX"].iter().enumerate() {
+        tableau.xs.set_row(k, &PauliString::<L>::from_str(text).unwrap());
+    }
+
+    assert!(tableau.satisfies_invariants());
+
+    assert!(tableau_to_circuit_mpp_method::<L>(data, &tableau, true)
+        .unwrap()
+        .equals(&parse(data, "MPP X0*Z1*Z2*X3 X1*Z2*Z3*X4 X0*X2*Z3*Z4 Z0*X1*X3*Z4 Z0*Z1*Z2*Z3*Z4")));
+
+    assert!(tableau_to_circuit_mpp_method::<L>(data, &tableau, false).unwrap().equals(&parse(
+        data,
+        "MPP X0*Z1*Z2*X3 X1*Z2*Z3*X4 X0*X2*Z3*Z4 Z0*X1*X3*Z4 Z0*Z1*Z2*Z3*Z4\n\
+         CX rec[-1] 0 rec[-1] 1 rec[-1] 2 rec[-1] 3 rec[-1] 4\n\
+         CZ rec[-5] 0 rec[-5] 2 rec[-4] 0 rec[-4] 1 rec[-4] 2 rec[-4] 3 rec[-3] 0 rec[-3] 1 rec[-3] 3 rec[-3] 4 rec[-2] 1 rec[-2] 4"
+    )));
+}
+
+fn at_width<const L: usize>(t: &mut Runner, data: &GateDataMap, w: usize)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("conversions.circuit_to_tableau_ignoring_gates", w);
+    circuit_to_tableau_ignoring_gates::<L>(data);
+    t.start_at_width("conversions.circuit_to_tableau", w);
+    circuit_to_tableau_cases::<L>(data);
+    t.start_at_width("conversions.tableau_to_circuit_fuzz_vs_circuit_to_tableau", w);
+    fuzz_vs_circuit_to_tableau::<L>(data);
+    t.start_at_width("conversions.tableau_to_circuit", w);
+    tableau_to_circuit_cases::<L>(data);
+    t.start_at_width("conversions.fuzz_mpp_circuit_produces_correct_state", w);
+    mpp_circuit_state::<L>(data, false);
+    t.start_at_width("conversions.fuzz_mpp_circuit_produces_correct_state_unsigned", w);
+    mpp_circuit_state::<L>(data, true);
+    t.start_at_width("conversions.perfect_code_mpp_circuit", w);
+    perfect_code_mpp_circuit::<L>(data);
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    at_width::<1>(t, &data, 64);
+    at_width::<2>(t, &data, 128);
+    at_width::<4>(t, &data, 256);
+}

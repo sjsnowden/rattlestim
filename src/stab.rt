@@ -1,0 +1,250 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! `rattlestim stab`, a command of ours that Stim has not. It puts the stabilizers folder to `check_stab.sh`.
+//!
+//! Each line of standard input is a case: an operation and its arguments, separated by tabs. Each case gets one
+//! line of output. A newline inside an argument or an answer is written as `;`. A case that the library
+//! refuses, where Stim would raise, is answered `error`.
+
+use std::io::{Read, Write};
+
+use stim::circuit::circuit::Circuit;
+use stim::gates::gates::GateDataMap;
+use stim::mem::simd_bits::SimdBits;
+use stim::stabilizers::clifford_string::CliffordString;
+use stim::stabilizers::flow::Flow;
+use stim::stabilizers::flex_pauli_string::FlexPauliString;
+use stim::stabilizers::pauli_string::PauliString;
+use stim::stabilizers::tableau::{gate_tableau, Tableau};
+
+use crate::width::LANES;
+
+type Flex = FlexPauliString<{ LANES }>;
+
+fn pauli(text: &str) -> Result<Flex, String> {
+    Flex::from_text(text)
+}
+
+fn truth(b: bool) -> String {
+    String::from(if b { "True" } else { "False" })
+}
+
+fn unknown(op: &str) -> ! {
+    eprintln!("unknown case: {op}");
+    std::process::exit(1);
+}
+
+type Tab = Tableau<{ LANES }>;
+
+/// A tableau as the case gives it: its outputs, `X0,X1,..|Z0,Z1,..`, each a Pauli string.
+pub fn tableau(text: &str) -> Result<Tab, String> {
+    let halves: Vec<&str> = text.split('|').collect();
+    if halves.len() != 2 {
+        return Err("not a tableau".to_string());
+    }
+    let xs: Vec<&str> = if halves[0].is_empty() { Vec::new() } else { halves[0].split(',').collect() };
+    let zs: Vec<&str> = if halves[1].is_empty() { Vec::new() } else { halves[1].split(',').collect() };
+    let mut result = Tab::new(xs.len());
+    for k in 0..xs.len() {
+        result.xs.set_row(k, &PauliString::from_str(xs[k])?);
+        result.zs.set_row(k, &PauliString::from_str(zs[k])?);
+    }
+    Ok(result)
+}
+
+fn named_tableau(data: &GateDataMap, name: &str) -> Result<Tab, String> {
+    match data.at(name) {
+        Some(gate) => gate_tableau(gate),
+        None => Err("unknown gate".to_string()),
+    }
+}
+
+fn numbers(text: &str) -> Result<Vec<usize>, String> {
+    let mut result = Vec::new();
+    for word in text.split_whitespace() {
+        result.push(word.parse().map_err(|_| "not a number".to_string())?);
+    }
+    Ok(result)
+}
+
+fn joined(strings: &[PauliString<{ LANES }>]) -> String {
+    let texts: Vec<String> = strings.iter().map(|s| s.str()).collect();
+    texts.join(",")
+}
+
+/// `prepend` and `append` of a named gate, with the checks Stim's Python methods make on the targets.
+fn scattered(data: &GateDataMap, args: &[String], prepend: bool) -> Result<String, String> {
+    let mut t = tableau(&args[0])?;
+    let gate = named_tableau(data, &args[1])?;
+    let targets = numbers(&args[2])?;
+    if targets.len() != gate.num_qubits {
+        return Err("len(targets) != len(gate)".to_string());
+    }
+    for k in 0..targets.len() {
+        if targets[k] >= t.num_qubits || targets[..k].contains(&targets[k]) {
+            return Err("bad targets".to_string());
+        }
+    }
+    if prepend {
+        t.inplace_scatter_prepend(&gate, &targets);
+    } else {
+        t.inplace_scatter_append(&gate, &targets);
+    }
+    Ok(t.str())
+}
+
+type Flw = Flow<{ LANES }>;
+type Cliffords = CliffordString<{ LANES }>;
+
+/// A Clifford string as the case gives it: gate names separated by commas.
+fn cliffords(data: &GateDataMap, text: &str) -> Result<Cliffords, String> {
+    let names: Vec<&str> = if text.is_empty() { Vec::new() } else { text.split(',').collect() };
+    let mut result = Cliffords::new(names.len());
+    for k in 0..names.len() {
+        match data.at(names[k]) {
+            Some(gate) => result.set_gate_at(data, k, gate.id)?,
+            None => return Err("unknown gate".to_string()),
+        }
+    }
+    Ok(result)
+}
+
+fn signed_outputs(c: &Cliffords, kind: &str) -> String {
+    let n = c.num_qubits;
+    let mut y_signs = SimdBits::<{ LANES }>::new(n);
+    let (paulis, signs) = match kind {
+        "x" => (c.x_outputs(), &c.x_signs),
+        "y" => {
+            let paulis = c.y_outputs_and_signs(&mut y_signs);
+            (paulis, &y_signs)
+        }
+        _ => (c.z_outputs(), &c.z_signs),
+    };
+    let mut out = paulis.str();
+    out.push(' ');
+    for k in 0..n {
+        out.push(if signs.get(k) { '1' } else { '0' });
+    }
+    out
+}
+
+fn answer(data: &GateDataMap, op: &str, args: &[String]) -> Result<String, String> {
+    match op {
+        "pmul" => {
+            let mut a = pauli(&args[0])?;
+            a.mul_assign(&pauli(&args[1])?);
+            Ok(a.str())
+        }
+        "pcom" => {
+            let a = pauli(&args[0])?;
+            let b = pauli(&args[1])?;
+            Ok(truth(a.value.view().commutes(b.value.view())))
+        }
+        "ptext" => Ok(pauli(&args[0])?.str()),
+        "papply" => {
+            let p = pauli(&args[1])?;
+            let circuit = Circuit::from_text(data, &args[2])?;
+            let out = match args[0].as_str() {
+                "after" => p.value.view().after_circuit(data, &circuit)?,
+                _ => p.value.view().before_circuit(data, &circuit)?,
+            };
+            Ok(Flex::from_string(out, p.imag).str())
+        }
+        "ptableau" => {
+            let p = pauli(&args[1])?;
+            let t = named_tableau(data, &args[2])?;
+            let targets = numbers(&args[3])?;
+            let out = match args[0].as_str() {
+                "after" => p.value.view().after_tableau(&t, &targets)?,
+                _ => p.value.view().before_tableau(&t, &targets)?,
+            };
+            Ok(Flex::from_string(out, p.imag).str())
+        }
+        "tnamed" => Ok(named_tableau(data, &args[0])?.str()),
+        "tshow" => Ok(tableau(&args[0])?.str()),
+        "tthen" => {
+            let a = tableau(&args[0])?;
+            let b = tableau(&args[1])?;
+            if a.num_qubits != b.num_qubits {
+                return Err("len(a) != len(b)".to_string());
+            }
+            Ok(a.then(&b).str())
+        }
+        "tinv" => Ok(tableau(&args[0])?.inverse(args[1] == "1").str()),
+        "tpow" => {
+            let k: i64 = args[1].parse().map_err(|_| "not a number".to_string())?;
+            Ok(tableau(&args[0])?.raised_to(k).str())
+        }
+        "tadd" => Ok(tableau(&args[0])?.add(&tableau(&args[1])?).str()),
+        "tapply" => {
+            let t = tableau(&args[0])?;
+            let p = pauli(&args[1])?;
+            let out = t.eval(p.value.view())?;
+            Ok(Flex::from_string(out, p.imag).str())
+        }
+        "tout" => {
+            let t = tableau(&args[0])?;
+            let k: usize = args[2].parse().map_err(|_| "not a number".to_string())?;
+            if k >= t.num_qubits {
+                return Err("target >= len(tableau)".to_string());
+            }
+            let out = match args[1].as_str() {
+                "x" => t.xs.row(k).to_owned_string(),
+                "y" => t.y_output(k),
+                "z" => t.zs.row(k).to_owned_string(),
+                "ix" => t.inverse_x_output(k, false)?,
+                "iy" => t.inverse_y_output(k, false)?,
+                _ => t.inverse_z_output(k, false)?,
+            };
+            Ok(out.str())
+        }
+        "tstab" => Ok(joined(&tableau(&args[0])?.stabilizers(args[1] == "1"))),
+        "tpauli" => Ok(tableau(&args[0])?.to_pauli_string()?.str()),
+        "tprepend" => scattered(data, args, true),
+        "tappend" => scattered(data, args, false),
+        "flow" => Ok(Flw::from_str(&args[0])?.str()),
+        "fmul" => Ok(Flw::from_str(&args[0])?.mul(&Flw::from_str(&args[1])?)?.str()),
+        "feq" => Ok(truth(Flw::from_str(&args[0])?.equals(&Flw::from_str(&args[1])?))),
+        "cstr" => Ok(cliffords(data, &args[0])?.py_str(data)),
+        "cmul" => Ok(cliffords(data, &args[0])?.mul(&cliffords(data, &args[1])?).py_str(data)),
+        "cadd" => Ok(cliffords(data, &args[0])?.concat(&cliffords(data, &args[1])?)?.py_str(data)),
+        "cpow" => {
+            let k: i64 = args[1].parse().map_err(|_| "not a number".to_string())?;
+            let mut c = cliffords(data, &args[0])?;
+            c.ipow(k);
+            Ok(c.py_str(data))
+        }
+        "crep" => {
+            let k: usize = args[1].parse().map_err(|_| "not a number".to_string())?;
+            Ok(cliffords(data, &args[0])?.repeat(k)?.py_str(data))
+        }
+        "cfrom" => {
+            let circuit = Circuit::from_text(data, &args[0])?;
+            Ok(Cliffords::from_circuit(data, &circuit)?.py_str(data))
+        }
+        "cout" => Ok(signed_outputs(&cliffords(data, &args[0])?, &args[1])),
+        _ => unknown(op),
+    }
+}
+
+pub fn run() {
+    let mut text = String::new();
+    if std::io::stdin().read_to_string(&mut text).is_err() {
+        eprintln!("can't read standard input");
+        std::process::exit(1);
+    }
+    let data = GateDataMap::new();
+    let mut stdout = std::io::stdout();
+    for line in text.lines() {
+        let fields: Vec<String> = line.split('\t').map(|f| f.replace(";", "\n")).collect();
+        let mut said = match answer(&data, &fields[0], &fields[1..]) {
+            Ok(said) => said.replace("\n", ";"),
+            Err(_) => String::from("error"),
+        };
+        said.push('\n');
+        // Each answer is written as it comes, so that a panic shows which case it was.
+        if stdout.write_all(said.as_bytes()).is_err() || stdout.flush().is_err() {
+            eprintln!("can't write the answers");
+            std::process::exit(1);
+        }
+    }
+}

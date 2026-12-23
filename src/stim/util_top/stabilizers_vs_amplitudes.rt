@@ -1,0 +1,182 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/stabilizers_vs_amplitudes.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `stabilizers_vs_amplitudes.{h,inl}`: a tableau's unitary matrix, and the tableau of a Clifford matrix.
+//! A matrix is a list of rows, and an amplitude is a pair of `f32`, real part first.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::vector_simulator::VectorSimulator;
+use crate::stabilizers::tableau::Tableau;
+use crate::util_bot::twiddle::{first_set_bit, floor_lg2, is_power_of_2};
+use crate::util_top::circuit_inverse_unitary::circuit_inverse_unitary;
+use crate::util_top::circuit_vs_amplitudes::stabilizer_state_vector_to_circuit;
+use crate::util_top::circuit_vs_tableau::circuit_to_tableau;
+
+pub fn tableau_to_unitary<const L: usize>(
+    data: &GateDataMap,
+    tableau: &Tableau<L>,
+    little_endian: bool,
+) -> Vec<Vec<(f32, f32)>>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let flat = tableau.to_flat_unitary_matrix(data, little_endian);
+    let mut result: Vec<Vec<(f32, f32)>> = Vec::new();
+    let n = 1usize << tableau.num_qubits;
+    for row in 0..n {
+        result.push(flat[row * n..row * n + n].to_vec());
+    }
+    result
+}
+
+/// The simulator holding the operator as a state, and the gates applied to it so far.
+struct Reduction<'g> {
+    data: &'g GateDataMap,
+    sim: VectorSimulator,
+    recorded: Circuit,
+}
+
+impl<'g> Reduction<'g> {
+    fn apply(&mut self, gate: GateType, target: usize) -> Result<(), String> {
+        self.sim.apply_gate(self.data, gate, target);
+        let targets = [GateTarget::qubit(target as u32, false)];
+        self.recorded.safe_append(self.data, CircuitInstruction::new(gate, &[], &targets, ""))
+    }
+
+    fn apply2(&mut self, gate: GateType, target: usize, target2: usize) -> Result<(), String> {
+        self.sim.apply_gate2(self.data, gate, target, target2);
+        let targets = [GateTarget::qubit(target as u32, false), GateTarget::qubit(target2 as u32, false)];
+        self.recorded.safe_append(self.data, CircuitInstruction::new(gate, &[], &targets, ""))
+    }
+}
+
+fn append_endian_swaps(data: &GateDataMap, circuit: &mut Circuit, num_qubits: usize) -> Result<(), String> {
+    let mut q = 0;
+    while 2 * q + 1 < num_qubits {
+        let targets = [GateTarget::qubit(q as u32, false), GateTarget::qubit((num_qubits - q - 1) as u32, false)];
+        circuit.safe_append(data, CircuitInstruction::new(GateType::SWAP, &[], &targets, ""))?;
+        q += 1;
+    }
+    Ok(())
+}
+
+pub fn unitary_to_tableau<const L: usize>(
+    data: &GateDataMap,
+    matrix: &[Vec<(f32, f32)>],
+    little_endian: bool,
+) -> Result<Tableau<L>, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    // Verify matrix is square.
+    let num_amplitudes = matrix.len();
+    if !is_power_of_2(num_amplitudes) {
+        return Err(format!("Matrix width and height must be a power of 2. Height was {num_amplitudes}"));
+    }
+    for r in 0..num_amplitudes {
+        if matrix[r].len() != num_amplitudes {
+            return Err(format!(
+                "Matrix must be square, but row {r} had width {} while matrix had height {num_amplitudes}",
+                matrix[r].len()
+            ));
+        }
+    }
+
+    // Use first column to solve how to get out of superposition and to a phased permutation.
+    let mut first_col: Vec<(f32, f32)> = Vec::new();
+    for row in matrix.iter() {
+        first_col.push(row[0]);
+    }
+    let preparation = stabilizer_state_vector_to_circuit(data, &first_col, true)?;
+    let recorded = circuit_inverse_unitary(data, &preparation)?;
+
+    // Use the state channel duality to get the operation into the vector simulator.
+    let mut sim = VectorSimulator::new(0);
+    let m2v = (num_amplitudes as f32).sqrt();
+    sim.state.clear();
+    for r in 0..num_amplitudes {
+        for c in 0..num_amplitudes {
+            sim.state.push((matrix[c][r].0 / m2v, matrix[c][r].1 / m2v));
+        }
+    }
+    // Convert to a phased permutation (assuming the matrix was Clifford).
+    sim.do_unitary_circuit(data, &recorded)?;
+    let base = sim.state[0];
+    sim.smooth_stabilizer_state(base)?;
+
+    let mut red = Reduction { data, sim, recorded };
+
+    // Undo the permutation and also single-qubit phases.
+    let num_qubits = floor_lg2(num_amplitudes) as usize;
+    for q in 0..num_qubits {
+        let c = 1usize << q;
+
+        // Find the single entry in the column and move it to the diagonal.
+        for r in 0..num_amplitudes {
+            let ratio = red.sim.state[c * num_amplitudes + r];
+            if ratio != (0.0, 0.0) {
+                // Move to diagonal.
+                if r != c {
+                    let pivot = first_set_bit(r, q)?;
+                    for b in 0..num_qubits {
+                        if (r >> b) & 1 != 0 && b != pivot {
+                            red.apply2(GateType::CX, pivot, b)?;
+                        }
+                    }
+                    if pivot != q {
+                        red.apply2(GateType::SWAP, q, pivot)?;
+                    }
+                }
+
+                // Undo phasing on this qubit.
+                if ratio.0 == -1.0 {
+                    red.apply(GateType::Z, q)?;
+                } else if ratio.1 == -1.0 {
+                    red.apply(GateType::S, q)?;
+                } else if ratio.1 == 1.0 {
+                    red.apply(GateType::S_DAG, q)?;
+                }
+                break;
+            }
+        }
+    }
+
+    // Undo double qubit phases.
+    for q1 in 0..num_qubits {
+        for q2 in q1 + 1..num_qubits {
+            let v = (1usize << q1) | (1usize << q2);
+            let d = v * num_amplitudes + v;
+            if red.sim.state[d].0 == -1.0 {
+                red.apply2(GateType::CZ, q1, q2)?;
+            }
+        }
+    }
+
+    // Verify that we actually reduced the matrix to the identity.
+    // If we failed, it wasn't actually a Clifford.
+    for r in 0..num_amplitudes {
+        for c in 0..num_amplitudes {
+            let want: (f32, f32) = if r == c { (1.0, 0.0) } else { (0.0, 0.0) };
+            if red.sim.state[r * num_amplitudes + c] != want {
+                return Err("The given unitary matrix wasn't a Clifford operation.".to_string());
+            }
+        }
+    }
+
+    // Conjugate by swaps to handle endianness.
+    let mut recorded = red.recorded;
+    if !little_endian {
+        append_endian_swaps(data, &mut recorded, num_qubits)?;
+    }
+    let mut recorded = circuit_inverse_unitary(data, &recorded)?;
+    if !little_endian {
+        append_endian_swaps(data, &mut recorded, num_qubits)?;
+    }
+
+    circuit_to_tableau(data, &recorded, false, false, false, false)
+}

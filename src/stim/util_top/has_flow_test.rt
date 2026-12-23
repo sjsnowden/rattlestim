@@ -1,0 +1,379 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/has_flow.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `has_flow.test.cc`.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gates::GateDataMap;
+use crate::stabilizers::flow::Flow;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+use crate::util_top::has_flow::{check_if_circuit_has_unsigned_stabilizer_flows, sample_if_circuit_has_stabilizer_flows};
+
+/// The flows of the texts, the sampled or the unsigned answers, and what is expected.
+fn expect<const L: usize>(data: &GateDataMap, signed: bool, circuit: &str, flows: &[&str], wanted: &[u8])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let circuit = Circuit::from_text(data, circuit).unwrap();
+    let flows: Vec<Flow<L>> = flows.iter().map(|f| Flow::from_str(f).unwrap()).collect();
+    let results = if signed {
+        let mut rng = independent_test_rng();
+        sample_if_circuit_has_stabilizer_flows::<L>(data, 256, &mut rng, &circuit, &flows).unwrap()
+    } else {
+        check_if_circuit_has_unsigned_stabilizer_flows::<L>(data, &circuit, &flows).unwrap()
+    };
+    let results: Vec<u8> = results.iter().map(|&b| b as u8).collect();
+    assert!(results == wanted.to_vec());
+}
+
+fn case_sample_if_circuit_has_stabilizer_flows<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.sample_if_circuit_has_stabilizer_flows", 64 * L);
+    expect::<L>(
+        data,
+        true,
+        r"
+            R 4
+            CX 0 4 1 4 2 4 3 4
+            M 4
+        ",
+        &[
+            "Z___ -> Z____",
+            "_Z__ -> _Z__",
+            "__Z_ -> __Z_",
+            "___Z -> ___Z",
+            "XX__ -> XX__",
+            "XXXX -> XXXX",
+            "XYZ_ -> XYZ_",
+            "XXX_ -> XXX_",
+            "ZZZZ -> ____ xor rec[-1]",
+            "+___Z -> -___Z",
+            "-___Z -> -___Z",
+            "-___Z -> +___Z",
+        ],
+        &[1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0],
+    );
+}
+
+fn case_sample_if_circuit_has_stabilizer_flows_signed_checked<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.sample_if_circuit_has_stabilizer_flows_signed_checked", 64 * L);
+    expect::<L>(
+        data,
+        true,
+        r"
+            R 2 3
+            X 1 3
+        ",
+        &[
+            "Z0 -> Z0",
+            "Z1 -> -Z1",
+            "1 -> Z2",
+            "1 -> -Z3",
+            "Z0 -> -Z0",
+            "Z1 -> Z1",
+            "1 -> -Z2",
+            "1 -> Z3",
+        ],
+        &[1, 1, 1, 1, 0, 0, 0, 0],
+    );
+}
+
+fn case_sample_if_circuit_has_stabilizer_flows_measurements_signed_checked<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.sample_if_circuit_has_stabilizer_flows_measurements_signed_checked", 64 * L);
+    expect::<L>(
+        data,
+        true,
+        r"
+            X 1
+            M 0 1 2
+            X 2
+        ",
+        &[
+            "Z0 -> Z0",
+            "Z1 -> -Z1",
+            "Z2 -> -Z2",
+            "Z0 -> rec[-3]",
+            "-Z1 -> rec[-2]",
+            "Z2 -> rec[-1]",
+            "1 -> Z0 xor rec[-3]",
+            "1 -> Z1 xor rec[-2]",
+            "1 -> -Z2 xor rec[-1]",
+            "Z0 -> -Z0",
+            "Z1 -> Z1",
+            "Z2 -> Z2",
+            "-Z0 -> rec[-3]",
+            "Z1 -> rec[-2]",
+            "-Z2 -> rec[-1]",
+            "1 -> -Z0 xor rec[-3]",
+            "1 -> -Z1 xor rec[-2]",
+            "1 -> Z2 xor rec[-1]",
+        ],
+        &[1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+}
+
+fn case_sample_if_circuit_has_stabilizer_flows_signed_obs<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.sample_if_circuit_has_stabilizer_flows_signed_obs", 64 * L);
+    expect::<L>(
+        data,
+        true,
+        r"
+            X 1
+            M 0 1 2
+            X 2
+            OBSERVABLE_INCLUDE(0) rec[-3]
+            OBSERVABLE_INCLUDE(1) rec[-2]
+            OBSERVABLE_INCLUDE(2) rec[-1]
+        ",
+        &[
+            "Z0 -> Z0",
+            "Z1 -> -Z1",
+            "Z2 -> -Z2",
+            "Z0 -> obs[0]",
+            "-Z1 -> obs[1]",
+            "Z2 -> obs[2]",
+            "1 -> Z0 xor obs[0]",
+            "1 -> Z1 xor obs[1]",
+            "1 -> -Z2 xor obs[2]",
+            "Z0 -> -Z0",
+            "Z1 -> Z1",
+            "Z2 -> Z2",
+            "-Z0 -> obs[0]",
+            "Z1 -> obs[1]",
+            "-Z2 -> obs[2]",
+            "1 -> -Z0 xor obs[0]",
+            "1 -> -Z1 xor obs[1]",
+            "1 -> Z2 xor obs[2]",
+        ],
+        &[1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+}
+
+fn case_sample_if_circuit_has_stabilizer_flows_obs<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.sample_if_circuit_has_stabilizer_flows_obs", 64 * L);
+    expect::<L>(
+        data,
+        true,
+        r"
+            OBSERVABLE_INCLUDE(3) X0
+            OBSERVABLE_INCLUDE(2) Y0
+        ",
+        &[
+            "X0 -> obs[3]",
+            "Y0 -> obs[2]",
+            "-X0 -> obs[3]",
+            "X0 -> obs[2]",
+            "Y0 -> obs[3]",
+        ],
+        &[1, 1, 0, 0, 0],
+    );
+}
+
+fn case_sample_if_circuit_has_stabilizer_flows_inverted_obs_pauli<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.sample_if_circuit_has_stabilizer_flows_inverted_obs_pauli", 64 * L);
+    expect::<L>(
+        data,
+        true,
+        r"
+            OBSERVABLE_INCLUDE(3) X0
+            OBSERVABLE_INCLUDE(2) !X0
+        ",
+        &[
+            "X0 -> obs[3]",
+            "-X0 -> obs[2]",
+            "-X0 -> obs[3]",
+            "X0 -> obs[2]",
+        ],
+        &[1, 1, 0, 0],
+    );
+}
+
+fn case_sample_if_circuit_has_stabilizer_flows_inverted_obs_rec<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.sample_if_circuit_has_stabilizer_flows_inverted_obs_rec", 64 * L);
+    expect::<L>(
+        data,
+        true,
+        r"
+            M !0
+            OBSERVABLE_INCLUDE(3) rec[-1]
+        ",
+        &[
+            "-Z0 -> obs[3]",
+            "Z0 -> obs[3]",
+        ],
+        &[1, 0],
+    );
+}
+
+fn case_check_if_circuit_has_unsigned_stabilizer_flows<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.check_if_circuit_has_unsigned_stabilizer_flows", 64 * L);
+    expect::<L>(
+        data,
+        false,
+        r"
+            R 4
+            CX 0 4 1 4 2 4 3 4
+            M 4
+        ",
+        &[
+            "Z___ -> Z____",
+            "_Z__ -> _Z__",
+            "__Z_ -> __Z_",
+            "___Z -> ___Z",
+            "XX__ -> XX__",
+            "XXXX -> XXXX",
+            "XYZ_ -> XYZ_",
+            "XXX_ -> XXX_",
+            "ZZZZ -> ____ xor rec[-1]",
+            "+___Z -> -___Z",
+            "-___Z -> -___Z",
+            "-___Z -> +___Z",
+        ],
+        &[1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1],
+    );
+}
+
+fn case_check_if_circuit_has_unsigned_stabilizer_flows_historical_failure<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.check_if_circuit_has_unsigned_stabilizer_flows_historical_failure", 64 * L);
+    expect::<L>(
+        data,
+        false,
+        r"
+            CX 0 1
+            S 0
+        ",
+        &[
+            "X_ -> YX",
+            "Y_ -> XX",
+            "X_ -> XX",
+        ],
+        &[1, 1, 0],
+    );
+}
+
+fn case_check_if_circuit_has_unsigned_stabilizer_flows_mzz<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.check_if_circuit_has_unsigned_stabilizer_flows_mzz", 64 * L);
+    expect::<L>(
+        data,
+        false,
+        r"
+            MZZ 0 1
+        ",
+        &[
+            "X0*X1 -> Y0*Y1 xor rec[-1]",
+            "X0*X1 -> Z0*Z1 xor rec[-1]",
+            "X0*X1 -> X0*X1",
+            "Z0 -> Z1 xor rec[-1]",
+            "Z0 -> Z0",
+        ],
+        &[1, 0, 1, 1, 1],
+    );
+}
+
+fn case_has_flow_observable<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("stabilizer_flow.has_flow_observable", 64 * L);
+    expect::<L>(
+        data,
+        false,
+        r"
+            MZZ 0 1
+            OBSERVABLE_INCLUDE(2) rec[-1]
+        ",
+        &[
+            "Z0*Z1 -> obs[2]",
+            "1 -> Z0*Z1 xor obs[2]",
+            "X0*X1 -> X0*X1 xor obs[0]",
+            "X0*X1 -> Y0*Y1 xor obs[2]",
+            "X0*X1 -> Y0*Y1 xor obs[1]",
+            "X0*X1 -> Y0*Y1 xor rec[-1]",
+        ],
+        &[1, 1, 1, 1, 0, 1],
+    );
+    expect::<L>(
+        data,
+        false,
+        r"
+            OBSERVABLE_INCLUDE(3) X0 Y1 Z2
+            OBSERVABLE_INCLUDE(2) Y0
+        ",
+        &[
+            "X0*Y1*Z2 -> obs[3]",
+            "-Y0 -> obs[2]",
+            "Y0 -> obs[3]",
+            "1 -> X0*Y1*Z2 xor obs[3]",
+        ],
+        &[1, 1, 0, 1],
+    );
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    case_sample_if_circuit_has_stabilizer_flows::<1>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows::<2>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows::<4>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_signed_checked::<1>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_signed_checked::<2>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_signed_checked::<4>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_measurements_signed_checked::<1>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_measurements_signed_checked::<2>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_measurements_signed_checked::<4>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_signed_obs::<1>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_signed_obs::<2>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_signed_obs::<4>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_obs::<1>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_obs::<2>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_obs::<4>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_inverted_obs_pauli::<1>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_inverted_obs_pauli::<2>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_inverted_obs_pauli::<4>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_inverted_obs_rec::<1>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_inverted_obs_rec::<2>(t, &data);
+    case_sample_if_circuit_has_stabilizer_flows_inverted_obs_rec::<4>(t, &data);
+    case_check_if_circuit_has_unsigned_stabilizer_flows::<1>(t, &data);
+    case_check_if_circuit_has_unsigned_stabilizer_flows::<2>(t, &data);
+    case_check_if_circuit_has_unsigned_stabilizer_flows::<4>(t, &data);
+    case_check_if_circuit_has_unsigned_stabilizer_flows_historical_failure::<1>(t, &data);
+    case_check_if_circuit_has_unsigned_stabilizer_flows_historical_failure::<2>(t, &data);
+    case_check_if_circuit_has_unsigned_stabilizer_flows_historical_failure::<4>(t, &data);
+    case_check_if_circuit_has_unsigned_stabilizer_flows_mzz::<1>(t, &data);
+    case_check_if_circuit_has_unsigned_stabilizer_flows_mzz::<2>(t, &data);
+    case_check_if_circuit_has_unsigned_stabilizer_flows_mzz::<4>(t, &data);
+    case_has_flow_observable::<1>(t, &data);
+    case_has_flow_observable::<2>(t, &data);
+    case_has_flow_observable::<4>(t, &data);
+}

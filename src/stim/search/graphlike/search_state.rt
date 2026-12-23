@@ -1,0 +1,138 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/graphlike/search_state.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/graphlike/search_state.{h,cc}`. Stim keys a hash map on the canonical state; here the state has
+//! the order of its canonical form and keys a tree map, so there is no `SearchStateHash`.
+
+use std::cmp::Ordering;
+
+use crate::dem::dem_instruction::DemTarget;
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::search::graphlike::edge::{obs_equal, obs_xor, ObsMask};
+use crate::search::graphlike::node::NO_NODE_INDEX;
+
+#[derive(Clone)]
+pub struct SearchState {
+    /// The detection event being moved around in an attempt to remove it (or NO_NODE_INDEX).
+    pub det_active: u64,
+    /// The detection event being left in the same place (or NO_NODE_INDEX).
+    pub det_held: u64,
+    /// The accumulated frame changes from moving the detection events around.
+    pub obs_mask: ObsMask,
+}
+
+impl SearchState {
+    pub fn empty(num_observables: usize) -> SearchState {
+        SearchState { det_active: NO_NODE_INDEX, det_held: NO_NODE_INDEX, obs_mask: ObsMask::new(num_observables) }
+    }
+
+    pub fn new(det_active: u64, det_held: u64, obs_mask: ObsMask) -> SearchState {
+        SearchState { det_active, det_held, obs_mask }
+    }
+
+    pub fn is_undetected(&self) -> bool {
+        self.det_active == self.det_held
+    }
+
+    fn canonical_detectors(&self) -> (u64, u64) {
+        if self.det_active < self.det_held {
+            (self.det_active, self.det_held)
+        } else if self.det_active > self.det_held {
+            (self.det_held, self.det_active)
+        } else {
+            (NO_NODE_INDEX, NO_NODE_INDEX)
+        }
+    }
+
+    pub fn canonical(&self) -> SearchState {
+        let (a, b) = self.canonical_detectors();
+        SearchState { det_active: a, det_held: b, obs_mask: self.obs_mask.clone() }
+    }
+
+    pub fn append_transition_as_error_instruction_to(&self, other: &SearchState, out: &mut DetectorErrorModel) {
+        // Extract detector indices while cancelling duplicates.
+        let mut nodes = [self.det_active, self.det_held, other.det_active, other.det_held, NO_NODE_INDEX];
+        nodes.sort();
+        let mut targets: Vec<DemTarget> = Vec::new();
+        let mut k = 0;
+        while k < 4 {
+            if nodes[k] == nodes[k + 1] {
+                k += 1;
+            } else {
+                targets.push(DemTarget::relative_detector_id(nodes[k]));
+            }
+            k += 1;
+        }
+
+        // Extract logical observable indices.
+        let dif_mask = obs_xor(&self.obs_mask, &other.obs_mask);
+        for k in 0..dif_mask.num_bits_padded() {
+            if dif_mask.get(k) {
+                targets.push(DemTarget::observable_id(k as u64));
+            }
+        }
+
+        out.append_error_instruction(1.0, &targets, "");
+    }
+
+    pub fn str(&self) -> String {
+        let mut out = String::new();
+        if self.is_undetected() {
+            out.push_str("[no symptoms] ");
+        } else {
+            if self.det_active != NO_NODE_INDEX {
+                out.push_str(&format!("D{} ", self.det_active));
+            }
+            if self.det_held != NO_NODE_INDEX {
+                out.push_str(&format!("D{} ", self.det_held));
+            }
+        }
+        for k in 0..self.obs_mask.num_bits_padded() {
+            if self.obs_mask.get(k) {
+                out.push_str(&format!("L{k} "));
+            }
+        }
+        out
+    }
+}
+
+/// Stim's `SearchStateHash`. The search itself keeps its states in an ordered map and never calls this.
+pub fn search_state_hash(v: &SearchState) -> u64 {
+    let c = v.canonical();
+    let mut mask = 0u64;
+    for k in 0..c.obs_mask.num_bits_padded() {
+        if c.obs_mask.get(k) {
+            mask ^= 1u64 << (k % 64);
+        }
+    }
+    c.det_active.wrapping_add(c.det_held.wrapping_shl(32)) ^ mask
+}
+
+impl PartialEq for SearchState {
+    fn eq(&self, other: &SearchState) -> bool {
+        self.canonical_detectors() == other.canonical_detectors() && obs_equal(&self.obs_mask, &other.obs_mask)
+    }
+}
+
+impl Eq for SearchState {}
+
+impl Ord for SearchState {
+    fn cmp(&self, other: &SearchState) -> Ordering {
+        let detectors = self.canonical_detectors().cmp(&other.canonical_detectors());
+        if detectors != Ordering::Equal {
+            return detectors;
+        }
+        if obs_equal(&self.obs_mask, &other.obs_mask) {
+            Ordering::Equal
+        } else if self.obs_mask.less_than(other.obs_mask.word_range_ref(0, other.obs_mask.num_simd_words())) {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    }
+}
+
+impl PartialOrd for SearchState {
+    fn partial_cmp(&self, other: &SearchState) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}

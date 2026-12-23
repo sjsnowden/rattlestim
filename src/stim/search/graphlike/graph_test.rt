@@ -1,0 +1,131 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/graphlike/graph.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/graphlike/graph.test.cc`.
+
+use crate::util_bot::test_util::Runner;
+use crate::search::graphlike::ignore_rule::{IgnoreRule, IGNORE_RULE};
+use crate::dem::detector_error_model::DetectorErrorModel;
+use crate::dem::dem_instruction::{DemInstruction, DemTarget};
+use crate::search::graphlike::{edge::Edge, graph::Graph, node::Node, node::NO_NODE_INDEX};
+use crate::search::graphlike::edge::ObsMask;
+
+fn om(v: u64) -> ObsMask {
+    let mut m = ObsMask::new(64);
+    for k in 0..64 {
+        if (v >> k) & 1 == 1 {
+            m.set(k, true);
+        }
+    }
+    m
+}
+
+fn dem(text: &str) -> DetectorErrorModel {
+    DetectorErrorModel::from_text(text).unwrap()
+}
+
+fn targets(model: &DetectorErrorModel) -> Vec<DemTarget> {
+    let mut out = Vec::new();
+    model.iter_flatten_error_instructions(&mut |e: DemInstruction<'_>| out.extend_from_slice(e.target_data));
+    out
+}
+
+fn n(edges: &[(u64, u64)]) -> Node {
+    Node { edges: edges.iter().map(|&(a, b)| Edge { opposite_node_index: a, crossing_observable_mask: om(b) }).collect() }
+}
+
+pub fn run(t: &mut Runner) {
+    t.start("search_graphlike.DemAdjGraph_equality");
+    equality();
+    t.start("search_graphlike.DemAdjGraph_add_outward_edge");
+    add_outward_edge();
+    t.start("search_graphlike.DemAdjGraph_add_edges_from_targets_with_no_separators");
+    no_separators();
+    t.start("search_graphlike.DemAdjGraph_str");
+    graph_str();
+    t.start("search_graphlike.DemAdjGraph_add_edges_from_separable_targets");
+    separable();
+    t.start("search_graphlike.DemAdjGraph_from_dem");
+    from_dem();
+    t.start("search_graphlike.add_edges_from_separable_targets_ignore");
+    separable_ignore();
+}
+
+fn equality() {
+    assert!(Graph::new(1, 5).equals(&Graph::new(1, 5)));
+    assert!(!Graph::new(1, 5).equals(&Graph::new(2, 5)));
+    assert!(!Graph::new(1, 5).equals(&Graph::new(1, 4)));
+    let a = Graph::new(1, 5);
+    let mut b = Graph::new(1, 5);
+    assert!(a.equals(&b));
+    b.distance_1_error_mask = om(1);
+    assert!(!a.equals(&b));
+}
+
+fn add_outward_edge() {
+    let mut g = Graph::new(3, 64);
+    g.add_outward_edge(1, 2, &om(3));
+    assert!(g.equals(&Graph::from_parts(vec![n(&[]), n(&[(2, 3)]), n(&[])], 64, om(0))));
+    g.add_outward_edge(1, 2, &om(3));
+    assert!(g.equals(&Graph::from_parts(vec![n(&[]), n(&[(2, 3)]), n(&[])], 64, om(0))));
+    g.add_outward_edge(1, 2, &om(4));
+    assert!(g.equals(&Graph::from_parts(vec![n(&[]), n(&[(2, 3), (2, 4)]), n(&[])], 64, om(0))));
+    g.add_outward_edge(2, 1, &om(3));
+    assert!(g.equals(&Graph::from_parts(vec![n(&[]), n(&[(2, 3), (2, 4)]), n(&[(1, 3)])], 64, om(0))));
+    g.add_outward_edge(2, NO_NODE_INDEX, &om(3));
+    assert!(g.equals(&Graph::from_parts(vec![n(&[]), n(&[(2, 3), (2, 4)]), n(&[(1, 3), (NO_NODE_INDEX, 3)])], 64, om(0))));
+}
+
+fn no_separators() {
+    let mut g = Graph::new(4, 64);
+    g.add_edges_from_targets_with_no_separators(&[DemTarget::relative_detector_id(1)], false).unwrap();
+    assert!(g.equals(&Graph::from_parts(vec![n(&[]), n(&[(NO_NODE_INDEX, 0)]), n(&[]), n(&[])], 64, om(0))));
+    g.add_edges_from_targets_with_no_separators(&[DemTarget::relative_detector_id(1), DemTarget::relative_detector_id(3), DemTarget::observable_id(5)], false).unwrap();
+    assert!(g.equals(&Graph::from_parts(vec![n(&[]), n(&[(NO_NODE_INDEX, 0), (3, 32)]), n(&[]), n(&[(1, 32)])], 64, om(0))));
+    g.add_edges_from_targets_with_no_separators(&[DemTarget::observable_id(3), DemTarget::observable_id(7)], false).unwrap();
+    assert!(g.equals(&Graph::from_parts(vec![n(&[]), n(&[(NO_NODE_INDEX, 0), (3, 32)]), n(&[]), n(&[(1, 32)])], 64, om(136))));
+    let mut same_g = g.clone();
+    let too_big = [DemTarget::relative_detector_id(1), DemTarget::relative_detector_id(2), DemTarget::relative_detector_id(3)];
+    assert!(same_g.add_edges_from_targets_with_no_separators(&too_big, false).is_err());
+    assert!(g.equals(&same_g));
+    same_g.add_edges_from_targets_with_no_separators(&too_big, true).unwrap();
+    assert!(g.equals(&same_g));
+}
+
+fn graph_str() {
+    let g = Graph::from_parts(vec![n(&[]), n(&[(NO_NODE_INDEX, 0), (3, 32)]), n(&[]), n(&[(1, 32)])], 64, om(0));
+    assert!(g.str() == "0:\n1:\n    [boundary]\n    D3 L5\n2:\n3:\n    D1 L5\n");
+}
+
+fn separable() {
+    let mut g = Graph::new(4, 64);
+    g.add_edges_from_separable_targets(&[DemTarget::relative_detector_id(1), DemTarget::separator(), DemTarget::relative_detector_id(1), DemTarget::relative_detector_id(2), DemTarget::observable_id(4)], false).unwrap();
+    assert!(g.equals(&Graph::from_parts(vec![n(&[]), n(&[(NO_NODE_INDEX, 0), (2, 16)]), n(&[(1, 16)]), n(&[])], 64, om(0))));
+}
+
+fn from_dem() {
+    let model = dem("error(0.1) D0\nrepeat 3 {\n    error(0.1) D0 D1\n    shift_detectors 1\n}\nerror(0.1) D0 L7\nerror(0.1) D2 ^ D3 D4 L2\ndetector D5\n");
+    let want = Graph::from_parts(vec![n(&[(NO_NODE_INDEX, 0), (1, 0)]), n(&[(0, 0), (2, 0)]), n(&[(1, 0), (3, 0)]), n(&[(2, 0), (NO_NODE_INDEX, 128)]), n(&[]), n(&[(NO_NODE_INDEX, 0)]), n(&[(7, 4)]), n(&[(6, 4)]), n(&[])], 8, om(0));
+    assert!(Graph::from_dem(&model, false).unwrap().equals(&want));
+}
+
+fn separable_ignore() {
+    let mut actual = Graph::new(10, 64);
+    let mut expected = Graph::new(10, 64);
+    let d = targets(&dem("error(0.125) D0 ^ D4 D6\n"));
+    assert!(actual.equals(&expected));
+    actual.add_edges_from_separable_targets(&d, true).unwrap();
+    // Stim's assertion is that nothing is added. A build with the documented rule adds what the call below adds.
+    let mut documented = Graph::new(10, 64);
+    documented.add_outward_edge(4, 6, &om(0));
+    documented.add_outward_edge(6, 4, &om(0));
+    documented.add_outward_edge(0, NO_NODE_INDEX, &om(0));
+    match IGNORE_RULE {
+        IgnoreRule::AsStim => assert!(actual.equals(&expected)),
+        IgnoreRule::AsDocumented => assert!(actual.equals(&documented)),
+    }
+    actual.add_edges_from_separable_targets(&d, false).unwrap();
+    expected.add_outward_edge(4, 6, &om(0));
+    expected.add_outward_edge(6, 4, &om(0));
+    expected.add_outward_edge(0, NO_NODE_INDEX, &om(0));
+    assert!(actual.equals(&expected));
+}

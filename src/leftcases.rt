@@ -1,0 +1,399 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! `rattlestim leftcases` answers the library cases of row 7 of `check_cli.sh` (`check/cli_rows.py`): one case a
+//! line, tab separated, newlines written as byte 1; one line of answer each. A refusal is `error`.
+
+use std::io::{Read, Write};
+
+use stim::circuit::circuit::Circuit;
+use stim::dem::detector_error_model::DetectorErrorModel;
+use stim::gates::gate_type::GATE_IS_UNITARY;
+use stim::gates::gates::GateDataMap;
+use stim::circuit::circuit_instruction::CircuitStats;
+use stim::circuit::gate_target::{target_combined_paulis, GateTarget};
+use stim::mem::simd_bit_table::SimdBitTable;
+use stim::simulators::frame_simulator::FrameSimulator;
+use stim::stabilizers::clifford_string::CliffordString;
+use stim::stabilizers::flex_pauli_string::{FlexPauliString, Phase};
+use stim::stabilizers::pauli_string::PauliString;
+use stim::stabilizers::tableau::Tableau;
+use stim::util_bot::mt19937_64::Mt19937_64;
+
+/// A coordinate as Python writes it: whole numbers without a point.
+fn number(x: f64) -> String {
+    if x == x.floor() && x.abs() < 1e15 {
+        format!("{}", x as i64)
+    } else {
+        format!("{x}")
+    }
+}
+
+fn coordinates<'a, I: Iterator<Item = (&'a u64, &'a Vec<f64>)>>(items: I) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for (k, v) in items {
+        let values: Vec<String> = v.iter().map(|&x| number(x)).collect();
+        out.push(format!("{k}:{}", values.join(",")));
+    }
+    out.join(";")
+}
+
+fn int(text: &str) -> Result<i64, String> {
+    text.parse::<i64>().map_err(|_| "not a number".to_string())
+}
+
+fn answer(data: &GateDataMap, op: &str, a: &[String]) -> Result<String, String> {
+    let circuit = |k: usize| Circuit::from_text(data, &a[k]);
+    let model = |k: usize| DetectorErrorModel::from_text(&a[k]);
+    Ok(match op {
+        "gate_tableau" => {
+            let gate = data.at(&a[0]).ok_or_else(|| "no gate".to_string())?;
+            // Stim's Python gives None for what is not unitary and raises for a unitary gate with no tableau.
+            if gate.flags & GATE_IS_UNITARY == 0 {
+                "none".to_string()
+            } else {
+                gate.tableau::<4>()?.str()
+            }
+        }
+        "gate_flows" => {
+            let gate = data.at(&a[0]).ok_or_else(|| "no gate".to_string())?;
+            let flows = gate.flows::<4>()?;
+            if flows.is_empty() {
+                "none".to_string()
+            } else {
+                flows.iter().map(|f| f.str()).collect::<Vec<String>>().join("\n")
+            }
+        }
+        "c_add" => {
+            let mut x = circuit(0)?;
+            x.append(data, &circuit(1)?);
+            x.str(data)
+        }
+        "c_mul" => circuit(0)?.repeated(int(&a[1])? as u64)?.str(data),
+        "c_slice" => circuit(0)?.py_get_slice(int(&a[1])?, int(&a[2])?, int(&a[3])?).str(data),
+        "c_counts" => {
+            let x = circuit(0)?;
+            format!(
+                "{} {} {} {} {}",
+                x.count_measurements(data),
+                x.count_detectors(data),
+                x.count_observables(data),
+                x.count_ticks(data),
+                x.count_sweep_bits(data)
+            )
+        }
+        "c_coords" => {
+            let x = circuit(0)?;
+            let all: Vec<u64> = (0..x.count_detectors(data)).collect();
+            coordinates(x.get_detector_coordinates(data, &all)?.iter())
+        }
+        "c_without_tags" => circuit(0)?.without_tags(data)?.str(data),
+        "c_insert" => {
+            let mut x = circuit(0)?;
+            let piece = Circuit::from_text(data, &a[2])?;
+            x.safe_insert(data, int(&a[1])? as usize, piece.operations[0].view())?;
+            x.str(data)
+        }
+        "c_insert_circuit" => {
+            let mut x = circuit(0)?;
+            x.safe_insert_circuit(data, int(&a[1])? as usize, &circuit(2)?)?;
+            x.str(data)
+        }
+        "c_pop" => {
+            let mut x = circuit(0)?;
+            let popped = x.pop(int(&a[1])?)?;
+            format!("{}\n--\n{}", popped.str(data), x.str(data))
+        }
+        "c_flattened" => circuit(0)?.flattened(data)?.str(data),
+        "c_approx" => {
+            let tolerance = a[2].parse::<f64>().map_err(|_| "not a number".to_string())?;
+            let same = circuit(0)?.approx_equals(&circuit(1)?, tolerance);
+            (if same { "True" } else { "False" }).to_string()
+        }
+        "c_signs" => {
+            let (d, o) = stim::cmd::command_sample::reference_detector_and_observable_signs(data, &circuit(0)?)?;
+            let bits = |v: &[bool]| v.iter().map(|&b| if b { '1' } else { '0' }).collect::<String>();
+            format!("{} {}", bits(&d), bits(&o))
+        }
+        "d_add" => model(0)?.add(&model(1)?).text(),
+        "d_mul" => model(0)?.mul(int(&a[1])? as u64).text(),
+        "d_slice" => model(0)?.py_get_slice(int(&a[1])?, int(&a[2])?, int(&a[3])?).text(),
+        "d_without_tags" => model(0)?.without_tags().text(),
+        "d_coords" => {
+            let x = model(0)?;
+            let all: Vec<u64> = (0..x.count_detectors()).collect();
+            coordinates(x.get_detector_coordinates(&all)?.iter())
+        }
+        "c_insert_block" => {
+            let mut x = circuit(0)?;
+            x.safe_insert_repeat_block(int(&a[1])? as usize, int(&a[2])? as u64, &circuit(3)?, &a[4])?;
+            x.str(data)
+        }
+        "c_append_block" => {
+            let mut x = circuit(0)?;
+            x.append_repeat_block(int(&a[1])? as u64, circuit(2)?, &a[3])?;
+            x.str(data)
+        }
+        "c_append_text" => {
+            let mut x = circuit(0)?;
+            x.append_from_text(data, &a[1])?;
+            x.str(data)
+        }
+        "c_append_self" => {
+            let mut x = circuit(0)?;
+            x.append_self(data);
+            x.str(data)
+        }
+        "c_insert_self" => {
+            let mut x = circuit(0)?;
+            let copy = x.clone();
+            x.safe_insert_circuit(data, int(&a[1])? as usize, &copy)?;
+            x.str(data)
+        }
+        "c_clear" => {
+            let mut x = circuit(0)?;
+            x.clear();
+            x.append_from_text(data, &a[1])?;
+            x.str(data)
+        }
+        // A carriage return travels as byte 2.
+        "c_from_file" => Circuit::from_file(data, &a[0])?.str(data),
+        "d_from_file" => DetectorErrorModel::from_file(&a[0])?.text(),
+        "c_to_file" => {
+            circuit(0)?.to_file(data, &a[1])?;
+            let written = std::fs::read_to_string(&a[1]).map_err(|_| "unreadable".to_string())?;
+            let again = Circuit::from_file(data, &a[1])?;
+            format!("{}{}", again.equals(&circuit(0)?), written)
+        }
+        "d_to_file" => {
+            model(0)?.to_file(&a[1])?;
+            let written = std::fs::read_to_string(&a[1]).map_err(|_| "unreadable".to_string())?;
+            let again = DetectorErrorModel::from_file(&a[1])?;
+            format!("{}{}", again.approx_equals(&model(0)?, 0.0), written)
+        }
+        "d_append_self" => {
+            let x = model(0)?;
+            x.add(&x).text()
+        }
+        "p_matrix" => matrix_str(&FlexPauliString::<4>::from_text(&a[0])?.to_unitary_matrix(a[1] == "little")?),
+        "p_from_matrix" => {
+            let matrix = read_matrix(&a[0])?;
+            FlexPauliString::<4>::from_unitary_matrix(&matrix, a[1] == "little", a[2] == "1")?.str()
+        }
+        "p_extended" => {
+            let x = FlexPauliString::<4>::from_text(&a[0])?;
+            let y = FlexPauliString::<4>::from_text(&a[1])?;
+            let (phase, value) = x.extended_product(&y);
+            if phase != Phase::One {
+                return Err("a phase".to_string());
+            }
+            format!("1 {}", value.str())
+        }
+        "p_concat" => {
+            let mut x = FlexPauliString::<4>::from_text(&a[0])?;
+            x.concat_assign(&FlexPauliString::<4>::from_text(&a[1])?);
+            x.str()
+        }
+        "p_repeat" => {
+            let mut x = FlexPauliString::<4>::from_text(&a[0])?;
+            x.repeat_assign(int(&a[1])? as usize);
+            x.str()
+        }
+        "p_divide" => {
+            let mut x = FlexPauliString::<4>::from_text(&a[0])?;
+            x.divide_assign(match a[1].as_str() {
+                "1" => Phase::One,
+                "-1" => Phase::MinusOne,
+                "i" => Phase::I,
+                _ => Phase::MinusI,
+            });
+            x.str()
+        }
+        "p_after" | "p_before" => {
+            let p = PauliString::<4>::from_str(&a[0])?;
+            let c = Circuit::from_text(data, &a[1])?;
+            let inst = c.operations[0].view();
+            let r = if op == "p_after" {
+                p.view().after_instruction(data, &inst)?
+            } else {
+                p.view().before_instruction(data, &inst)?
+            };
+            r.str()
+        }
+        "cliff_times" => {
+            let parse = |text: &str| -> Result<CliffordString<4>, String> {
+                let names: Vec<&str> = text.split(' ').collect();
+                let mut out = CliffordString::new(names.len());
+                for (k, name) in names.iter().enumerate() {
+                    out.set_gate_at(data, k, data.at(name).ok_or_else(|| "no gate".to_string())?.id)?;
+                }
+                Ok(out)
+            };
+            let mut x = parse(&a[1])?;
+            x.inplace_left_mul_by(&parse(&a[0])?);
+            x.py_repr(data)
+        }
+        "p_indices" => {
+            let p = PauliString::<4>::from_str(&a[0])?;
+            p.view().pauli_indices(&a[1])?.iter().map(|q| q.to_string()).collect::<Vec<_>>().join(" ")
+        }
+        "d_groups" => {
+            let m = model(0)?;
+            let mut groups = Vec::new();
+            m.instructions[0].view().for_separated_targets(|g| {
+                groups.push(g.iter().map(|t| t.text()).collect::<Vec<_>>().join(" "));
+            });
+            groups.join(";")
+        }
+        "c_groups" => {
+            let c = circuit(0)?;
+            let inst = c.operations.first().ok_or_else(|| "empty".to_string())?;
+            inst.view()
+                .target_groups(data)?
+                .iter()
+                .map(|g| g.iter().map(|t| t.repr()).collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+                .join(";")
+        }
+        "t_conj" => {
+            let list = |text: &str| -> Result<Vec<PauliString<4>>, String> {
+                text.split(' ').filter(|s| !s.is_empty()).map(PauliString::from_str).collect()
+            };
+            Tableau::from_conjugated_generators(&list(&a[0])?, &list(&a[1])?)?.str()
+        }
+        "g_unitary" => {
+            let gate = data.at(&a[0]).ok_or_else(|| "no gate".to_string())?;
+            // Stim's Python gives None for a gate with no matrix, where `unitary` refuses it.
+            if gate.flags & GATE_IS_UNITARY == 0 || gate.unitary().is_err() {
+                "none".to_string()
+            } else {
+                gate.unitary()?
+                    .iter()
+                    .map(|row| row.iter().map(|&(x, y)| format!("{},{}", decimals(x), decimals(y))).collect::<Vec<_>>().join(" "))
+                    .collect::<Vec<_>>()
+                    .join(";")
+            }
+        }
+        "g_aliases" => data.aliases(data.at(&a[0]).ok_or_else(|| "no gate".to_string())?).join(" "),
+        "g_inverse" => data.generalized_inverse(data.at(&a[0]).ok_or_else(|| "no gate".to_string())?).name.to_string(),
+        "all_cliffords" => CliffordString::<4>::all_cliffords_string(data)?.py_str(data),
+        "combined" => {
+            let mut targets = Vec::new();
+            for word in a[0].split(' ').filter(|s| !s.is_empty()) {
+                targets.push(GateTarget::from_target_str(word)?);
+            }
+            target_combined_paulis(&targets, a[1] == "1")?.iter().map(|t| t.repr()).collect::<Vec<_>>().join(" ")
+        }
+        "frame" => frames(data, &a[0], int(&a[1])? as usize, &a[2])?,
+        _ => return Err(format!("unknown case {op}")),
+    })
+}
+
+fn decimals(x: f32) -> String {
+    let text = format!("{x:.4}");
+    if text == "-0.0000" {
+        "0.0000".to_string()
+    } else {
+        text
+    }
+}
+
+fn matrix_str(matrix: &[Vec<(f32, f32)>]) -> String {
+    matrix
+        .iter()
+        .map(|row| {
+            row.iter().map(|&(x, y)| format!("{},{}", number(x as f64), number(y as f64))).collect::<Vec<_>>().join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn read_matrix(text: &str) -> Result<Vec<Vec<(f32, f32)>>, String> {
+    let bad = |_| "not a number".to_string();
+    let mut out = Vec::new();
+    for row in text.split(';') {
+        let mut cells = Vec::new();
+        for cell in row.split(' ').filter(|s| !s.is_empty()) {
+            let (x, y) = cell.split_once(',').ok_or_else(|| "not an entry".to_string())?;
+            cells.push((x.parse::<f32>().map_err(bad)?, y.parse::<f32>().map_err(bad)?));
+        }
+        out.push(cells);
+    }
+    Ok(out)
+}
+
+/// One run of the frame simulator with no randomness, as Stim's `FlipSimulator` with stabilizer randomization off.
+/// The steps are separated by byte 3; the frames and records of a few shots are the answer.
+fn frames(data: &GateDataMap, shots: &str, batch: usize, steps: &str) -> Result<String, String> {
+    let qubits = 4usize;
+    let stats = CircuitStats { num_qubits: qubits as u32, max_lookback: 64, ..CircuitStats::default() };
+    let mut sim: FrameSimulator<'_, 4> = FrameSimulator::new(data, stats, batch, Mt19937_64::new(1));
+    sim.guarantee_anticommutation_via_frame_randomization = false;
+    for step in steps.split('\u{3}') {
+        let (kind, rest) = step.split_once(':').ok_or_else(|| "no step".to_string())?;
+        let words: Vec<&str> = rest.split(':').collect();
+        match kind {
+            "do" => Circuit::from_text(data, rest)?.for_each_operation(&mut |op| sim.safe_do_instruction(op)),
+            "set" => {
+                let q = int(words[1])? as usize;
+                let shot = int(words[2])? as usize;
+                let mut frame = sim.get_frame(shot);
+                frame.xs.set(q, words[0] == "X" || words[0] == "Y");
+                frame.zs.set(q, words[0] == "Z" || words[0] == "Y");
+                sim.set_frame(shot, frame.view());
+            }
+            "flip" => sim.set_pauli_flip(int(words[0])? as u8, int(words[1])?, int(words[2])?)?,
+            "bcast" => {
+                let every = int(words[1])? as usize;
+                let p = words[2].parse::<f64>().map_err(|_| "not a number".to_string())?;
+                let mut mask = SimdBitTable::<4>::new(qubits, batch);
+                for q in 0..qubits {
+                    for s in 0..batch {
+                        mask.set(q, s, (q * 7 + s * 13) % every == 0);
+                    }
+                }
+                sim.broadcast_pauli_errors(int(words[0])? as u8, &mask, qubits, p)?;
+            }
+            "meas" => {
+                let count = int(words[0])? as usize;
+                let every = int(words[1])? as usize;
+                let mut flips = SimdBitTable::<4>::new(count, batch);
+                for k in 0..count {
+                    for s in 0..batch {
+                        flips.set(k, s, (k * 5 + s * 3) % every == 0);
+                    }
+                }
+                sim.append_measurement_flips(&flips, count);
+            }
+            _ => return Err("unknown step".to_string()),
+        }
+    }
+    let bit = |b: bool| if b { '1' } else { '0' };
+    let mut out = Vec::new();
+    for word in shots.split(' ') {
+        let shot = int(word)? as usize;
+        let m: String = (0..sim.m_record.stored).map(|k| bit(sim.m_record.storage.get(k, shot))).collect();
+        let d: String = (0..sim.det_record.stored).map(|k| bit(sim.det_record.storage.get(k, shot))).collect();
+        out.push(format!("{shot} {} {m} {d}", sim.get_frame(shot).str()));
+    }
+    Ok(out.join("\n"))
+}
+
+pub fn run() {
+    let data = GateDataMap::new();
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        eprintln!("can't read standard input");
+        std::process::exit(1);
+    }
+    let mut out = String::new();
+    for line in input.lines() {
+        let mut parts = line.split('\t').map(|p| p.replace('\u{1}', "\n").replace('\u{2}', "\r"));
+        let op = parts.next().unwrap_or_default();
+        let args: Vec<String> = parts.collect();
+        let text = answer(&data, &op, &args).unwrap_or_else(|_| "error".to_string());
+        out.push_str(&text.replace('\n', "\u{1}").replace('\r', "\u{2}"));
+        out.push('\n');
+    }
+    if std::io::stdout().write_all(out.as_bytes()).is_err() {
+        std::process::exit(1);
+    }
+}

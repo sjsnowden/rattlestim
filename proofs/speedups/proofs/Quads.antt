@@ -1,0 +1,445 @@
+-- Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+-- Two exchanges done together, on four rows `s` apart at a time, are the two exchanges done one after the other.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], bit_and, cond, eqb, false, inl, inr, length, refl, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌, ◌++◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_elements
+from Rattle.speedups.crate.proofs.Exchange use
+    Exchanged, Outside, Splits, at_high, at_low, exchange_at, exchanged_all, same_row
+from Rattle.core.specs.Numbers.Simd use Picks, in_turn
+from Rattle.speedups.crate.proofs.Facts use got, same_value
+from Rattle.speedups.specs use Word, exchange_rows, lanes_exchanged_upto, steps
+from native.Bits use bit_and-two-pow, test_bit, test_bit_def, two-pow-pos
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length-set, set
+from native.Nat use add-mul-mod_self_right, div-eq_of_lt, mod-add-div', mod-eq_of_lt, mod-lt, mul-add-div_right, mul-le-mul_right, pow-suc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Which rows go together
+
+-- The number of the four that row `r` is one of.
+abbrev pub own : (s r : ℕ) → ℕ
+own s r = r / (4 * s) * s + r % s
+
+pub record Corners (s size n k : ℕ) : Type 0 where
+  pub inside : k + 3 * s < size
+  pub own_0 : own s k ≡ n
+  pub own_1 : own s (k + s) ≡ n
+  pub own_2 : own s (k + 2 * s) ≡ n
+  pub own_3 : own s (k + 3 * s) ≡ n
+  pub which : (r : ℕ) → own s r ≡ n → (r ≡ k) ⊎ (r ≡ k + s) ⊎ (r ≡ k + 2 * s) ⊎ (r ≡ k + 3 * s)
+  pub low_0 : bit_and k s ≡ 0
+  pub high_1 : bit_and (k + s) s ≢ 0
+  pub low_2 : bit_and (k + 2 * s) s ≡ 0
+  pub high_3 : bit_and (k + 3 * s) s ≢ 0
+  pub low_0' : bit_and k (2 * s) ≡ 0
+  pub low_1' : bit_and (k + s) (2 * s) ≡ 0
+  pub high_2' : bit_and (k + 2 * s) (2 * s) ≢ 0
+  pub high_3' : bit_and (k + 3 * s) (2 * s) ≢ 0
+
+low_bit : (e k : ℕ) → k / 2 ^ e % 2 ≡ 0 → bit_and k (2 ^ e) ≡ 0
+low_bit e k is = go (test_bit k e) refl
+  where
+    go : (b : Bool) → test_bit k e ≡ b → bit_and k (2 ^ e) ≡ 0
+    go true set_ = absurd (grind only (is, set_, test_bit_def k e))
+    go false clear_ = grind only (bit_and-two-pow e k, clear_)
+
+high_bit : (e k : ℕ) → k / 2 ^ e % 2 ≡ 1 → bit_and k (2 ^ e) ≢ 0
+high_bit e k is none = go (test_bit k e) refl
+  where
+    go : (b : Bool) → test_bit k e ≡ b → ⊥
+    go true set_ = grind only (none, bit_and-two-pow e k, set_, two-pow-pos e)
+    go false clear_ = grind only (is, clear_, test_bit_def k e)
+
+abbrev pub Step : ℕ → Type 0
+Step s = (s ≡ 1) ⊎ (s ≡ 4) ⊎ (s ≡ 16) ⊎ (s ≡ 64)
+
+pub corners : (s c n k : ℕ) → Step s → n < c * s → k ≡ n + 3 * (n - n % s) → Corners s (4 * s * c) n k
+corners s c n k (inl is) = subst (λ s. n < c * s → k ≡ n + 3 * (n - n % s) → Corners s (4 * s * c) n k) (sym is)
+  λ below at. record {
+    inside = omega only (below, at);
+    own_0 = omega only at; own_1 = omega only at; own_2 = omega only at; own_3 = omega only at;
+    which = λ r mine. omega only (mine, at);
+    low_0 = low_bit 0 k (omega only at); high_1 = high_bit 0 (k + 1) (omega only at);
+    low_2 = low_bit 0 (k + 2) (omega only at); high_3 = high_bit 0 (k + 3) (omega only at);
+    low_0' = low_bit 1 k (omega only at); low_1' = low_bit 1 (k + 1) (omega only at);
+    high_2' = high_bit 1 (k + 2) (omega only at); high_3' = high_bit 1 (k + 3) (omega only at);
+  }
+corners s c n k (inr (inl is)) = subst (λ s. n < c * s → k ≡ n + 3 * (n - n % s) → Corners s (4 * s * c) n k) (sym is)
+  λ below at. record {
+    inside = omega only (below, at);
+    own_0 = omega only at; own_1 = omega only at; own_2 = omega only at; own_3 = omega only at;
+    which = λ r mine. omega only (mine, at);
+    low_0 = low_bit 2 k (omega only at); high_1 = high_bit 2 (k + 4) (omega only at);
+    low_2 = low_bit 2 (k + 8) (omega only at); high_3 = high_bit 2 (k + 12) (omega only at);
+    low_0' = low_bit 3 k (omega only at); low_1' = low_bit 3 (k + 4) (omega only at);
+    high_2' = high_bit 3 (k + 8) (omega only at); high_3' = high_bit 3 (k + 12) (omega only at);
+  }
+corners s c n k (inr (inr (inl is))) = subst (λ s. n < c * s → k ≡ n + 3 * (n - n % s) → Corners s (4 * s * c) n k) (sym is)
+  λ below at. record {
+    inside = omega only (below, at);
+    own_0 = omega only at; own_1 = omega only at; own_2 = omega only at; own_3 = omega only at;
+    which = λ r mine. omega only (mine, at);
+    low_0 = low_bit 4 k (omega only at); high_1 = high_bit 4 (k + 16) (omega only at);
+    low_2 = low_bit 4 (k + 32) (omega only at); high_3 = high_bit 4 (k + 48) (omega only at);
+    low_0' = low_bit 5 k (omega only at); low_1' = low_bit 5 (k + 16) (omega only at);
+    high_2' = high_bit 5 (k + 32) (omega only at); high_3' = high_bit 5 (k + 48) (omega only at);
+  }
+corners s c n k (inr (inr (inr is))) = subst (λ s. n < c * s → k ≡ n + 3 * (n - n % s) → Corners s (4 * s * c) n k) (sym is)
+  λ below at. record {
+    inside = omega only (below, at);
+    own_0 = omega only at; own_1 = omega only at; own_2 = omega only at; own_3 = omega only at;
+    which = λ r mine. omega only (mine, at);
+    low_0 = low_bit 6 k (omega only at); high_1 = high_bit 6 (k + 64) (omega only at);
+    low_2 = low_bit 6 (k + 128) (omega only at); high_3 = high_bit 6 (k + 192) (omega only at);
+    low_0' = low_bit 7 k (omega only at); low_1' = low_bit 7 (k + 64) (omega only at);
+    high_2' = high_bit 7 (k + 128) (omega only at); high_3' = high_bit 7 (k + 192) (omega only at);
+  }
+
+-- Every row belongs to one of the fours that the loop goes through.
+pub owned : (s c r : ℕ) → Step s → r < 4 * s * c → own s r < c * s
+owned s c r (inl is) = subst (λ s. r < 4 * s * c → own s r < c * s) (sym is) λ below. omega only below
+owned s c r (inr (inl is)) = subst (λ s. r < 4 * s * c → own s r < c * s) (sym is) λ below. omega only below
+owned s c r (inr (inr (inl is))) = subst (λ s. r < 4 * s * c → own s r < c * s) (sym is) λ below. omega only below
+owned s c r (inr (inr (inr is))) = subst (λ s. r < 4 * s * c → own s r < c * s) (sym is) λ below. omega only below
+
+-- ---- The loop
+
+-- The first `n` fours of rows are what `target` says, and the rest are as before.
+pub record Placed {A : Type 0} (none : A) (target : ℕ → A) (s size start stride n : ℕ) (before now : List A) : Type 0 where
+  pub sizes : length now ≡ length before
+  pub done : (r : ℕ) → r < size → own s r < n → get_or now (start + r * stride) none ≡ target r
+  pub todo : (r : ℕ) → r < size → n ≤ own s r
+      → get_or now (start + r * stride) none ≡ get_or before (start + r * stride) none
+  pub frame : (p : ℕ) → Outside size start stride p → get_or now p none ≡ get_or before p none
+
+pub placed_none : {A : Type 0} {none : A} {target : ℕ → A} {s size start stride : ℕ} {before : List A}
+    → Placed none target s size start stride 0 before before
+placed_none = record {
+  sizes = refl;
+  done = λ _ _ none_yet. absurd (omega only none_yet);
+  todo = λ _ _ _. refl;
+  frame = λ _ _. refl;
+}
+
+abbrev pub set_four : {A : Type 0} → (i j k l : ℕ) → (a b c d : A) → List A → List A
+set_four i j k l a b c d rows = set (set (set (set rows i a) j b) k c) l d
+
+pub placed_next : {A : Type 0} {none : A} {target : ℕ → A} {s size start stride n k : ℕ} {before now : List A}
+    {a b c d : A}
+    → Corners s size n k → 0 < s → 0 < stride → start + (k + 3 * s) * stride < length before
+    → Placed none target s size start stride n before now
+    → a ≡ target k → b ≡ target (k + s) → c ≡ target (k + 2 * s) → d ≡ target (k + 3 * s)
+    → Placed none target s size start stride (suc n) before
+        (set_four (start + k * stride) (start + (k + s) * stride) (start + (k + 2 * s) * stride)
+          (start + (k + 3 * s) * stride) a b c d now)
+placed_next {A} {none} {target} {s} {size} {start} {stride} {n} {k} {before} {now} {a} {b} {c} {d}
+    four gap some fits was a_is b_is c_is d_is = record {
+  sizes = length-set _ _ _ ∙ length-set _ _ _ ∙ length-set _ _ _ ∙ length-set _ _ _ ∙ was.sizes;
+  done = λ r below earlier. elim (ℕ_discrete (own s r) n) [
+    | yes mine ↦ elim (four.which r mine) [
+      | inl is ↦ new r k a is first ∙ a_is ∙ ap target (sym is)
+      | inr (inl is) ↦ new r (k + s) b is second ∙ b_is ∙ ap target (sym is)
+      | inr (inr (inl is)) ↦ new r (k + 2 * s) c is third ∙ c_is ∙ ap target (sym is)
+      | inr (inr (inr is)) ↦ new r (k + 3 * s) d is fourth ∙ d_is ∙ ap target (sym is)
+    ]
+    | no other ↦ others r below other ∙ was.done r below (omega only (earlier, other))
+  ];
+  todo = λ r below later.
+    others r below (λ same. omega only (same, later)) ∙ was.todo r below (omega only later);
+  frame = λ p out. kept p (out k (omega only four.inside)) (out (k + s) (omega only four.inside))
+      (out (k + 2 * s) (omega only four.inside)) (out (k + 3 * s) four.inside)
+    ∙ was.frame p out;
+}
+  where
+    at : ℕ → ℕ
+    at r = start + r * stride
+    next : List A
+    next = set_four (at k) (at (k + s)) (at (k + 2 * s)) (at (k + 3 * s)) a b c d now
+    there : (r : ℕ) → r ≤ k + 3 * s → at r < length now
+    there r below = let most : r * stride ≤ (k + 3 * s) * stride = mul-le-mul_right stride (omega only below) in
+      omega only (most, fits, was.sizes)
+    distinct : (r q : ℕ) → r ≢ q → at r ≢ at q
+    distinct r q apart same = apart (same_row start stride r q some same)
+    new : (r q : ℕ) (x : A) → r ≡ q → get_or next (at q) none ≡ x → get_or next (at r) none ≡ x
+    new r q x is have = ap (λ r. get_or next (at r) none) is ∙ have
+    one : List A
+    one = set now (at k) a
+    two : List A
+    two = set one (at (k + s)) b
+    three : List A
+    three = set two (at (k + 2 * s)) c
+    fourth : get_or next (at (k + 3 * s)) none ≡ d
+    fourth = get_or-set_same three _ d none (omega only (there (k + 3 * s) omega,
+      length-set two (at (k + 2 * s)) c, length-set one (at (k + s)) b, length-set now (at k) a))
+    third : get_or next (at (k + 2 * s)) none ≡ c
+    third = get_or-set-ne three _ _ d none (distinct _ _ (omega only gap))
+      ∙ get_or-set_same two _ c none (omega only (there (k + 2 * s) omega,
+        length-set one (at (k + s)) b, length-set now (at k) a))
+    second : get_or next (at (k + s)) none ≡ b
+    second = get_or-set-ne three _ _ d none (distinct _ _ (omega only gap))
+      ∙ get_or-set-ne two _ _ c none (distinct _ _ (omega only gap))
+      ∙ get_or-set_same one _ b none (omega only (there (k + s) omega, length-set now (at k) a))
+    first : get_or next (at k) none ≡ a
+    first = get_or-set-ne three _ _ d none (distinct _ _ (omega only gap))
+      ∙ get_or-set-ne two _ _ c none (distinct _ _ (omega only gap))
+      ∙ get_or-set-ne one _ _ b none (distinct _ _ (omega only gap))
+      ∙ get_or-set_same now _ a none (there k omega)
+    kept : (p : ℕ) → p ≢ at k → p ≢ at (k + s) → p ≢ at (k + 2 * s) → p ≢ at (k + 3 * s)
+        → get_or next p none ≡ get_or now p none
+    kept p not_0 not_1 not_2 not_3 =
+      get_or-set-ne three _ p d none (λ same. not_3 (sym same))
+      ∙ get_or-set-ne two _ p c none (λ same. not_2 (sym same))
+      ∙ get_or-set-ne one _ p b none (λ same. not_1 (sym same))
+      ∙ get_or-set-ne now _ p a none (λ same. not_0 (sym same))
+    others : (r : ℕ) → r < size → own s r ≢ n → get_or next (at r) none ≡ get_or now (at r) none
+    others r _ other = kept (at r)
+      (distinct r k (λ same. other (ap (own s) same ∙ four.own_0)))
+      (distinct r (k + s) (λ same. other (ap (own s) same ∙ four.own_1)))
+      (distinct r (k + 2 * s) (λ same. other (ap (own s) same ∙ four.own_2)))
+      (distinct r (k + 3 * s) (λ same. other (ap (own s) same ∙ four.own_3)))
+
+-- ---- What the two exchanges make of a row
+
+abbrev pub twice : {A : Type 0} → (none : A) → (f g f' g' : A → A → A) → (s start stride : ℕ) → List A → ℕ → A
+twice none f g f' g' s start stride before =
+  exchange_at f' g' (2 * s) (exchange_at f g s (λ r. get_or before (start + r * stride) none))
+
+mod _ {A : Type 0} (f g f' g' : A → A → A) (s size n k : ℕ) (rows : ℕ → A) (four : Corners s size n k) where
+  once : ℕ → A
+  once = exchange_at f g s rows
+  back : (r r' : ℕ) → r ≡ r' → rows r ≡ rows r'
+  back r r' is = ap rows is
+  once_0 : exchange_at f g s rows k ≡ f (rows k) (rows (k + s))
+  once_0 = at_low f g s rows k four.low_0
+  once_1 : exchange_at f g s rows (k + s) ≡ g (rows k) (rows (k + s))
+  once_1 = at_high f g s rows (k + s) four.high_1 ∙ ap (λ r. g (rows r) (rows (k + s))) omega
+  once_2 : exchange_at f g s rows (k + 2 * s) ≡ f (rows (k + 2 * s)) (rows (k + 3 * s))
+  once_2 = at_low f g s rows (k + 2 * s) four.low_2 ∙ ap (λ r. f (rows (k + 2 * s)) (rows r)) omega
+  once_3 : exchange_at f g s rows (k + 3 * s) ≡ g (rows (k + 2 * s)) (rows (k + 3 * s))
+  once_3 = at_high f g s rows (k + 3 * s) four.high_3 ∙ ap (λ r. g (rows r) (rows (k + 3 * s))) omega
+
+  pub twice_0 : exchange_at f' g' (2 * s) (exchange_at f g s rows) k
+      ≡ f' (f (rows k) (rows (k + s))) (f (rows (k + 2 * s)) (rows (k + 3 * s)))
+  twice_0 = at_low f' g' (2 * s) (exchange_at f g s rows) k four.low_0' ∙ λ t. f' (once_0 t) (once_2 t)
+  pub twice_1 : exchange_at f' g' (2 * s) (exchange_at f g s rows) (k + s)
+      ≡ f' (g (rows k) (rows (k + s))) (g (rows (k + 2 * s)) (rows (k + 3 * s)))
+  twice_1 = at_low f' g' (2 * s) (exchange_at f g s rows) (k + s) four.low_1'
+    ∙ ap (λ r. f' (exchange_at f g s rows (k + s)) (exchange_at f g s rows r)) omega
+    ∙ λ t. f' (once_1 t) (once_3 t)
+  pub twice_2 : exchange_at f' g' (2 * s) (exchange_at f g s rows) (k + 2 * s)
+      ≡ g' (f (rows k) (rows (k + s))) (f (rows (k + 2 * s)) (rows (k + 3 * s)))
+  twice_2 = at_high f' g' (2 * s) (exchange_at f g s rows) (k + 2 * s) four.high_2'
+    ∙ ap (λ r. g' (exchange_at f g s rows r) (exchange_at f g s rows (k + 2 * s))) omega
+    ∙ λ t. g' (once_0 t) (once_2 t)
+  pub twice_3 : exchange_at f' g' (2 * s) (exchange_at f g s rows) (k + 3 * s)
+      ≡ g' (g (rows k) (rows (k + s))) (g (rows (k + 2 * s)) (rows (k + 3 * s)))
+  twice_3 = at_high f' g' (2 * s) (exchange_at f g s rows) (k + 3 * s) four.high_3'
+    ∙ ap (λ r. g' (exchange_at f g s rows r) (exchange_at f g s rows (k + 3 * s))) omega
+    ∙ λ t. g' (once_1 t) (once_3 t)
+
+-- ---- The whole square
+
+past : {A : Type 0} (rows : List A) (i : ℕ) → ¬ (i < length rows) → get_elem? rows i ≡ None
+past [] _ _ = refl
+past (_ ∷ _) zero above = absurd (above omega)
+past (_ ∷ rows) (suc i) above = past rows i (λ below. above (omega only below))
+
+same_rows : {A : Type 0} (none : A) (one other : List A) → length one ≡ length other
+    → ((p : ℕ) → get_or one p none ≡ get_or other p none) → one ≡ other
+same_rows none one other sizes same = same_elements one other λ i. go i (dec_lt i (length one))
+  where
+    go : (i : ℕ) → Dec (i < length one) → get_elem? one i ≡ get_elem? other i
+    go i (yes below) = get_elem?-eq-get_or one none below ∙ ap Some (same i)
+      ∙ sym (get_elem?-eq-get_or other none (omega only (below, sizes)))
+    go i (no above) = past one i above ∙ sym (past other i (λ below. above (omega only (below, sizes))))
+
+-- A place is a row of the square, or outside it.
+row_or_not : (size start stride p : ℕ) → ((r : ℕ) × (r < size) × (p ≡ start + r * stride)) ⊎ Outside size start stride p
+row_or_not zero start stride p = inr λ r below. absurd (omega only below)
+row_or_not (suc size) start stride p = go (ℕ_discrete p (start + size * stride)) (row_or_not size start stride p)
+  where
+    go : Dec (p ≡ start + size * stride) → ((r : ℕ) × (r < size) × (p ≡ start + r * stride)) ⊎ Outside size start stride p
+        → ((r : ℕ) × (r < suc size) × (p ≡ start + r * stride)) ⊎ Outside (suc size) start stride p
+    go (yes is) _ = inl (size, omega, is)
+    go (no _) (inl (r, below, is)) = inl (r, omega only below, is)
+    go (no other) (inr out) = inr λ r below. elim (last r below) [
+      | inl less ↦ out r less
+      | inr same ↦ λ is. other (is ∙ ap (λ r. start + r * stride) same)
+    ]
+      where
+        last : (r : ℕ) → r < suc size → (r < size) ⊎ (r ≡ size)
+        last r below = omega only below
+
+-- What a row becomes depends only on rows of the square.
+same_exchange : {A : Type 0} (f g : A → A → A) (size far : ℕ) (one other : ℕ → A) → Splits size far
+    → ((r : ℕ) → r < size → one r ≡ other r) → (r : ℕ) → r < size
+    → exchange_at f g far one r ≡ exchange_at f g far other r
+same_exchange f g size far one other splits same r below = go (ℕ_discrete (bit_and r far) 0)
+  where
+    go : Dec (bit_and r far ≡ 0) → exchange_at f g far one r ≡ exchange_at f g far other r
+    go (yes low) = at_low f g far one r low ∙ (λ t. f (same r below t) (same (r + far) (splits.closed r below low) t))
+      ∙ sym (at_low f g far other r low)
+    go (no high) = at_high f g far one r high ∙ (λ t. g (same (r - far) (omega only below) t) (same r below t))
+      ∙ sym (at_high f g far other r high)
+
+pub placed_all : {A : Type 0} {none : A} (f g f' g' : A → A → A) {s size start stride n : ℕ} {before now : List A}
+    → Splits size s → Splits size (2 * s) → 0 < stride → start + (size - 1) * stride < length before
+    → ((r : ℕ) → r < size → own s r < n)
+    → Placed none (twice none f g f' g' s start stride before) s size start stride n before now
+    → now ≡ steps (exchange_rows none f' g' start stride (2 * s)) size
+        (steps (exchange_rows none f g start stride s) size before)
+placed_all {A} {none} f g f' g' {s} {size} {start} {stride} {n} {before} {now} splits splits' some fits all placed =
+  same_rows none now end (placed.sizes ∙ sym (last.sizes ∙ mid.sizes)) λ p. go p (row_or_not size start stride p)
+  where
+    middle : List A
+    middle = steps (exchange_rows none f g start stride s) size before
+    end : List A
+    end = steps (exchange_rows none f' g' start stride (2 * s)) size middle
+    mid : Exchanged none f g size start stride s before middle
+    mid = exchanged_all none f g size start stride s before splits some fits
+    last : Exchanged none f' g' size start stride (2 * s) middle end
+    last = exchanged_all none f' g' size start stride (2 * s) middle splits' some (omega only (fits, mid.sizes))
+    go : (p : ℕ) → ((r : ℕ) × (r < size) × (p ≡ start + r * stride)) ⊎ Outside size start stride p
+        → get_or now p none ≡ get_or end p none
+    go p (inl (r, below, is)) =
+      ap (λ p. get_or now p none) is
+      ∙ placed.done r below (all r below)
+      ∙ sym (same_exchange f' g' size (2 * s) _ _ splits' mid.rows r below)
+      ∙ sym (last.rows r below)
+      ∙ ap (λ p. get_or end p none) (sym is)
+    go p (inr out) = placed.frame p out ∙ sym (mid.frame p out) ∙ sym (last.frame p out)
+
+-- With no rows there is nothing to do.
+pub placed_empty : {A : Type 0} {none : A} (f g f' g' : A → A → A) {target : ℕ → A} {s size start stride n : ℕ}
+    {before now : List A}
+    → size ≡ 0 → Placed none target s size start stride n before now
+    → now ≡ steps (exchange_rows none f' g' start stride (2 * s)) size
+        (steps (exchange_rows none f g start stride s) size before)
+placed_empty {none = none} f g f' g' {s = s} {size} {start} {stride} {before = before} {now} empty placed =
+  same_rows none now before placed.sizes (λ p. placed.frame p λ r below. absurd (omega only (below, empty)))
+  ∙ ap (λ size. steps (exchange_rows none f' g' start stride (2 * s)) size
+      (steps (exchange_rows none f g start stride s) size before)) (sym empty)
+
+-- One turn of either loop: four words are read, and what the two exchanges make of them is written.
+pub placed_written : {A : Type 0} {none : A} (f g f' g' : A → A → A) {s size start stride n k next i_0 i_1 i_2 i_3 : ℕ}
+    {before now : List A} {w x y z a b c d : A}
+    → Corners s size n k → 0 < s → 0 < stride → next ≡ n + 1
+    → i_0 ≡ start + k * stride → i_1 ≡ start + (k + s) * stride
+    → i_2 ≡ start + (k + 2 * s) * stride → i_3 ≡ start + (k + 3 * s) * stride
+    → i_3 < length now
+    → get_elem? now i_0 ≡ Some w → get_elem? now i_1 ≡ Some x → get_elem? now i_2 ≡ Some y → get_elem? now i_3 ≡ Some z
+    → a ≡ f' (f w x) (f y z) → b ≡ f' (g w x) (g y z) → c ≡ g' (f w x) (f y z) → d ≡ g' (g w x) (g y z)
+    → Placed none (twice none f g f' g' s start stride before) s size start stride n before now
+    → Placed none (twice none f g f' g' s start stride before) s size start stride next before
+        (set_four i_0 i_1 i_2 i_3 a b c d now)
+placed_written {A} {none} f g f' g' {s} {size} {start} {stride} {n} {k} {next} {i_0} {i_1} {i_2} {i_3} {before} {now}
+    {w} {x} {y} {z} {a} {b} {c} {d} four gap some next_is is_0 is_1 is_2 is_3 fits at_0 at_1 at_2 at_3 a_is b_is c_is d_is was =
+  subst (λ n. Placed none target s size start stride n before (set_four i_0 i_1 i_2 i_3 a b c d now))
+    (let same : suc n ≡ next = omega only next_is in same)
+    (subst (λ rows. Placed none target s size start stride (suc n) before rows)
+      (λ t. set_four (sym is_0 t) (sym is_1 t) (sym is_2 t) (sym is_3 t) a b c d now)
+      (placed_next four gap some (omega only (fits, is_3, was.sizes)) was
+        (a_is ∙ (λ t. f' (f (w_is t) (x_is t)) (f (y_is t) (z_is t))) ∙ sym (twice_0 f g f' g' s size n k rows four))
+        (b_is ∙ (λ t. f' (g (w_is t) (x_is t)) (g (y_is t) (z_is t))) ∙ sym (twice_1 f g f' g' s size n k rows four))
+        (c_is ∙ (λ t. g' (f (w_is t) (x_is t)) (f (y_is t) (z_is t))) ∙ sym (twice_2 f g f' g' s size n k rows four))
+        (d_is ∙ (λ t. g' (g (w_is t) (x_is t)) (g (y_is t) (z_is t))) ∙ sym (twice_3 f g f' g' s size n k rows four))))
+  where
+    target : ℕ → A
+    target = twice none f g f' g' s start stride before
+    rows : ℕ → A
+    rows r = get_or before (start + r * stride) none
+    read : {i : ℕ} {v : A} (r : ℕ) → i ≡ start + r * stride → get_elem? now i ≡ Some v → r < size → own s r ≡ n
+        → v ≡ rows r
+    read {i} {v} r is found below mine =
+      sym (got now i none found) ∙ ap (λ i. get_or now i none) is ∙ was.todo r below (omega only mine)
+    w_is : w ≡ rows k
+    w_is = read k is_0 at_0 (omega only four.inside) four.own_0
+    x_is : x ≡ rows (k + s)
+    x_is = read (k + s) is_1 at_1 (omega only four.inside) four.own_1
+    y_is : y ≡ rows (k + 2 * s)
+    y_is = read (k + 2 * s) is_2 at_2 (omega only four.inside) four.own_2
+    z_is : z ≡ rows (k + 3 * s)
+    z_is = read (k + 3 * s) is_3 at_3 four.inside four.own_3
+
+-- ---- Four lanes, interleaved
+
+-- What `interleave` says of its two results.
+abbrev pub Woven : (L : ℕ) → (x y low high : Word) → Type 0
+Woven L x y low high = Picks L low (x ++ y) (in_turn L) × Picks L high (x ++ y) λ i. in_turn L (L + i)
+
+four_lanes : (w : Word) → length w ≡ 4 → (a : ℕ) × (b : ℕ) × (c : ℕ) × (d : ℕ) × (w ≡ [ a, b, c, d ])
+four_lanes [] long = absurd (omega only long)
+four_lanes (_ ∷ []) long = absurd (omega only long)
+four_lanes (_ ∷ _ ∷ []) long = absurd (omega only long)
+four_lanes (_ ∷ _ ∷ _ ∷ []) long = absurd (omega only long)
+four_lanes (a ∷ b ∷ c ∷ d ∷ []) _ = (a, b, c, d, refl)
+four_lanes (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) long = absurd (omega only long)
+
+lanes_are : (w : Word) (a b c d : ℕ) → length w ≡ 4 → get_elem? w 0 ≡ Some a → get_elem? w 1 ≡ Some b
+    → get_elem? w 2 ≡ Some c → get_elem? w 3 ≡ Some d → w ≡ [ a, b, c, d ]
+lanes_are w a b c d long at_0 at_1 at_2 at_3 = go (four_lanes w long)
+  where
+    go : (p : ℕ) × (q : ℕ) × (r : ℕ) × (s : ℕ) × (w ≡ [ p, q, r, s ]) → w ≡ [ a, b, c, d ]
+    go (p, q, r, s, is) = is ∙ λ t. [
+      same_value (sym (ap (λ w. get_elem? w 0) is) ∙ at_0) t, same_value (sym (ap (λ w. get_elem? w 1) is) ∙ at_1) t,
+      same_value (sym (ap (λ w. get_elem? w 2) is) ∙ at_2) t, same_value (sym (ap (λ w. get_elem? w 3) is) ∙ at_3) t ]
+
+woven : (x y low high : Word) (a b c d e f g h : ℕ) → x ≡ [ a, b, c, d ] → y ≡ [ e, f, g, h ]
+    → length low ≡ 4 → length high ≡ 4 → Woven 4 x y low high
+    → (low ≡ [ a, e, b, f ]) × (high ≡ [ c, g, d, h ])
+woven x y low high a b c d e f g h x_is y_is long_low long_high (picks_low, picks_high) =
+  (lanes_are low a e b f long_low (l 0 omega) (l 1 omega) (l 2 omega) (l 3 omega),
+    lanes_are high c g d h long_high (u 0 omega) (u 1 omega) (u 2 omega) (u 3 omega))
+  where
+    l : (i : ℕ) → i < 4 → get_elem? low i ≡ get_elem? [ a, b, c, d, e, f, g, h ] (in_turn 4 i)
+    l i below = picks_low i below ∙ λ t. get_elem? (x_is t ++ y_is t) (in_turn 4 i)
+    u : (i : ℕ) → i < 4 → get_elem? high i ≡ get_elem? [ a, b, c, d, e, f, g, h ] (in_turn 4 (4 + i))
+    u i below = picks_high i below ∙ λ t. get_elem? (x_is t ++ y_is t) (in_turn 4 (4 + i))
+
+abbrev pub first_lanes : (L b : ℕ) → (x y : Word) → Word
+first_lanes L b x y = (lanes_exchanged_upto L b x y).0
+abbrev pub second_lanes : (L b : ℕ) → (x y : Word) → Word
+second_lanes L b x y = (lanes_exchanged_upto L b x y).1
+
+-- The two rounds of exchanges of lanes, by interleaving twice.
+abbrev pub LanesDone : ℕ → Type 0
+LanesDone L = (w x y z p q r s a b c d : Word)
+  → length w ≡ L → length x ≡ L → length y ≡ L → length z ≡ L
+  → length p ≡ L → length q ≡ L → length r ≡ L → length s ≡ L
+  → length a ≡ L → length b ≡ L → length c ≡ L → length d ≡ L
+  → Woven L w y p q → Woven L x z r s → Woven L p r a b → Woven L q s c d
+  → (a ≡ first_lanes L 2 (first_lanes L 1 w x) (first_lanes L 1 y z))
+    × (b ≡ first_lanes L 2 (second_lanes L 1 w x) (second_lanes L 1 y z))
+    × (c ≡ second_lanes L 2 (first_lanes L 1 w x) (first_lanes L 1 y z))
+    × (d ≡ second_lanes L 2 (second_lanes L 1 w x) (second_lanes L 1 y z))
+
+lanes_done_4 : LanesDone 4
+lanes_done_4 w x y z p q r s a b c d lw lx ly lz lp lq lr ls la lb lc ld wy xz pr qs =
+  go (four_lanes w lw) (four_lanes x lx) (four_lanes y ly) (four_lanes z lz)
+  where
+    Four : Word → Type 0
+    Four w = (a : ℕ) × (b : ℕ) × (c : ℕ) × (d : ℕ) × (w ≡ [ a, b, c, d ])
+    go : Four w → Four x → Four y → Four z
+        → (a ≡ first_lanes 4 2 (first_lanes 4 1 w x) (first_lanes 4 1 y z))
+          × (b ≡ first_lanes 4 2 (second_lanes 4 1 w x) (second_lanes 4 1 y z))
+          × (c ≡ second_lanes 4 2 (first_lanes 4 1 w x) (first_lanes 4 1 y z))
+          × (d ≡ second_lanes 4 2 (second_lanes 4 1 w x) (second_lanes 4 1 y z))
+    go (w0, w1, w2, w3, w_is) (x0, x1, x2, x3, x_is) (y0, y1, y2, y3, y_is) (z0, z1, z2, z3, z_is) =
+      let one : (p ≡ [ w0, y0, w1, y1 ]) × (q ≡ [ w2, y2, w3, y3 ]) =
+        woven w y p q w0 w1 w2 w3 y0 y1 y2 y3 w_is y_is lp lq wy in
+      let two : (r ≡ [ x0, z0, x1, z1 ]) × (s ≡ [ x2, z2, x3, z3 ]) =
+        woven x z r s x0 x1 x2 x3 z0 z1 z2 z3 x_is z_is lr ls xz in
+      let three : (a ≡ [ w0, x0, y0, z0 ]) × (b ≡ [ w1, x1, y1, z1 ]) =
+        woven p r a b w0 y0 w1 y1 x0 z0 x1 z1 one.0 two.0 la lb pr in
+      let last : (c ≡ [ w2, x2, y2, z2 ]) × (d ≡ [ w3, x3, y3, z3 ]) =
+        woven q s c d w2 y2 w3 y3 x2 z2 x3 z3 one.1 two.1 lc ld qs in
+      (three.0 ∙ sym (λ t. first_lanes 4 2 (first_lanes 4 1 (w_is t) (x_is t)) (first_lanes 4 1 (y_is t) (z_is t))),
+        three.1 ∙ sym (λ t. first_lanes 4 2 (second_lanes 4 1 (w_is t) (x_is t)) (second_lanes 4 1 (y_is t) (z_is t))),
+        last.0 ∙ sym (λ t. second_lanes 4 2 (first_lanes 4 1 (w_is t) (x_is t)) (first_lanes 4 1 (y_is t) (z_is t))),
+        last.1 ∙ sym (λ t. second_lanes 4 2 (second_lanes 4 1 (w_is t) (x_is t)) (second_lanes 4 1 (y_is t) (z_is t))))
+
+pub lanes_done : (L : ℕ) → L ≡ 4 → LanesDone L
+lanes_done L is = subst LanesDone (sym is) lanes_done_4

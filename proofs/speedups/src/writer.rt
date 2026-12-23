@@ -1,0 +1,186 @@
+// Copies of code of RattleStim that was ported from Stim 1.16.0, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! `MeasureRecordWriter`, which writes the results of a shot in one of the formats. No speedup changed it.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SampleFormat {
+    Format01,
+    FormatB8,
+    FormatPtb64,
+    FormatHits,
+    FormatR8,
+    FormatDets,
+}
+
+pub struct MeasureRecordWriter {
+    pub format: SampleFormat,
+    pub out: Vec<u8>,
+    /// B8: the byte being built and how many of its bits are set.
+    payload: u8,
+    count: u8,
+    /// HITS and DETS: the index of the next result.
+    position: u64,
+    /// HITS and DETS: nothing has been written for this shot yet.
+    first: bool,
+    /// DETS: `M`, `D` or `L`.
+    result_type: u8,
+    /// R8.
+    run_length: u16,
+}
+
+fn push_number(out: &mut Vec<u8>, value: u64)
+    // <contract>
+    ensures { out.new ≡ out.old ++ specs.of_natural value }
+    // </contract>
+{
+    out.extend_from_slice(format!("{value}").as_bytes());
+}
+
+impl MeasureRecordWriter {
+    /// `make`. PTB64 has no writer of single shots; Stim throws.
+    pub fn make(format: SampleFormat) -> Result<MeasureRecordWriter, String>
+        // <contract>
+        ensures { specs.Made format result }
+        // </contract>
+    {
+        if matches!(format, SampleFormat::FormatPtb64) {
+            return Err("SAMPLE_FORMAT_PTB64 incompatible with SingleMeasurementRecord".to_string());
+        }
+        Ok(MeasureRecordWriter {
+            format,
+            out: Vec::new(),
+            payload: 0,
+            count: 0,
+            position: 0,
+            first: true,
+            result_type: b'M',
+            run_length: 0,
+        })
+    }
+
+    /// Used by DETS only: the prefix of the results that follow, whose indices start again from 0.
+    pub fn begin_result_type(&mut self, result_type: u8)
+        // <contract>
+        ensures { self.new ≡ specs.begun self.old result_type }
+        // </contract>
+    {
+        if matches!(self.format, SampleFormat::FormatDets) {
+            self.result_type = result_type;
+            self.position = 0;
+        }
+    }
+
+    pub fn write_bit(&mut self, b: bool)
+        // <contract>
+        ensures { self.new ≡ specs.wrote_bit self.old b }
+        // </contract>
+    {
+        match self.format {
+            SampleFormat::Format01 => self.out.push(if b { b'1' } else { b'0' }),
+            SampleFormat::FormatB8 => {
+                self.payload |= (b as u8) << self.count;
+                self.count += 1;
+                if self.count == 8 {
+                    self.out.push(self.payload);
+                    self.count = 0;
+                    self.payload = 0;
+                }
+            }
+            SampleFormat::FormatHits => {
+                if b {
+                    if self.first {
+                        self.first = false;
+                    } else {
+                        self.out.push(b',');
+                    }
+                    push_number(&mut self.out, self.position);
+                }
+                self.position += 1;
+            }
+            SampleFormat::FormatR8 => {
+                if b {
+                    self.out.push(self.run_length as u8);
+                    self.run_length = 0;
+                } else {
+                    self.run_length += 1;
+                    if self.run_length == 255 {
+                        self.out.push(255);
+                        self.run_length = 0;
+                    }
+                }
+            }
+            SampleFormat::FormatDets => {
+                if b {
+                    if self.first {
+                        self.out.extend_from_slice(b"shot");
+                        self.first = false;
+                    }
+                    self.out.push(b' ');
+                    self.out.push(self.result_type);
+                    push_number(&mut self.out, self.position);
+                }
+                self.position += 1;
+            }
+            SampleFormat::FormatPtb64 => panic!("no writer of single shots for ptb64"),
+        }
+    }
+
+    pub fn write_byte(&mut self, byte: u8)
+        // <contract>
+        ensures { self.new ≡ specs.wrote_byte self.old byte }
+        // </contract>
+    {
+        match self.format {
+            SampleFormat::FormatB8 if self.count == 0 => self.out.push(byte),
+            SampleFormat::FormatHits | SampleFormat::FormatDets if byte == 0 => self.position += 8,
+            SampleFormat::FormatR8 if byte == 0 => {
+                self.run_length += 8;
+                if self.run_length >= 255 {
+                    self.out.push(255);
+                    self.run_length -= 255;
+                }
+            }
+            _ => {
+                for k in 0..8 {
+                    self.write_bit((byte >> k) & 1 != 0);
+                }
+            }
+        }
+    }
+
+    /// Writes what is buffered and whatever ends a shot.
+    pub fn write_end(&mut self)
+        // <contract>
+        ensures { self.new ≡ specs.ended self.old }
+        // </contract>
+    {
+        match self.format {
+            SampleFormat::Format01 => self.out.push(b'\n'),
+            SampleFormat::FormatB8 => {
+                if self.count > 0 {
+                    self.out.push(self.payload);
+                    self.count = 0;
+                    self.payload = 0;
+                }
+            }
+            SampleFormat::FormatHits => {
+                self.out.push(b'\n');
+                self.position = 0;
+                self.first = true;
+            }
+            SampleFormat::FormatR8 => {
+                self.out.push(self.run_length as u8);
+                self.run_length = 0;
+            }
+            SampleFormat::FormatDets => {
+                if self.first {
+                    self.out.extend_from_slice(b"shot");
+                }
+                self.out.push(b'\n');
+                self.position = 0;
+                self.first = true;
+            }
+            SampleFormat::FormatPtb64 => panic!("no writer of single shots for ptb64"),
+        }
+    }
+}

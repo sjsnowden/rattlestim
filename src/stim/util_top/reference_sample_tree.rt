@@ -1,0 +1,431 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/reference_sample_tree.{h,cc,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `reference_sample_tree.{h,cc,inl}`: the reference sample of a circuit, kept as a tree of repeated pieces
+//! so that a loop whose measurements settle into a period is not simulated to its end.
+//!
+//! Departures from Stim: errors of the simulator are returned, not thrown; `operator[]` on a tree with a node of no
+//! bits skips the node instead of dividing by zero; `do_loop_with_tortoise_hare_folding` uses the caller's own
+//! simulator as the hare instead of moving it out and back.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::gate_target::{TARGET_RECORD_BIT, TARGET_VALUE_MASK};
+use crate::gates::gate_type::*;
+use crate::gates::gates::GateDataMap;
+use crate::io::measure_record::MeasureRecord;
+use crate::mem::simd_bits::SimdBits;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// A compressed tree representation of a reference sample.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceSampleTree {
+    /// Raw bits to output before bits from the children.
+    pub prefix_bits: Vec<bool>,
+    /// Compressed representations of additional bits to output after the prefix.
+    pub suffix_children: Vec<Self>,
+    /// The number of times to repeatedly output the prefix and suffix bits.
+    pub repetitions: u64,
+}
+
+impl ReferenceSampleTree {
+    pub fn new(prefix_bits: Vec<bool>, suffix_children: Vec<Self>, repetitions: u64) -> Self {
+        ReferenceSampleTree { prefix_bits, suffix_children, repetitions }
+    }
+
+    /// The tree of no bits, Stim's default constructed one.
+    pub fn empty_tree() -> Self {
+        ReferenceSampleTree { prefix_bits: Vec::new(), suffix_children: Vec::new(), repetitions: 0 }
+    }
+
+    /// Initializes a tree containing the reference sample of the circuit. The circuit should be without noise.
+    pub fn from_circuit_reference_sample<const L: usize>(
+        gate_data: &GateDataMap,
+        circuit: &Circuit,
+    ) -> Result<Self, String>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let stats = circuit.compute_stats(gate_data);
+        let irrelevant_rng = Mt19937_64::new(0);
+        let sim: TableauSimulator<L> = TableauSimulator::with_record(
+            gate_data,
+            irrelevant_rng,
+            stats.num_qubits as usize,
+            1,
+            MeasureRecord::new(stats.max_lookback as usize),
+        );
+        let mut helper = CompressedReferenceSampleHelper { sim };
+        Ok(helper.do_loop_with_tortoise_hare_folding(circuit, 1)?.simplified())
+    }
+
+    /// Determines whether the tree contains any bits at all.
+    pub fn is_empty(&self) -> bool {
+        if self.repetitions == 0 {
+            return true;
+        }
+        if !self.prefix_bits.is_empty() {
+            return false;
+        }
+        for child in self.suffix_children.iter() {
+            if !child.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn flatten_and_simplify_into(&self, out: &mut Vec<Self>) {
+        if self.repetitions == 0 {
+            return;
+        }
+
+        // Flatten children.
+        let mut flattened: Vec<Self> = Vec::new();
+        if !self.prefix_bits.is_empty() {
+            flattened.push(ReferenceSampleTree::new(self.prefix_bits.clone(), Vec::new(), 1));
+        }
+        for child in self.suffix_children.iter() {
+            child.flatten_and_simplify_into(&mut flattened);
+        }
+
+        // Fuse children.
+        let mut fused: Vec<Self> = Vec::new();
+        for mut src in flattened {
+            let n = fused.len();
+            if n == 0 {
+                fused.push(src);
+                continue;
+            }
+            let dst = &mut fused[n - 1];
+            // Combine children with identical contents by adding their rep counts.
+            if dst.prefix_bits == src.prefix_bits && dst.suffix_children == src.suffix_children {
+                dst.repetitions += src.repetitions;
+            // Fuse children with unrepeated contents if they can be fused.
+            } else if src.repetitions == 1 && dst.repetitions == 1 && dst.suffix_children.is_empty() {
+                dst.suffix_children = core::mem::take(&mut src.suffix_children);
+                dst.prefix_bits.extend_from_slice(&src.prefix_bits);
+            } else {
+                fused.push(src);
+            }
+        }
+
+        if self.repetitions == 1 {
+            // Un-nest all the children.
+            out.append(&mut fused);
+        } else if fused.len() == 1 {
+            // Merge with single child.
+            fused[0].repetitions *= self.repetitions;
+            out.append(&mut fused);
+        } else if fused.is_empty() {
+            // Nothing to report.
+        } else if fused[0].suffix_children.is_empty() && fused[0].repetitions == 1 {
+            // Take payload from first child.
+            let mut result = fused.remove(0);
+            result.repetitions = self.repetitions;
+            result.suffix_children = fused;
+            out.push(result);
+        } else {
+            out.push(ReferenceSampleTree::new(Vec::new(), fused, self.repetitions));
+        }
+    }
+
+    /// Returns a tree with the same compressed contents, but a simpler tree structure.
+    pub fn simplified(&self) -> Self {
+        let mut flat: Vec<Self> = Vec::new();
+        self.flatten_and_simplify_into(&mut flat);
+        if flat.is_empty() {
+            return ReferenceSampleTree::empty_tree();
+        }
+        if flat.len() == 1 {
+            return flat.remove(0);
+        }
+
+        let mut result = ReferenceSampleTree::new(Vec::new(), Vec::new(), 1);
+        // Take payload from first child.
+        if flat[0].repetitions == 1 && flat[0].suffix_children.is_empty() {
+            result = flat.remove(0);
+        }
+        result.suffix_children = flat;
+        result
+    }
+
+    /// The total number of uncompressed bits represented by the tree.
+    pub fn size(&self) -> u64 {
+        let mut result = self.prefix_bits.len() as u64;
+        for child in self.suffix_children.iter() {
+            result += child.size();
+        }
+        match result.checked_mul(self.repetitions) {
+            Some(v) => v,
+            None => panic!("reference sample tree size overflows"),
+        }
+    }
+
+    /// Appends the contents of the tree to the output.
+    pub fn decompress_into(&self, output: &mut Vec<bool>) {
+        for _k in 0..self.repetitions {
+            output.extend_from_slice(&self.prefix_bits);
+            for child in self.suffix_children.iter() {
+                child.decompress_into(output);
+            }
+        }
+    }
+
+    pub fn decompress_into_bits<const L: usize>(&self) -> SimdBits<L>
+    where
+        LaneCount<L>: SupportedLaneCount,
+    {
+        let mut v = Vec::new();
+        self.decompress_into(&mut v);
+        let mut result = SimdBits::new(v.len());
+        for k in 0..v.len() {
+            result.set(k, v[k]);
+        }
+        result
+    }
+
+    /// Folds redundant children into the repetition count, if they repeat this many times.
+    pub fn try_factorize(&mut self, period_factor: usize) {
+        if !self.prefix_bits.is_empty() || self.suffix_children.len() % period_factor != 0 {
+            return;
+        }
+
+        // Check if contents are periodic with the factor.
+        let h = self.suffix_children.len() / period_factor;
+        for k in h..self.suffix_children.len() {
+            if self.suffix_children[k - h] != self.suffix_children[k] {
+                return;
+            }
+        }
+
+        // Factorize.
+        self.suffix_children.truncate(h);
+        self.repetitions *= period_factor as u64;
+    }
+
+    fn try_get_bit_value(&self, desired: u64, current: &mut u64) -> Option<bool> {
+        // Run through once to allow shallow accesses (without unnecessary full iteration of the tree).
+        let start = *current;
+        if let Some(v) = self.try_get_bit_value_in_one_iteration(desired, current) {
+            return Some(v);
+        }
+        // After the first full iteration, extrapolate the repetition size and skip to the proper iteration.
+        let single = current.wrapping_sub(start);
+        if single == 0 {
+            return None;
+        }
+        let skip_to = desired.wrapping_sub(start) / single;
+        if skip_to < self.repetitions {
+            // Skip forward to the appropriate iteration.
+            *current = current.wrapping_add(single.wrapping_mul(skip_to.wrapping_sub(1)));
+            return self.try_get_bit_value_in_one_iteration(desired, current);
+        }
+        // Advance past this node for the parent to continue.
+        *current = current.wrapping_add(single.wrapping_mul(self.repetitions.wrapping_sub(1)));
+        None
+    }
+
+    fn try_get_bit_value_in_one_iteration(&self, desired: u64, current: &mut u64) -> Option<bool> {
+        let relative = desired.wrapping_sub(*current);
+        if relative < self.prefix_bits.len() as u64 {
+            return Some(self.prefix_bits[relative as usize]);
+        }
+        *current = current.wrapping_add(self.prefix_bits.len() as u64);
+        for child in self.suffix_children.iter() {
+            if let Some(v) = child.try_get_bit_value(desired, current) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Stim's `operator[]`.
+    pub fn bit(&self, index: u64) -> bool {
+        let mut current = 0u64;
+        match self.try_get_bit_value(index, &mut current) {
+            Some(v) => v,
+            None => panic!("index past the end of the reference sample tree"),
+        }
+    }
+
+    /// Returns a description of the tree's structure, like `5*('101'+6*('11'))`.
+    pub fn str(&self) -> String {
+        let mut out = format!("{}*('", self.repetitions);
+        for &b in self.prefix_bits.iter() {
+            out.push(if b { '1' } else { '0' });
+        }
+        out.push('\'');
+        for child in self.suffix_children.iter() {
+            out.push('+');
+            out.push_str(&child.str());
+        }
+        out.push(')');
+        out
+    }
+}
+
+/// How far back feedback operations ever look, within the loop.
+pub fn max_feedback_lookback_in_loop(gate_data: &GateDataMap, circuit: &Circuit) -> u64 {
+    let mut furthest = 0u64;
+    for op in circuit.operations.iter() {
+        let inst = op.view();
+        if inst.gate_type == GateType::REPEAT {
+            furthest = furthest.max(max_feedback_lookback_in_loop(gate_data, inst.repeat_block_body(circuit)));
+        } else {
+            let f = gate_data.get(inst.gate_type).flags;
+            if f & GATE_CAN_TARGET_BITS != 0 && f & GATE_TARGETS_PAIRS != 0 {
+                // Feedback-capable operation. Check for any measurement record targets.
+                for t in inst.targets.iter() {
+                    if t.data & TARGET_RECORD_BIT != 0 {
+                        furthest = furthest.max((t.data & TARGET_VALUE_MASK) as u64);
+                    }
+                }
+            }
+        }
+    }
+    furthest
+}
+
+/// Helper for computing compressed reference samples.
+#[derive(Clone)]
+pub struct CompressedReferenceSampleHelper<'g, const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub sim: TableauSimulator<'g, L>,
+}
+
+impl<'g, const L: usize> CompressedReferenceSampleHelper<'g, L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    /// Processes a loop with no top-level folding. Loops within it may still be folded.
+    pub fn do_loop_with_no_folding(&mut self, circuit: &Circuit, reps: u64) -> Result<ReferenceSampleTree, String> {
+        let mut result = ReferenceSampleTree::new(Vec::new(), Vec::new(), 1);
+        let mut start_size = self.sim.measurement_record.storage.len();
+
+        for _k in 0..reps {
+            for op in circuit.operations.iter() {
+                let inst = op.view();
+                if inst.gate_type == GateType::REPEAT {
+                    let repeats = inst.repeat_block_rep_count();
+                    let block = inst.repeat_block_body(circuit);
+                    self.flush_recorded_into(&mut result, start_size);
+                    result.suffix_children.push(self.do_loop_with_tortoise_hare_folding(block, repeats)?);
+                    start_size = self.sim.measurement_record.storage.len();
+                } else {
+                    self.sim.do_gate(inst)?;
+                }
+            }
+        }
+
+        self.flush_recorded_into(&mut result, start_size);
+        Ok(result)
+    }
+
+    fn flush_recorded_into(&self, result: &mut ReferenceSampleTree, start_size: usize) {
+        let storage = &self.sim.measurement_record.storage;
+        if storage.len() > start_size {
+            result.suffix_children.push(ReferenceSampleTree::new(storage[start_size..].to_vec(), Vec::new(), 1));
+        }
+    }
+
+    /// Runs tortoise-and-hare analysis of the loop while simulating its reference sample, to return a compressed
+    /// representation.
+    pub fn do_loop_with_tortoise_hare_folding(
+        &mut self,
+        circuit: &Circuit,
+        reps: u64,
+    ) -> Result<ReferenceSampleTree, String> {
+        if reps < 10 {
+            // Probably not worth the overhead of tortoise-and-hare. Just run it raw.
+            return self.do_loop_with_no_folding(circuit, reps);
+        }
+
+        let mut result = ReferenceSampleTree::new(Vec::new(), Vec::new(), 1);
+
+        let mut tortoise = self.clone();
+        let max_feedback_lookback = max_feedback_lookback_in_loop(self.sim.gate_data, circuit);
+        let mut tortoise_steps = 0u64;
+        let mut hare_steps = 0u64;
+        while hare_steps < reps {
+            hare_steps += 1;
+            result.suffix_children.push(self.do_loop_with_no_folding(circuit, 1)?);
+            assert!(result.suffix_children.len() as u64 == hare_steps);
+
+            if tortoise.in_same_recent_state_as(self, max_feedback_lookback, hare_steps < 10) {
+                break;
+            }
+
+            // Tortoise advances half as quickly.
+            if hare_steps & 1 != 0 {
+                tortoise_steps += 1;
+                tortoise.do_loop_with_no_folding(circuit, 1)?;
+            }
+        }
+
+        if hare_steps == reps {
+            // No periodic state found before reaching the end of the loop.
+            return Ok(result);
+        }
+
+        // Run more loop iterations until the remaining iterations are a multiple of the found period.
+        let period = hare_steps - tortoise_steps;
+        let period_steps_left = (reps - hare_steps) / period;
+        while (reps - hare_steps) % period != 0 {
+            result.suffix_children.push(self.do_loop_with_no_folding(circuit, 1)?);
+            hare_steps += 1;
+        }
+        assert!(hare_steps + period_steps_left * period == reps);
+        assert!(hare_steps >= period);
+
+        // Move the periodic measurements out of the hare's tail, into a loop node.
+        let tail = result.suffix_children.split_off((hare_steps - period) as usize);
+        let mut loop_contents = ReferenceSampleTree::new(Vec::new(), tail, 1);
+
+        // Add skipped iterations' measurement data into the sim's measurement record.
+        let record = &mut self.sim.measurement_record;
+        record.discard_results_past_max_lookback();
+        let mut k = 0;
+        while k < period_steps_left && record.storage.len() < record.max_lookback.saturating_mul(2) {
+            loop_contents.decompress_into(&mut record.storage);
+            k += 1;
+        }
+        record.discard_results_past_max_lookback();
+
+        // Add the loop node to the output data.
+        loop_contents.repetitions = period_steps_left + 1;
+        loop_contents.try_factorize(2);
+        loop_contents.try_factorize(3);
+        loop_contents.try_factorize(5);
+        result.suffix_children.push(loop_contents);
+
+        Ok(result)
+    }
+
+    pub fn in_same_recent_state_as(&self, other: &Self, max_record_lookback: u64, allow_false_negative: bool) -> bool {
+        let s1 = &self.sim.measurement_record.storage;
+        let s2 = &other.sim.measurement_record.storage;
+        let lookback = max_record_lookback as usize;
+
+        // Check that recent measurements gave identical results.
+        if s1.len() < lookback || s2.len() < lookback {
+            return false;
+        }
+        for k in 0..lookback {
+            if s1[s1.len() - k - 1] != s2[s2.len() - k - 1] {
+                return false;
+            }
+        }
+
+        // Check that quantum states are identical.
+        if allow_false_negative {
+            return self.sim.inv_state.equals(&other.sim.inv_state);
+        }
+        let a = self.sim.canonical_stabilizers();
+        let b = other.sim.canonical_stabilizers();
+        a.len() == b.len() && (0..a.len()).all(|k| a[k].equals(&b[k]))
+    }
+}

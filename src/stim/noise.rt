@@ -1,0 +1,7 @@
+// Part of RattleStim. Apache License 2.0; see LICENSE and NOTICE.
+//! Noise as a function the user gives: part of rule D2 (docs/DESIGN.md). A noiseless circuit and a function give an ordinary
+//! noisy circuit, so the samplers see only rates and every other tool works on the result unchanged.
+
+pub mod apply;
+pub mod function;
+pub mod table;

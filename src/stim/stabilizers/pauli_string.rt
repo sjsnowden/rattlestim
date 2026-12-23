@@ -1,0 +1,203 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/stabilizers/pauli_string.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `pauli_string.{h,inl}`: a Pauli string that owns its bits.
+//!
+//! Where Stim converts a `PauliString` to a `PauliStringRef` by itself, `view()` or `ref_mut()` is written here.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::gate_target::{GateTarget, TARGET_INVERTED_BIT, TARGET_PAULI_X_BIT, TARGET_PAULI_Z_BIT};
+use crate::mem::simd_bits::SimdBits;
+use crate::mem::simd_bits_range_ref as range;
+use crate::mem::simd_word::min_bits_to_num_simd_words;
+use crate::stabilizers::pauli_string_ref::{PauliStringRef, PauliStringView, SignRef};
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// From the xz encoding (00 I, 01 X, 10 Z, 11 Y) to the xyz encoding (I, X, Y, Z are 0 to 3).
+pub fn pauli_xz_to_xyz(x: bool, z: bool) -> u8 {
+    (x ^ z) as u8 | ((z as u8) << 1)
+}
+
+/// From the xyz encoding to the xz encoding.
+pub fn pauli_xyz_to_xz(xyz: u8) -> u8 {
+    xyz ^ (xyz >> 1)
+}
+
+#[derive(Clone, Debug)]
+pub struct PauliString<const L: usize>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub num_qubits: usize,
+    /// True means -1. An imaginary phase is not permitted.
+    pub sign: bool,
+    pub xs: SimdBits<L>,
+    pub zs: SimdBits<L>,
+}
+
+impl<const L: usize> PauliString<L>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    pub fn new(num_qubits: usize) -> PauliString<L> {
+        PauliString { num_qubits, sign: false, xs: SimdBits::new(num_qubits), zs: SimdBits::new(num_qubits) }
+    }
+
+    pub fn from_view(other: PauliStringView<'_, L>) -> PauliString<L> {
+        PauliString {
+            num_qubits: other.num_qubits,
+            sign: other.sign,
+            xs: SimdBits::from_range(other.xs),
+            zs: SimdBits::from_range(other.zs),
+        }
+    }
+
+    /// `PauliStringRef<W> ref() const`.
+    pub fn view(&self) -> PauliStringView<'_, L> {
+        let nw = min_bits_to_num_simd_words::<L>(self.num_qubits);
+        PauliStringView {
+            num_qubits: self.num_qubits,
+            sign: self.sign,
+            xs: self.xs.word_range_ref(0, nw),
+            zs: self.zs.word_range_ref(0, nw),
+        }
+    }
+
+    /// `PauliStringRef<W> ref()`.
+    pub fn ref_mut(&mut self) -> PauliStringRef<'_, L> {
+        let nw = min_bits_to_num_simd_words::<L>(self.num_qubits);
+        PauliStringRef {
+            num_qubits: self.num_qubits,
+            sign: SignRef::Owned(&mut self.sign),
+            xs: self.xs.word_range_mut(0, nw),
+            zs: self.zs.word_range_mut(0, nw),
+        }
+    }
+
+    pub fn str(&self) -> String {
+        self.view().text()
+    }
+
+    pub fn equals(&self, other: &PauliString<L>) -> bool {
+        self.view().equals(other.view())
+    }
+
+    pub fn less_than(&self, other: &PauliString<L>) -> bool {
+        self.view().less_than(other.view())
+    }
+
+    /// The Paulis are given by a function returning one of `XYZ_I`.
+    pub fn from_func<F: Fn(usize) -> u8>(sign: bool, num_qubits: usize, func: F) -> Result<PauliString<L>, String> {
+        let mut result = PauliString::new(num_qubits);
+        result.sign = sign;
+        for i in 0..num_qubits {
+            let c = func(i);
+            let (x, z) = match c {
+                b'X' => (true, false),
+                b'Y' => (true, true),
+                b'Z' => (false, true),
+                b'_' | b'I' => (false, false),
+                _ => return Err(format!("Unrecognized pauli character. {c}")),
+            };
+            range::flip(&mut result.xs.words, i, x);
+            range::flip(&mut result.zs.words, i, z);
+        }
+        Ok(result)
+    }
+
+    /// For example `-XIIYZ`.
+    pub fn from_str(text: &str) -> Result<PauliString<L>, String> {
+        let bytes = text.as_bytes();
+        let is_negated = !bytes.is_empty() && bytes[0] == b'-';
+        let is_prefixed = !bytes.is_empty() && bytes[0] == b'+';
+        let start = if is_negated || is_prefixed { 1 } else { 0 };
+        PauliString::from_func(is_negated, bytes.len() - start, |i: usize| bytes[start + i])
+    }
+
+    /// A uniformly random sign and Paulis. Not Stim's stream.
+    pub fn random(num_qubits: usize, rng: &mut Mt19937_64) -> PauliString<L> {
+        let mut result = PauliString::new(num_qubits);
+        result.xs.randomize(num_qubits, rng);
+        result.zs.randomize(num_qubits, rng);
+        result.sign ^= rng.next_u64() & 1 != 0;
+        result
+    }
+
+    /// Grows the string to at least `min_num_qubits`, over-allocating by `resize_pad_factor` when it must move.
+    pub fn ensure_num_qubits(&mut self, min_num_qubits: usize, resize_pad_factor: f64) {
+        assert!(resize_pad_factor >= 1.0);
+        if min_num_qubits <= self.num_qubits {
+            return;
+        }
+        if self.xs.num_bits_padded() >= min_num_qubits {
+            self.num_qubits = min_num_qubits;
+            return;
+        }
+
+        let new_num_qubits = (min_num_qubits as f64 * resize_pad_factor) as usize;
+        let mut new_xs = SimdBits::new(new_num_qubits);
+        let mut new_zs = SimdBits::new(new_num_qubits);
+        new_xs.truncated_overwrite_from(&self.xs.words, self.num_qubits);
+        new_zs.truncated_overwrite_from(&self.zs.words, self.num_qubits);
+        self.xs = new_xs;
+        self.zs = new_zs;
+        self.num_qubits = min_num_qubits;
+    }
+
+    fn mul_pauli_term(&mut self, t: GateTarget, imag: &mut bool, right_mul: bool) -> Result<(), String> {
+        let q = t.qubit_value() as usize;
+        self.ensure_num_qubits(q + 1, 1.25);
+        let x2 = t.data & TARGET_PAULI_X_BIT != 0;
+        let z2 = t.data & TARGET_PAULI_Z_BIT != 0;
+        if !(x2 | z2) {
+            return Err("Not a pauli target".to_string());
+        }
+
+        let old_x1 = self.xs.get(q);
+        let old_z1 = self.zs.get(q);
+        let x1 = old_x1 ^ x2;
+        let z1 = old_z1 ^ z2;
+        self.xs.set(q, x1);
+        self.zs.set(q, z1);
+
+        // At each bit position: accumulate anti-commutation (+i or -i) counts.
+        let x1z2 = x1 & z2;
+        let anti_commutes = (x2 & z1) ^ x1z2;
+        self.sign ^= (*imag ^ old_x1 ^ old_z1 ^ x1z2) & anti_commutes;
+        self.sign ^= t.data & TARGET_INVERTED_BIT != 0;
+        *imag ^= anti_commutes;
+        self.sign ^= right_mul && anti_commutes;
+        Ok(())
+    }
+
+    pub fn left_mul_pauli(&mut self, t: GateTarget, imag: &mut bool) -> Result<(), String> {
+        self.mul_pauli_term(t, imag, false)
+    }
+
+    pub fn right_mul_pauli(&mut self, t: GateTarget, imag: &mut bool) -> Result<(), String> {
+        self.mul_pauli_term(t, imag, true)
+    }
+
+    /// A Pauli, in the xyz encoding, by an index that may count from the end. `None` where Stim throws.
+    pub fn py_get_item(&self, index: i64) -> Option<u8> {
+        let mut index = index;
+        if index < 0 {
+            index += self.num_qubits as i64;
+        }
+        if index < 0 || index as usize >= self.num_qubits {
+            return None;
+        }
+        let u = index as usize;
+        Some(pauli_xz_to_xyz(self.xs.get(u), self.zs.get(u)))
+    }
+
+    pub fn py_get_slice(&self, start: i64, step: i64, slice_length: usize) -> PauliString<L> {
+        let mut result = PauliString::new(slice_length);
+        for i in 0..slice_length {
+            let j = (start + i as i64 * step) as usize;
+            result.xs.set(i, self.xs.get(j));
+            result.zs.set(i, self.zs.get(j));
+        }
+        result
+    }
+}

@@ -1,0 +1,217 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/circuit_flow_generators.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `circuit_flow_generators.test.cc`, and ours: a repeated measure-reset and the order of pads.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::gates::gates::GateDataMap;
+use crate::simulators::tableau_simulator_test::ALL_OPERATIONS;
+use crate::stabilizers::flow::Flow;
+use crate::util_bot::test_util::{independent_test_rng, Runner};
+use crate::util_top::circuit_flow_generators::{circuit_flow_generators, solve_for_flow_measurements};
+use crate::util_top::has_flow::sample_if_circuit_has_stabilizer_flows;
+
+fn expect_generators<const L: usize>(data: &GateDataMap, circuit: &str, wanted: &[&str])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let circuit = Circuit::from_text(data, circuit).unwrap();
+    let actual = circuit_flow_generators::<L>(data, &circuit).unwrap();
+    assert!(actual.len() == wanted.len());
+    for k in 0..wanted.len() {
+        assert!(actual[k].equals(&Flow::from_str(wanted[k]).unwrap()));
+    }
+}
+
+/// An answer is written as the measurements between spaces, and `-` for none.
+fn expect_solved<const L: usize>(data: &GateDataMap, circuit: &str, flows: &[&str], wanted: &[&str])
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let circuit = Circuit::from_text(data, circuit).unwrap();
+    let flows: Vec<Flow<L>> = flows.iter().map(|f| Flow::from_str(f).unwrap()).collect();
+    let actual = solve_for_flow_measurements::<L>(data, &circuit, &flows).unwrap();
+    let shown: Vec<String> = actual
+        .iter()
+        .map(|a| match a {
+            None => "-".to_string(),
+            Some(m) => m.iter().map(|k| k.to_string()).collect::<Vec<String>>().join(" "),
+        })
+        .collect();
+    assert!(shown.len() == wanted.len());
+    for k in 0..wanted.len() {
+        assert!(shown[k] == wanted[k]);
+    }
+}
+
+fn case_circuit_flow_generators_various<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_flow_generators.various", 64 * L);
+    expect_generators::<L>(data, r"
+        ", &[]);
+    expect_generators::<L>(data, r"
+            X 0
+        ", &["X -> X", "Z -> -Z"]);
+    expect_generators::<L>(data, r"
+            H 0
+        ", &["X -> Z", "Z -> X"]);
+    expect_generators::<L>(data, r"
+            M 0
+        ", &["1 -> Z xor rec[0]", "Z -> rec[0]"]);
+    expect_generators::<L>(data, r"
+            M 0 0
+        ", &["1 -> rec[0] xor rec[1]", "1 -> Z xor rec[1]", "Z -> rec[1]"]);
+    expect_generators::<L>(data, r"
+            MXX 2 0
+        ", &["1 -> X_X xor rec[0]", "__X -> __X", "_X_ -> _X_", "_Z_ -> _Z_", "X__ -> __X xor rec[0]", "Z_Z -> Z_Z"]);
+    expect_generators::<L>(data, r"
+            MYY 3 1 2 3
+        ", &["1 -> __YY xor rec[1]", "1 -> _Y_Y xor rec[0]", "___Y -> ___Y", "__Y_ -> ___Y xor rec[1]", "_XZZ -> _ZZX xor rec[0]", "_ZZZ -> _ZZZ", "X___ -> X___", "Z___ -> Z___"]);
+    expect_generators::<L>(data, r"
+            MZZ 3 1 2 3
+        ", &["1 -> __ZZ xor rec[1]", "1 -> _Z_Z xor rec[0]", "___Z -> ___Z", "__Z_ -> ___Z xor rec[1]", "_XXX -> _XXX", "_Z__ -> ___Z xor rec[0]", "X___ -> X___", "Z___ -> Z___"]);
+    expect_generators::<L>(data, r"
+            ISWAP 3 1 2 3
+        ", &["___X -> _YZ_", "___Z -> _Z__", "__X_ -> __ZY", "__Z_ -> ___Z", "_X__ -> -_ZXZ", "_Z__ -> __Z_", "X___ -> X___", "Z___ -> Z___"]);
+    expect_generators::<L>(data, r"
+            S 0
+        ", &["X -> Y", "Z -> Z"]);
+    expect_generators::<L>(data, r"
+            S_DAG 0
+        ", &["X -> -Y", "Z -> Z"]);
+    expect_generators::<L>(data, r"
+            SPP Z0
+        ", &["X -> Y", "Z -> Z"]);
+    expect_generators::<L>(data, r"
+            SQRT_X 0
+            S 0
+        ", &["X -> Y", "Z -> X"]);
+    expect_generators::<L>(data, r"
+            SPP X0 Z0
+        ", &["X -> Y", "Z -> X"]);
+    expect_generators::<L>(data, r"
+            SPP X0*X1
+        ", &["_X -> _X", "_Z -> -XY", "X_ -> X_", "Z_ -> -YX"]);
+    expect_generators::<L>(data, r"
+            SPP_DAG Z0
+        ", &["X -> -Y", "Z -> Z"]);
+    expect_generators::<L>(data, r"
+            M 0
+            CX rec[-1] 0
+        ", &["1 -> Z", "Z -> rec[0]"]);
+    expect_generators::<L>(data, r"
+            R 0
+        ", &["1 -> Z"]);
+    expect_generators::<L>(data, r"
+            MR 0
+        ", &["1 -> Z", "Z -> rec[0]"]);
+    expect_generators::<L>(data, r"
+            M 0
+            XCZ 0 rec[-1]
+        ", &["1 -> Z", "Z -> rec[0]"]);
+    expect_generators::<L>(data, r"
+            MPAD 0 1 1 0
+        ", &["1 -> rec[0]", "1 -> rec[3]", "1 -> -rec[1]", "1 -> -rec[2]"]);
+    expect_generators::<L>(data, r"
+            M 0
+            CY rec[-1] 1
+        ", &["1 -> Z_ xor rec[0]", "_X -> _X xor rec[0]", "_Z -> _Z xor rec[0]", "Z_ -> rec[0]"]);
+    expect_generators::<L>(data, r"
+            HERALDED_ERASE(0.04) 1
+            HERALDED_PAULI_CHANNEL_1(0.01, 0.02, 0.03, 0.04) 1
+            TICK
+            MPP X0*Y1*Z2 Z0*Z1
+        ", &["1 -> rec[0]", "1 -> rec[1]", "1 -> XYZ xor rec[2]", "1 -> ZZ_ xor rec[3]", "__Z -> __Z", "_ZX -> _ZX", "XXX -> _ZY xor rec[2]", "Z_X -> _ZX xor rec[3]"]);
+    expect_generators::<L>(data, r"
+            MPP Y0*Y1 Y2*Y3
+        ", &["1 -> __YY xor rec[1]", "1 -> YY__ xor rec[0]", "___Y -> ___Y", "__XZ -> __ZX xor rec[1]", "__ZZ -> __ZZ", "_Y__ -> _Y__", "XZ__ -> ZX__ xor rec[0]", "ZZ__ -> ZZ__"]);
+}
+
+fn case_circuit_flow_generators_all_operations<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("circuit_flow_generators.all_operations", 64 * L);
+    let circuit = Circuit::from_text(data, ALL_OPERATIONS).unwrap();
+    let generators = circuit_flow_generators::<L>(data, &circuit).unwrap();
+    let mut rng = independent_test_rng();
+    let passes = sample_if_circuit_has_stabilizer_flows::<L>(data, 256, &mut rng, &circuit, &generators).unwrap();
+    assert!(passes.len() == generators.len());
+    for &pass in passes.iter() {
+        assert!(pass);
+    }
+}
+
+fn case_solve_for_flow_measurements_empty<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("solve_for_flow_measurements.empty", 64 * L);
+    expect_solved::<L>(data, "", &[], &[]);
+}
+
+fn case_solve_for_flow_measurements_simple<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("solve_for_flow_measurements.simple", 64 * L);
+    expect_solved::<L>(data, r"
+                MX 0
+            ", &["1 -> X0"], &["0"]);
+    expect_solved::<L>(data, r"
+                MX 0
+            ", &["1 -> Y0"], &["-"]);
+    expect_solved::<L>(data, r"
+                MX 0
+            ", &["1 -> X0", "Y0 -> Y0", "X0 -> 1", "X0 -> Z0", "Y1 -> Y1"], &["0", "-", "0", "-", ""]);
+    let flows: [Flow<L>; 1] = [Flow::from_str("1 -> 1").unwrap()];
+    assert!(solve_for_flow_measurements::<L>(data, &Circuit::new(), &flows).is_err());
+}
+
+fn case_solve_for_flow_measurements_rep_code<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("solve_for_flow_measurements.rep_code", 64 * L);
+    expect_solved::<L>(data, r"
+                R 1 3
+                CX 0 1 2 3
+                CX 4 3 2 1
+                M 1 3
+            ", &["Z0*Z2 -> 1", "1 -> Z2*Z4", "1 -> Z0*Z4", "Z0*Z4 -> Z0*Z2", "Z0 -> Z0", "Z0 -> Z1", "Z0 -> Z2", "X0*X2*X4 -> X0*X2*X4", "X0 -> X0", "X0 -> Z0"], &["0", "1", "0 1", "1", "", "-", "0", "", "-", "-"]);
+}
+
+/// Ours: Stim gives for `MR 0 0` the flow `Z -> rec[1]`, and the second result is always 0.
+fn departures(t: &mut Runner, data: &GateDataMap) {
+    t.start("circuit_flow_generators_ours.repeated_measure_reset");
+    expect_generators::<4>(data, "MR 0 0", &["1 -> rec[1]", "1 -> Z", "Z -> rec[0]"]);
+
+    // Ours: Stim gives the values of the two pads to each other's result.
+    t.start("circuit_flow_generators_ours.pad_order");
+    expect_generators::<4>(data, "MPAD 1 0", &["1 -> rec[1]", "1 -> -rec[0]"]);
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    case_circuit_flow_generators_various::<1>(t, &data);
+    case_circuit_flow_generators_various::<2>(t, &data);
+    case_circuit_flow_generators_various::<4>(t, &data);
+    case_circuit_flow_generators_all_operations::<1>(t, &data);
+    case_circuit_flow_generators_all_operations::<2>(t, &data);
+    case_circuit_flow_generators_all_operations::<4>(t, &data);
+    case_solve_for_flow_measurements_empty::<1>(t, &data);
+    case_solve_for_flow_measurements_empty::<2>(t, &data);
+    case_solve_for_flow_measurements_empty::<4>(t, &data);
+    case_solve_for_flow_measurements_simple::<1>(t, &data);
+    case_solve_for_flow_measurements_simple::<2>(t, &data);
+    case_solve_for_flow_measurements_simple::<4>(t, &data);
+    case_solve_for_flow_measurements_rep_code::<1>(t, &data);
+    case_solve_for_flow_measurements_rep_code::<2>(t, &data);
+    case_solve_for_flow_measurements_rep_code::<4>(t, &data);
+    departures(t, &data);
+}

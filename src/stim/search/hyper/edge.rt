@@ -1,0 +1,37 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/search/hyper/edge.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `search/hyper/edge.{h,cc}`.
+
+use crate::mem::sparse_xor_vec::SparseXorVec;
+use crate::search::graphlike::edge::{obs_equal, ObsMask};
+
+#[derive(Clone)]
+pub struct Edge {
+    pub nodes: SparseXorVec<u64>,
+    pub crossing_observable_mask: ObsMask,
+}
+
+impl Edge {
+    pub fn equals(&self, other: &Edge) -> bool {
+        self.nodes.sorted_items == other.nodes.sorted_items
+            && obs_equal(&self.crossing_observable_mask, &other.crossing_observable_mask)
+    }
+
+    pub fn str(&self) -> String {
+        let mut words: Vec<String> = Vec::new();
+        if self.nodes.is_empty() {
+            words.push("[silent]".to_string());
+        } else if self.nodes.len() == 1 {
+            words.push("[boundary]".to_string());
+        }
+        for t in self.nodes.sorted_items.iter() {
+            words.push(format!("D{t}"));
+        }
+        for k in 0..self.crossing_observable_mask.num_bits_padded() {
+            if self.crossing_observable_mask.get(k) {
+                words.push(format!("L{k}"));
+            }
+        }
+        words.join(" ")
+    }
+}

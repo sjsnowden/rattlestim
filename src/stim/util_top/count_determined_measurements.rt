@@ -1,0 +1,124 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/count_determined_measurements.{h,inl}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `util_top/count_determined_measurements.{h,inl}`.
+//!
+//! One departure: a product of MPP that names a qubit twice is multiplied out. Stim writes each term over the one
+//! before, so it counts `MPP X0*X0`, which always gives 0, as not determined.
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::circuit::circuit::Circuit;
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::{GateTarget, TARGET_PAULI_X_BIT, TARGET_PAULI_Z_BIT};
+use crate::gates::gate_type::{GateType, GATE_PRODUCES_RESULTS};
+use crate::gates::gates::GateDataMap;
+use crate::mem::simd_bits_range_ref as bits;
+use crate::simulators::tableau_simulator::TableauSimulator;
+use crate::stabilizers::pauli_string::PauliString;
+use crate::util_bot::mt19937_64::Mt19937_64;
+
+/// How many measurements can be predicted from those before them.
+pub fn count_determined_measurements<const L: usize>(
+    data: &GateDataMap,
+    circuit: &Circuit,
+    unknown_input: bool,
+) -> Result<u64, String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    let mut n = circuit.count_qubits();
+    let mut sim: TableauSimulator<L> = TableauSimulator::new(data, Mt19937_64::new(0), n, 0);
+    if unknown_input {
+        sim.ensure_large_enough_for_qubits(2 * n);
+        for k in 0..n {
+            let targets = [GateTarget { data: k as u32 }, GateTarget { data: (k + n) as u32 }];
+            sim.do_gate(CircuitInstruction::new(GateType::XCX, &[], &targets, ""))?;
+        }
+        n *= 2;
+    }
+    let mut obs = PauliString::<L>::new(n);
+
+    let mut count: u64 = 0;
+    let mut error = Ok(());
+    circuit.for_each_operation(&mut |inst| {
+        if error.is_ok() {
+            error = step(data, &mut sim, &mut obs, inst, &mut count);
+        }
+    });
+    error.map(|_| count)
+}
+
+fn step<const L: usize>(
+    data: &GateDataMap,
+    sim: &mut TableauSimulator<'_, L>,
+    obs: &mut PauliString<L>,
+    inst: CircuitInstruction<'_>,
+    count: &mut u64,
+) -> Result<(), String>
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    if data.get(inst.gate_type).flags & GATE_PRODUCES_RESULTS == 0 {
+        return sim.do_gate(inst);
+    }
+    match inst.gate_type {
+        GateType::M | GateType::MR | GateType::MX | GateType::MRX | GateType::MY | GateType::MRY => {
+            for k in 0..inst.targets.len() {
+                let q = inst.targets[k].qubit_value() as usize;
+                let expectation = match inst.gate_type {
+                    GateType::M | GateType::MR => sim.peek_z(q),
+                    GateType::MX | GateType::MRX => sim.peek_x(q),
+                    _ => sim.peek_y(q),
+                };
+                *count += (expectation != 0) as u64;
+                sim.do_gate(CircuitInstruction::new(inst.gate_type, &[], &inst.targets[k..k + 1], ""))?;
+            }
+        }
+        GateType::MXX | GateType::MYY | GateType::MZZ => {
+            let x = inst.gate_type != GateType::MZZ;
+            let z = inst.gate_type != GateType::MXX;
+            let mut k = 0;
+            while k < inst.targets.len() {
+                let q0 = inst.targets[k].qubit_value() as usize;
+                let q1 = inst.targets[k + 1].qubit_value() as usize;
+                bits::set(&mut obs.xs.words, q0, x);
+                bits::set(&mut obs.xs.words, q1, x);
+                bits::set(&mut obs.zs.words, q0, z);
+                bits::set(&mut obs.zs.words, q1, z);
+                *count += (sim.peek_observable_expectation(obs) != 0) as u64;
+                bits::set(&mut obs.xs.words, q0, false);
+                bits::set(&mut obs.xs.words, q1, false);
+                bits::set(&mut obs.zs.words, q0, false);
+                bits::set(&mut obs.zs.words, q1, false);
+                sim.do_gate(CircuitInstruction::new(inst.gate_type, &[], &inst.targets[k..k + 2], ""))?;
+                k += 2;
+            }
+        }
+        GateType::MPP => {
+            let mut start = 0;
+            while start < inst.targets.len() {
+                let mut end = start + 1;
+                while end < inst.targets.len() && inst.targets[end].is_combiner() {
+                    end += 2;
+                }
+                let mut k = start;
+                while k < end {
+                    let t = inst.targets[k];
+                    let q = t.qubit_value() as usize;
+                    bits::flip(&mut obs.xs.words, q, t.data & TARGET_PAULI_X_BIT != 0);
+                    bits::flip(&mut obs.zs.words, q, t.data & TARGET_PAULI_Z_BIT != 0);
+                    k += 2;
+                }
+                *count += (sim.peek_observable_expectation(obs) != 0) as u64;
+                bits::clear(&mut obs.xs.words);
+                bits::clear(&mut obs.zs.words);
+                sim.do_gate(CircuitInstruction::new(inst.gate_type, &[], &inst.targets[start..end], ""))?;
+                start = end;
+            }
+        }
+        _ => {
+            return Err(format!("count_determined_measurements unhandled measurement type {}", inst.str(data)));
+        }
+    }
+    Ok(())
+}

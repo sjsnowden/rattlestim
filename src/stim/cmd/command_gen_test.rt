@@ -1,0 +1,71 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_gen.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `command_gen.test.cc`.
+
+#![dialect(Rust)]
+
+use std::simd::{LaneCount, SupportedLaneCount};
+
+use crate::cmd::command_gen::{command_gen, generate_circuit};
+use crate::gates::gates::GateDataMap;
+use crate::r#gen::circuit_gen_params::CircuitGenParameters;
+use crate::simulators::frame_simulator_util::sample_batch_detection_events;
+use crate::util_bot::mt19937_64::Mt19937_64;
+use crate::util_bot::test_util::Runner;
+
+fn no_noise_no_detections<const L: usize>(t: &mut Runner, data: &GateDataMap)
+where
+    LaneCount<L>: SupportedLaneCount,
+{
+    t.start_at_width("command_gen.no_noise_no_detections", 64 * L);
+    let distances: [u32; 7] = [2, 3, 4, 5, 6, 7, 15];
+    let rounds: [u64; 7] = [1, 2, 3, 4, 5, 6, 20];
+    let funcs = [
+        ("color_code", "memory_xyz"),
+        ("surface_code", "unrotated_memory_x"),
+        ("surface_code", "unrotated_memory_z"),
+        ("surface_code", "rotated_memory_x"),
+        ("surface_code", "rotated_memory_z"),
+        ("repetition_code", "memory"),
+    ];
+    let mut rng = Mt19937_64::new(5 + L as u64);
+    for &(code, task) in funcs.iter() {
+        for &d in distances.iter() {
+            for &r in rounds.iter() {
+                if code == "color_code" && (r < 2 || d % 2 == 0 || d < 3) {
+                    continue;
+                }
+                let params = CircuitGenParameters::new(r, d, task);
+                let circuit = generate_circuit(data, code, &params).unwrap().circuit;
+                let (det, obs) = sample_batch_detection_events::<L>(data, &circuit, 256, &mut rng).unwrap();
+                assert!(!det.data.not_zero() && !obs.data.not_zero(), "d={d}, r={r}, task={task}");
+            }
+        }
+    }
+}
+
+fn run_gen(data: &GateDataMap, args: &[&str]) -> String {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut out: Vec<u8> = Vec::new();
+    command_gen(data, &args, &mut |b: &[u8]| out.extend_from_slice(b)).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+pub fn run(t: &mut Runner) {
+    let data = GateDataMap::new();
+    no_noise_no_detections::<1>(t, &data);
+    no_noise_no_detections::<2>(t, &data);
+    no_noise_no_detections::<4>(t, &data);
+
+    t.start("command_gen.execute");
+    assert!(run_gen(&data, &["--gen=repetition_code", "--rounds=3", "--distance=4", "--task=memory"])
+        .contains("Generated repetition_code"));
+    assert!(run_gen(&data, &["--gen=surface_code", "--rounds=3", "--distance=2", "--task=unrotated_memory_z"])
+        .contains("Generated surface_code"));
+    assert!(run_gen(&data, &["gen", "--code=surface_code", "--rounds=3", "--distance=2", "--task=unrotated_memory_z"])
+        .contains("Generated surface_code"));
+    assert!(run_gen(&data, &["--gen=surface_code", "--rounds=3", "--distance=2", "--task=rotated_memory_x"])
+        .contains("Generated surface_code"));
+    assert!(run_gen(&data, &["--gen=color_code", "--rounds=3", "--distance=3", "--task=memory_xyz"])
+        .contains("Generated color_code"));
+}

@@ -1,0 +1,174 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/util_top/missing_detectors.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `util_top/missing_detectors.{h,cc}`: the detectors a circuit could declare and does not.
+//!
+//! The invariants of the measurements come from `circuit_flow_generators`, so where Stim's generators are wrong and
+//! ours are not (see that file), the answers differ.
+
+use crate::circuit::circuit::{Circuit, Operation};
+use crate::circuit::circuit_instruction::CircuitInstruction;
+use crate::circuit::gate_target::GateTarget;
+use crate::gates::gate_type::GateType;
+use crate::gates::gates::GateDataMap;
+use crate::util_top::circuit_flow_generators::circuit_flow_generators;
+
+fn flip(row: &mut Vec<bool>, k: i64) -> Result<(), String> {
+    if k < 0 || k >= row.len() as i64 {
+        return Err("Referred to a measurement outside the circuit.".to_string());
+    }
+    let k = k as usize;
+    row[k] = !row[k];
+    Ok(())
+}
+
+fn xor_into(dst: &mut Vec<bool>, src: &[bool]) {
+    for k in 0..src.len() {
+        dst[k] ^= src[k];
+    }
+}
+
+fn is_subset_of_or_equal_to(a: &[bool], b: &[bool]) -> bool {
+    (0..a.len()).all(|k| !a[k] || b[k])
+}
+
+struct Row {
+    bits: Vec<bool>,
+    /// Comes from the circuit's flows, not from a declaration.
+    invariant: bool,
+}
+
+fn missing_detectors_impl(data: &GateDataMap, circuit: &Circuit) -> Result<Circuit, String> {
+    let num_measurements = circuit.compute_stats(data).num_measurements as usize;
+    let mut rows: Vec<Row> = Vec::new();
+    let mut logical_operators: Vec<Vec<bool>> = Vec::new();
+    let mut ignored_logical_operators: Vec<usize> = Vec::new();
+
+    // Turn existing detectors and observables into rows in the table.
+    let mut measurement_offset: i64 = 0;
+    let mut failure: Result<(), String> = Ok(());
+    circuit.for_each_operation(&mut |inst: CircuitInstruction<'_>| {
+        if failure.is_err() {
+            return;
+        }
+        measurement_offset += inst.count_measurement_results(data) as i64;
+
+        let is_detector = inst.gate_type == GateType::DETECTOR;
+        if is_detector || inst.gate_type == GateType::OBSERVABLE_INCLUDE {
+            let observable = if is_detector { 0 } else { inst.args[0] as usize };
+            if is_detector {
+                rows.push(Row { bits: vec![false; num_measurements], invariant: false });
+            } else {
+                if observable >= (1 << 20) {
+                    failure = Err("Too many observables.".to_string());
+                    return;
+                }
+                while logical_operators.len() <= observable {
+                    logical_operators.push(vec![false; num_measurements]);
+                }
+            }
+            for &e in inst.targets.iter() {
+                if e.is_measurement_record_target() {
+                    let k = e.value() as i64 + measurement_offset;
+                    let row = if is_detector {
+                        let n = rows.len();
+                        &mut rows[n - 1].bits
+                    } else {
+                        &mut logical_operators[observable]
+                    };
+                    let flipped = flip(row, k);
+                    if flipped.is_err() {
+                        failure = flipped;
+                    }
+                } else if e.is_pauli_target() && !is_detector {
+                    ignored_logical_operators.push(observable);
+                }
+            }
+        }
+    });
+    failure?;
+    for k in 0..logical_operators.len() {
+        if !ignored_logical_operators.contains(&k) {
+            rows.push(Row { bits: logical_operators[k].clone(), invariant: false });
+        }
+    }
+    let original_detector_rows_for_cleanup: Vec<Vec<bool>> = rows.iter().map(|r| r.bits.clone()).collect();
+
+    // Turn measurement invariants into rows in the table.
+    for generator in circuit_flow_generators::<1>(data, circuit)? {
+        if generator.input.view().has_no_pauli_terms()
+            && generator.output.view().has_no_pauli_terms()
+            && generator.observables.is_empty()
+        {
+            let mut bits = vec![false; num_measurements];
+            for &e in generator.measurements.iter() {
+                let k = if e < 0 { e as i64 + num_measurements as i64 } else { e as i64 };
+                flip(&mut bits, k)?;
+            }
+            rows.push(Row { bits, invariant: true });
+        }
+    }
+
+    // Perform Gaussian elimination on the table.
+    let mut num_solved = 0;
+    for k in 0..num_measurements {
+        // Try to find a DETECTOR pivot, and fall back to a flow invariant pivot.
+        let mut pivot = (num_solved..rows.len()).find(|&r| rows[r].bits[k] && !rows[r].invariant);
+        if pivot.is_none() {
+            pivot = (num_solved..rows.len()).find(|&r| rows[r].bits[k]);
+        }
+        let pivot = match pivot {
+            Some(p) => p,
+            None => continue,
+        };
+
+        let pivot_bits = rows[pivot].bits.clone();
+        for r in 0..rows.len() {
+            if rows[r].bits[k] && r != pivot {
+                xor_into(&mut rows[r].bits, &pivot_bits);
+            }
+        }
+        rows.swap(pivot, num_solved);
+        num_solved += 1;
+    }
+
+    // Any rows from invariants that the detector rows failed to clear are assumed to be the missing detectors.
+    let mut result = Circuit::new();
+    for r in rows.iter_mut() {
+        if r.invariant && r.bits.contains(&true) {
+            // Attempt to reduce the weight of the results by at least not overlapping with existing detectors.
+            for det in original_detector_rows_for_cleanup.iter() {
+                if is_subset_of_or_equal_to(&r.bits, det) {
+                    xor_into(&mut r.bits, det);
+                }
+            }
+
+            // Convert set bits into a DETECTOR instruction.
+            let targets: Vec<GateTarget> = (0..num_measurements)
+                .filter(|&k| r.bits[k])
+                .map(|k| GateTarget::rec(k as i32 - num_measurements as i32))
+                .collect();
+            result.operations.push(Operation {
+                gate_type: GateType::DETECTOR,
+                args: Vec::new(),
+                targets,
+                tag: String::new(),
+            });
+        }
+    }
+
+    Ok(result)
+}
+
+/// The detectors missing from `circuit`, one instruction each. `unknown_input` says the qubits start in an unknown
+/// state rather than reset.
+pub fn missing_detectors(data: &GateDataMap, circuit: &Circuit, unknown_input: bool) -> Result<Circuit, String> {
+    if unknown_input {
+        return missing_detectors_impl(data, circuit);
+    }
+    let num_qubits = circuit.count_qubits();
+    let mut with_resets = Circuit::new();
+    let targets: Vec<GateTarget> = (0..num_qubits).map(|k| GateTarget::qubit(k as u32, false)).collect();
+    with_resets.operations.push(Operation { gate_type: GateType::R, args: Vec::new(), targets, tag: String::new() });
+    with_resets.append(data, circuit);
+    missing_detectors_impl(data, &with_resets)
+}

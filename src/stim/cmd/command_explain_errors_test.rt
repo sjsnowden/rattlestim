@@ -1,0 +1,48 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_explain_errors.test.cc, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Ported from Stim's `command_explain_errors.test.cc`.
+
+#![dialect(Rust)]
+
+use crate::cmd::command_explain_errors::command_explain_errors;
+use crate::gates::gates::GateDataMap;
+use crate::util_bot::test_util::{Runner, TempFile};
+
+fn explain(data: &GateDataMap, args: &[&str], input: &str) -> String {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut out: Vec<u8> = Vec::new();
+    let stdin = || Ok(input.as_bytes().to_vec());
+    command_explain_errors(data, &args, &stdin, &mut |b: &[u8]| out.extend_from_slice(b)).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+pub fn run(t: &mut Runner, data: &GateDataMap) {
+    t.start("command_explain_errors.explain_errors");
+    assert_eq!(explain(data, &["explain_errors"], ""), "");
+
+    let tmp = TempFile::new("explain_errors_filter", b"error(1) D0\n");
+    let out = explain(
+        data,
+        &["explain_errors", "--dem_filter", &tmp.path],
+        "
+X_ERROR(0.25) 0 1
+M 0 1
+DETECTOR rec[-1]
+DETECTOR rec[-2]
+",
+    );
+    assert_eq!(
+        out.trim(),
+        "ExplainedError {
+    dem_error_terms: D0
+    CircuitErrorLocation {
+        flipped_pauli_product: X1
+        Circuit location stack trace:
+            (after 0 TICKs)
+            at instruction #1 (X_ERROR) in the circuit
+            at target #2 of the instruction
+            resolving to X_ERROR(0.25) 1
+    }
+}"
+    );
+}

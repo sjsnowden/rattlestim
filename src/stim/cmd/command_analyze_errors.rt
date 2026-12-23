@@ -1,0 +1,63 @@
+// Ported to Rattle from Stim 1.16.0's src/stim/cmd/command_analyze_errors.{h,cc}, and changed. Copyright Google LLC and the Stim authors.
+// Apache License 2.0; see LICENSE and NOTICE.
+//! Stim's `command_analyze_errors.cc`. The flags are Stim's.
+
+use crate::circuit::circuit::Circuit;
+use crate::cmd::command_io::{read_file, read_stdin, text_of, Sink};
+use crate::gates::gates::GateDataMap;
+use crate::simulators::error_analyzer::{ErrorAnalyzer, ErrorAnalyzerOptions};
+use crate::util_bot::arg_parse::{
+    check_for_unknown_arguments, find_argument, find_bool_argument, find_float_argument, find_path_argument,
+};
+
+/// `standard_input` is what standard input holds, if it is handed in.
+pub fn command_analyze_errors<F: FnMut(&[u8])>(
+    data: &GateDataMap,
+    args: &[String],
+    standard_input: Option<&[u8]>,
+    write: &mut F,
+) -> Result<(), String> {
+    check_for_unknown_arguments(
+        &[
+            "--allow_gauge_detectors",
+            "--approximate_disjoint_errors",
+            "--block_decompose_from_introducing_remnant_edges",
+            "--decompose_errors",
+            "--fold_loops",
+            "--ignore_decomposition_failures",
+            "--in",
+            "--out",
+        ],
+        &["--analyze_errors", "--detector_hypergraph"],
+        "analyze_errors",
+        args,
+    )?;
+    let mut options = ErrorAnalyzerOptions::default();
+    options.decompose_errors = find_bool_argument("--decompose_errors", args)?;
+    options.fold_loops = find_bool_argument("--fold_loops", args)?;
+    options.allow_gauge_detectors = find_bool_argument("--allow_gauge_detectors", args)?;
+    options.ignore_decomposition_failures = find_bool_argument("--ignore_decomposition_failures", args)?;
+    options.block_decomposition_from_introducing_remnant_edges =
+        find_bool_argument("--block_decompose_from_introducing_remnant_edges", args)?;
+    options.approximate_disjoint_errors_threshold =
+        if find_argument("--approximate_disjoint_errors", args) == Some("") {
+            1.0
+        } else {
+            find_float_argument("--approximate_disjoint_errors", 0.0, 0.0, 1.0, args)? as f64
+        };
+    let in_file = match find_path_argument("--in", args)? {
+        Some(path) => Some(read_file(path)?),
+        None => None,
+    };
+    let mut out = Sink::new(find_path_argument("--out", args)?)?;
+    let bytes = match (in_file, standard_input) {
+        (Some(bytes), _) => bytes,
+        (None, Some(bytes)) => bytes.to_vec(),
+        (None, None) => read_stdin()?,
+    };
+    let circuit = Circuit::from_text(data, &text_of(bytes)?)?;
+    let model = ErrorAnalyzer::circuit_to_detector_error_model(data, &circuit, options)?;
+    let mut text = model.text();
+    text.push('\n');
+    out.done(text.as_bytes(), write)
+}
